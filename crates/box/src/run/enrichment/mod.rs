@@ -1,6 +1,6 @@
 //! Enrichment: the helper program of each `[enrichment.<name>]` table, the cache in front of
-//! each host entry, and the enricher the egress adapter reads before policy decides a
-//! `net:connect` or an `http:request`.
+//! each host entry, and the enricher the policy engine asks before it decides a `net:connect` or
+//! an `http:request`.
 //!
 //! | Module | Owns |
 //! |---|---|
@@ -168,8 +168,12 @@ impl Enricher {
 }
 
 impl RequestEnricher for Enricher {
-    /// Each host entry's answer about `host`, asking its helper on a cache miss.
+    /// Each host entry's answer about `host`, asking its helper on a cache miss. A box that
+    /// declares no entry does no work.
     fn enrich(&self, host: &str) -> EnrichmentFacts {
+        if self.entries.is_empty() {
+            return EnrichmentFacts::NONE;
+        }
         let name = dns_name(host);
         let now = Instant::now();
         returned(
@@ -205,7 +209,7 @@ impl RequestEnricher for Enricher {
             .max()
     }
 
-    /// Keep `facts`, which the egress adapter read without asking, for this decision's record.
+    /// Keep `facts`, which the policy engine read without asking, for this decision's record.
     fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
         returned(facts)
     }
@@ -214,6 +218,9 @@ impl RequestEnricher for Enricher {
 impl Enricher {
     /// Each `subject` entry's answer about one body `content` to or from `host`.
     fn bodies(&self, subject: Subject, host: &str, content: BodyContent<'_>) -> EnrichmentFacts {
+        if self.entries.is_empty() {
+            return EnrichmentFacts::NONE;
+        }
         returned(
             self.entries
                 .iter()

@@ -40,6 +40,7 @@ fn request() -> Request<'static> {
         body_bytes: 5,
         intercepted: true,
         websocket: false,
+        body: policy::BodyContent::Unread,
         enrichment: policy::EnrichmentFacts::none(),
     }
 }
@@ -357,6 +358,7 @@ fn a_refusal_before_submission_returns_no_token_and_records_no_event() {
             body_bytes: usize::MAX,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
             enrichment: policy::EnrichmentFacts::none(),
         },
     );
@@ -560,6 +562,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
         body_bytes: 5,
         intercepted: true,
         websocket: false,
+        body: policy::BodyContent::Unread,
         enrichment: policy::EnrichmentFacts::none(),
     };
     let (host_decision, _) = engine.decide(

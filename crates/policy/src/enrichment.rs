@@ -360,7 +360,7 @@ impl EnrichmentFacts {
     /// These facts with the labels each entry declares in `names`, which a decision reads one
     /// `Bool` of each, dropping every label an entry does not declare.
     #[must_use]
-    pub fn declared(mut self, names: &EnrichmentNames) -> Self {
+    pub(crate) fn declared(mut self, names: &EnrichmentNames) -> Self {
         for (name, answer) in &mut self.0 {
             let declared = names.labels(name).cloned().unwrap_or_default();
             if let Some(labels) = &mut answer.labels {
@@ -434,8 +434,9 @@ pub struct BodyRequest<'a> {
     pub content: BodyContent<'a>,
 }
 
-/// What the egress adapter asks about a destination host before policy decides its `net:connect`,
-/// and about a request body before policy decides its `http:request`.
+/// What the policy engine asks about a destination host before it decides a `net:connect`, about a
+/// request body before it decides an `http:request`, and about a response body before the workload
+/// receives it.
 pub trait RequestEnricher: Send + Sync {
     /// The answer of every declared host entry about `host`, which may ask each entry's helper.
     fn enrich(&self, host: &str) -> EnrichmentFacts;
@@ -460,7 +461,7 @@ pub trait RequestEnricher: Send + Sync {
         None
     }
 
-    /// Note `facts`, which the egress adapter decides with when it asks no helper, and return them,
+    /// Note `facts`, which the policy engine decides with when it asks no helper, and return them,
     /// so each decision reports what it read whether or not a helper was asked.
     fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
         facts
@@ -474,7 +475,7 @@ pub trait RequestEnricher: Send + Sync {
 const MAXIMUM_ANSWER_SETS: usize = 512;
 
 /// What the installed rules decide about a `net:connect` or `http:request` before any entry
-/// answers, so the egress adapter asks a helper only when its answer can change the decision.
+/// answers, so the policy engine asks a helper only when its answer can change the decision.
 ///
 /// Two checks, either of which spares the question. The stateless rules that read no entry, and
 /// each `||` branch of a stateless `forbid` that reads none, can refuse the request whatever an
@@ -484,7 +485,7 @@ const MAXIMUM_ANSWER_SETS: usize = 512;
 #[derive(Default)]
 #[cfg_attr(
     not(feature = "egress-adapter"),
-    expect(dead_code, reason = "only the egress adapter screens a request")
+    expect(dead_code, reason = "only an egress decision screens a request")
 )]
 pub(crate) struct AnswerScreen {
     /// The stateless rules and `forbid` branches that read no entry, with the entities a decision

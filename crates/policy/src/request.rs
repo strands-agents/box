@@ -233,6 +233,9 @@ pub enum Request<'a> {
         intercepted: bool,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// What the enforcement point holds of the request body, which a body entry's helper may
+        /// be asked about; [`crate::BodyContent::Unread`] for a WebSocket handshake.
+        body: crate::BodyContent<'a>,
         /// What each declared body entry answered about the request's body, as
         /// `context.input.enrichment` carries it; empty for a WebSocket handshake and when the box
         /// declares no body entry.
@@ -377,6 +380,7 @@ impl<'a> Request<'a> {
                 body_bytes,
                 intercepted,
                 websocket,
+                body,
                 ..
             } => Some(Request::Http {
                 host,
@@ -386,6 +390,7 @@ impl<'a> Request<'a> {
                 body_bytes,
                 intercepted,
                 websocket,
+                body,
                 enrichment,
             }),
             _ => None,

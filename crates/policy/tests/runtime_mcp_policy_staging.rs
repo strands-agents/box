@@ -71,6 +71,7 @@ fn http_request() -> Request<'static> {
         body_bytes: 10,
         intercepted: true,
         websocket: false,
+        body: policy::BodyContent::Unread,
         enrichment: policy::EnrichmentFacts::none(),
     }
 }

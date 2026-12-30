@@ -764,6 +764,8 @@ fn context_for(
             body_bytes,
             intercepted,
             websocket,
+            // The body reaches no decision input: only its entries' answers do.
+            body: _,
             enrichment,
         } => {
             let mut fields = http_input(
@@ -1119,6 +1121,7 @@ mod tests {
                 body_bytes: 12,
                 intercepted: true,
                 websocket: false,
+                body: crate::BodyContent::Unread,
                 enrichment: &crate::EnrichmentFacts::NONE,
             },
             // Two arguments, so both optional positions are exercised.

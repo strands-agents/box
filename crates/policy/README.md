@@ -43,7 +43,7 @@ which add seven names.
 | `RemoteListOutcome` | What one remote MCP server's tool list did: accepted, replaced, or refused. `ToolCatalogs::take_remote_outcomes` returns each one once, for the box to record. |
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
-| `EnrichmentNames`, `EnrichmentNameError`, `EnrichmentSubject`, `EnrichmentAnswer`, `EnrichmentHow`, `EnrichmentFacts`, `RequestEnricher`, `BodyRequest`, `BodyContent` | The enrichment entries a box declares, each with its subject, and why a name is refused, one entry's answer about a host or body and how Box got it, the answers one `net:connect` or `http:request` carries as `context.input.enrichment`, and what the egress adapter asks about each destination host and request body. |
+| `EnrichmentNames`, `EnrichmentNameError`, `EnrichmentSubject`, `EnrichmentAnswer`, `EnrichmentHow`, `EnrichmentFacts`, `RequestEnricher`, `BodyRequest`, `BodyContent` | The enrichment entries a box declares, each with its subject, and why a name is refused, one entry's answer about a host or body and how Box got it, the answers one `net:connect` or `http:request` carries as `context.input.enrichment`, and what the policy engine asks about each destination host and request body. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions and the box's `EnrichmentNames` on the `net:connect` input, and why one is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
 | `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
@@ -232,7 +232,7 @@ load refuses an `operation` guard under no action.
 |---|---|---|
 | `Fs` | one `Box::Action` selected by `operation` | `path: &ApprovedPath`, `operation: FsOperation` |
 | `Connect` | `Box::Action::"net:connect"` | `host: &str`, `ip: Option<IpAddr>`, `port: u16`, `enrichment: &EnrichmentFacts` |
-| `Http` | `Box::Action::"http:request"`, or `Box::Action::"websocket:connect"` when `websocket` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `intercepted: bool`, `websocket: bool`, `enrichment: &EnrichmentFacts` |
+| `Http` | `Box::Action::"http:request"`, or `Box::Action::"websocket:connect"` when `websocket` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `body: BodyContent`, `intercepted: bool`, `websocket: bool`, `enrichment: &EnrichmentFacts` |
 | `ShellExec` | `Box::Action::"shell:exec"` | `command`, `program`, `args`, `cwd` |
 | `ShellSpawn` | `Box::Action::"shell:spawn"` | the same, plus `program_path` |
 | `McpCall` | `Box::Action::"mcp:call"`, or `<normalized-server>::Action::"<tool>"` when `tool` and `arguments` are present | `server`, `method`, `tool`, `prompt`, `uri`, `arguments` |
@@ -627,18 +627,19 @@ this boundary serves. The interceptor holds all three and passes the box into ev
 `decide` and `record` it makes.
 
 The interceptor maps connect and HTTP request attempts to `Request::Connect` and
-`Request::Http`. `into_handle_with_discovery` also takes a `RequestEnricher`. The host decision takes
-the host's `EnrichmentFacts` from `enrich`, which may ask a helper, unless the installed rules
-refuse the host whatever a helper says. Then no helper is asked and every entry reads unanswered,
-with `EnrichmentHow::Skipped`. The same screen also skips the question when every answer set the
-entries can give decides alike. A `when temporal` clause that reads an entry turns this check off,
-so every host is asked about. An `http:request` takes its body entries' facts from `enrich_body`
-the same way, with the body the gateway holds; a `websocket:connect` carries none. When a reload
-lands between a skip and the decision, the engine finds the skip stale under the decision's lock,
-and the adapter asks and decides again.
-The adapter keeps the facts of each connection's host decision, by the thread, host, and port that
-the gateway decides that connection on, and its per-address decisions read them and ask nothing. A
-per-address decision with no kept host decision calls `enrich` itself.
+`Request::Http`, and an HTTP request's `body` is the `BodyContent` the gateway holds.
+`into_handle_with_discovery` also takes a `RequestEnricher`, and the interceptor hands each request
+and that enricher to the engine, which owns the enrichment step. The engine asks `enrich` about a
+host and `enrich_body` about a body, outside its decision lock, unless the installed rules refuse
+the request whatever a helper says, or every answer set the entries can give decides alike. Then no
+helper is asked, every entry reads unanswered with `EnrichmentHow::Skipped`, and the engine passes
+those facts to `skipped`. A `when temporal` clause that reads an entry turns this check off, so
+every request is asked about, and a box that declares no entry never calls the enricher. A
+`websocket:connect` carries no body entry. When a reload lands between a skip and the decision, the
+engine finds the skip stale under the decision's lock, asks, and decides again.
+The interceptor keeps the facts of each connection's host decision, by the thread, host, and port
+that the gateway decides that connection on, and passes them to the engine for its per-address
+decisions, which then ask nothing. A per-address decision with no kept host decision asks.
 `into_handle` puts `EnrichmentFacts::NONE` on each. A response release raises **no request and no decision**, and its permit
 records nothing. The gateway consumes the request permit when the exchange ends and records
 the matching HTTP outcome. An `http:request::response` event carries delivered request bytes

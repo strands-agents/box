@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
@@ -15,7 +15,7 @@ use egress_gateway::{
 
 use crate::GovernedBox;
 use crate::{
-    BodyContent, BodyRequest, Decision, Delivery, DenyReason, EnrichmentFacts, McpReply, Outcome,
+    BodyContent, Decision, Delivery, DenyReason, EnrichmentFacts, McpReply, Outcome,
     PendingToolResponse, PolicyEngine, PolicyError, Principal, Request, RequestEnricher, RequestId,
 };
 use crate::{
@@ -39,7 +39,8 @@ pub struct EgressPolicyInterceptor {
     on_remote_finished: Arc<dyn Fn() + Send + Sync>,
     /// What each declared enrichment entry says about a destination host.
     enricher: Arc<dyn RequestEnricher>,
-    /// The facts each recent connection's host decision read, which its address decisions read.
+    /// The facts each recent connection's latest decision that asked read, which its later address
+    /// decisions read.
     decided: Mutex<DecidedHosts>,
 }
 
@@ -52,14 +53,14 @@ impl RequestEnricher for NoEnrichment {
     }
 }
 
-/// How many host decisions the adapter keeps the facts of, because the workload chooses the hosts.
+/// How many connections the adapter keeps the facts of, because the workload chooses the hosts.
 const DECIDED_HOSTS: usize = 1024;
 
 /// One connection, by the thread, host, and port of its decisions, since the gateway makes a
 /// connection's host decision and its address decisions on one thread.
 type Connection = (ThreadId, String, u16);
 
-/// The enrichment facts of the latest host decision of each connection, oldest first.
+/// The enrichment facts of the latest decision that asked on each connection, oldest first.
 #[derive(Default)]
 struct DecidedHosts {
     order: VecDeque<Connection>,
@@ -67,8 +68,8 @@ struct DecidedHosts {
 }
 
 impl DecidedHosts {
-    /// Keep `facts` as what this thread's host decision on `host` and `port` read, dropping the
-    /// oldest connection when full.
+    /// Keep `facts` as what this thread's latest decision that asked on `host` and `port` read,
+    /// dropping the oldest connection when full.
     fn keep(&mut self, host: &str, port: u16, facts: EnrichmentFacts) {
         let key = (std::thread::current().id(), host.to_string(), port);
         if !self.facts.contains_key(&key) {
@@ -82,8 +83,19 @@ impl DecidedHosts {
         self.facts.insert(key, facts);
     }
 
-    /// What this thread's latest host decision on `host` and `port` read, while it is kept.
+    /// Whether this thread keeps facts for `host` and `port`.
+    fn holds(&self, host: &str, port: u16) -> bool {
+        !self.facts.is_empty()
+            && self
+                .facts
+                .contains_key(&(std::thread::current().id(), host.to_string(), port))
+    }
+
+    /// What this thread's latest decision that asked on `host` and `port` read, while it is kept.
     fn read(&self, host: &str, port: u16) -> Option<EnrichmentFacts> {
+        if self.facts.is_empty() {
+            return None;
+        }
         self.facts
             .get(&(std::thread::current().id(), host.to_string(), port))
             .cloned()
@@ -153,134 +165,39 @@ impl EgressPolicyInterceptor {
         }
     }
 
-    /// What the declared entries say about a `net:connect` attempt's host. The host decision asks,
-    /// and each address decision of its connection reads what it read, asking again only when no
-    /// host decision of that connection is kept.
-    fn enrichment(&self, effect: &EgressEffectAttempt<'_>) -> EnrichmentFacts {
-        if let EgressEffectAttempt::HttpRequest {
-            port,
-            body_bytes,
-            intercepted,
-            ..
-        } = effect
-            && let Some(request) = body_request(effect)
+    /// Admit `request` with what the box's entries answer about its subject. Each `net:connect`
+    /// decision that asks keeps the answer it read for its connection, and an address decision
+    /// reads the one its connection kept instead of asking again.
+    fn admit(&self, request: &Request<'_>) -> (Result<RequestId, Decision>, EnrichmentFacts) {
+        let connection = match *request {
+            Request::Connect { host, port, ip, .. } => Some((host, port, ip.is_some())),
+            _ => None,
+        };
+        let known = connection
+            .filter(|(_, _, address)| *address)
+            .and_then(|(host, port, _)| {
+                self.decided
+                    .lock()
+                    .ok()
+                    .and_then(|decided| decided.read(host, port))
+            });
+        let asked = known.is_none();
+        let (admitted, facts) = self.policy.admit_enriched(
+            &self.governed,
+            &self.principal,
+            request,
+            self.enricher.as_ref(),
+            known,
+        );
+        // A decision that read its own facts replaces what its connection kept, even with none,
+        // so no later decision reads an earlier connection's answer.
+        if let Some((host, port, _)) = connection.filter(|_| asked)
+            && let Ok(mut decided) = self.decided.lock()
+            && (!facts.is_empty() || decided.holds(host, port))
         {
-            return self.body_enrichment(&request, *port, *body_bytes, *intercepted);
+            decided.keep(host, port, facts.clone());
         }
-        let (host, port, address) = match effect {
-            EgressEffectAttempt::Resolve { host, port } => (*host, *port, None),
-            EgressEffectAttempt::Connect {
-                host,
-                port,
-                address,
-                ..
-            } => (*host, *port, Some(address.ip())),
-            _ => return EnrichmentFacts::NONE,
-        };
-        // With no entry read, no source is asked, so there is nothing to keep or to spare.
-        if self.policy.read_enrichment().is_empty() {
-            return self.enricher.enrich(host);
-        }
-        let Some(ip) = address else {
-            let facts = self.asked(host, None, port);
-            if let Ok(mut decided) = self.decided.lock() {
-                decided.keep(host, port, facts.clone());
-            }
-            return facts;
-        };
-        self.decided
-            .lock()
-            .ok()
-            .and_then(|decided| decided.read(host, port))
-            .unwrap_or_else(|| self.asked(host, Some(ip), port))
-    }
-
-    /// Admit the request `build` makes from `enrichment`, under one hold of the live authority. When
-    /// an answer the screen skipped no longer holds, because a reload landed between the screen and
-    /// the decision, ask the enricher about `effect` and admit with its answer instead, which is
-    /// right under any installed rules; `enrichment` is left holding the facts the decision read.
-    fn admit_screened(
-        &self,
-        effect: &EgressEffectAttempt<'_>,
-        enrichment: &mut EnrichmentFacts,
-        build: impl Fn(&EnrichmentFacts, &dyn Fn(&Request<'_>) -> Option<Admitted>) -> Option<Admitted>,
-    ) -> Result<RequestId, Decision> {
-        let screened = |request: &Request<'_>| {
-            self.policy
-                .admit_screened(&self.governed, &self.principal, request)
-        };
-        if let Some(admitted) = build(enrichment, &screened) {
-            return admitted;
-        }
-        *enrichment = match effect {
-            EgressEffectAttempt::Resolve { host, port }
-            | EgressEffectAttempt::Connect { host, port, .. } => {
-                let facts = self.enricher.enrich(host);
-                if let Ok(mut decided) = self.decided.lock() {
-                    decided.keep(host, *port, facts.clone());
-                }
-                facts
-            }
-            _ => body_request(effect).map_or(EnrichmentFacts::NONE, |request| {
-                self.enricher.enrich_body(&request)
-            }),
-        };
-        let admit = |request: &Request<'_>| {
-            Some(self.policy.admit(&self.governed, &self.principal, request))
-        };
-        *enrichment = std::mem::take(enrichment).declared(self.policy.enrichment_names());
-        build(enrichment, &admit).unwrap_or_else(|| Err(Decision::internal_fault()))
-    }
-
-    /// What the enricher says about `host`, or every entry unanswered with no source asked when the
-    /// installed rules decide this `net:connect` alike whatever a source says, so no source learns
-    /// a name whose answer cannot matter.
-    fn asked(&self, host: &str, ip: Option<IpAddr>, port: u16) -> EnrichmentFacts {
-        let request = Request::Connect {
-            host,
-            ip,
-            port,
-            enrichment: &EnrichmentFacts::NONE,
-        };
-        match self
-            .policy
-            .alike_whatever_answered(&self.principal, &request)
-        {
-            Some(skipped) => self.enricher.skipped(skipped),
-            None => self.enricher.enrich(host),
-        }
-    }
-
-    /// What the body entries say about `request`, or every body entry unanswered with no source
-    /// asked when the installed rules decide this `http:request` alike whatever a source says, so
-    /// no source reads a body whose answer cannot matter.
-    fn body_enrichment(
-        &self,
-        request: &BodyRequest<'_>,
-        port: u16,
-        body_bytes: usize,
-        intercepted: bool,
-    ) -> EnrichmentFacts {
-        if self.policy.read_enrichment().is_empty() {
-            return self.enricher.enrich_body(request);
-        }
-        let decided = Request::Http {
-            host: request.host,
-            port,
-            method: request.method,
-            path: request.path,
-            body_bytes,
-            intercepted,
-            websocket: false,
-            enrichment: EnrichmentFacts::none(),
-        };
-        match self
-            .policy
-            .alike_whatever_answered(&self.principal, &decided)
-        {
-            Some(skipped) => self.enricher.skipped(skipped),
-            None => self.enricher.enrich_body(request),
-        }
+        (admitted, facts)
     }
 
     /// Report the egress door finished once every remote server is terminal.
@@ -404,8 +321,9 @@ impl EgressPolicyInterceptor {
 
 impl EgressEffectInterceptor for EgressPolicyInterceptor {
     fn labels_responses(&self, host: &str) -> bool {
-        !self.policy.response_enrichment().is_empty()
-            && self.enricher.response_limit(host).is_some()
+        self.policy
+            .response_limit(self.enricher.as_ref(), host)
+            .is_some()
     }
 
     fn check_ambiguous_http_path(
@@ -420,51 +338,50 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         &self,
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
-        let mut enrichment = self
-            .enrichment(effect)
-            .declared(self.policy.enrichment_names());
-        let decision = match effect {
+        let (decision, enrichment) = match effect {
             // Name resolution records a request, and a response only when the lookup fails; each
             // address has its own connect attempt.
             EgressEffectAttempt::Resolve { host, port } => {
-                match self.admit_screened(effect, &mut enrichment, |enrichment, admit| {
-                    admit(&Request::Connect {
-                        host,
-                        ip: None,
-                        port: *port,
-                        enrichment,
-                    })
-                }) {
+                let (admitted, facts) = self.admit(&Request::Connect {
+                    host,
+                    ip: None,
+                    port: *port,
+                    enrichment: EnrichmentFacts::none(),
+                });
+                let decision = match admitted {
                     Ok(request_id) => Ok((Some(request_id), (None, None))),
                     Err(Decision::Deny {
                         reason: DenyReason::PolicyPending,
                         ..
                     }) if self.mcp_hosts.contains(*host) => Ok((None, (None, None))),
                     Err(decision) => Err(decision.to_string()),
-                }
+                };
+                (decision, facts)
             }
             EgressEffectAttempt::Connect {
                 host,
                 port,
                 address,
                 ..
-            } => self
-                .admit_screened(effect, &mut enrichment, |enrichment, admit| {
-                    admit(&Request::Connect {
-                        host,
-                        ip: Some(address.ip()),
-                        port: *port,
-                        enrichment,
-                    })
-                })
-                .map_err(|decision| decision.to_string())
-                .map(|request_id| (Some(request_id), (None, None))),
+            } => {
+                let (admitted, facts) = self.admit(&Request::Connect {
+                    host,
+                    ip: Some(address.ip()),
+                    port: *port,
+                    enrichment: EnrichmentFacts::none(),
+                });
+                let decision = admitted
+                    .map_err(|decision| decision.to_string())
+                    .map(|request_id| (Some(request_id), (None, None)));
+                (decision, facts)
+            }
             EgressEffectAttempt::HttpRequest {
                 host,
                 port,
                 method,
                 path,
                 body_bytes,
+                body,
                 intercepted,
                 mcp,
                 mcp_source,
@@ -472,31 +389,41 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 ..
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
-                self.admit_screened(effect, &mut enrichment, |enrichment, admit| {
-                    admit(&Request::Http {
-                        host,
-                        port: *port,
-                        method,
-                        path,
-                        body_bytes: *body_bytes,
-                        intercepted: *intercepted,
-                        websocket: *websocket,
-                        enrichment,
+                let (admitted, facts) = self.admit(&Request::Http {
+                    host,
+                    port: *port,
+                    method,
+                    path,
+                    body_bytes: *body_bytes,
+                    intercepted: *intercepted,
+                    websocket: *websocket,
+                    body: if *websocket {
+                        BodyContent::Unread
+                    } else {
+                        body_content(*body)
+                    },
+                    enrichment: EnrichmentFacts::none(),
+                });
+                let decision = admitted
+                    .map_err(|decision| {
+                        let reason = decision.to_string();
+                        let action = crate::schema::http_action_id(*websocket);
+                        format!("{action} gate: {reason}")
                     })
-                })
-                .map_err(|decision| {
-                    let reason = decision.to_string();
-                    let action = crate::schema::http_action_id(*websocket);
-                    format!("{action} gate: {reason}")
-                })
-                .and_then(|request_id| {
-                    self.mcp_gates(mcp, *mcp_source)
-                        .map(|mcp_grant| (Some(request_id), mcp_grant))
-                })
+                    .and_then(|request_id| {
+                        self.mcp_gates(mcp, *mcp_source)
+                            .map(|mcp_grant| (Some(request_id), mcp_grant))
+                    });
+                (decision, facts)
             }
             // Response release records nothing: the HTTP permit already records the reply.
-            EgressEffectAttempt::ResponseRelease { .. } => Ok((None, (None, None))),
-            _ => Err("policy does not support this egress effect".to_string()),
+            EgressEffectAttempt::ResponseRelease { .. } => {
+                (Ok((None, (None, None))), EnrichmentFacts::NONE)
+            }
+            _ => (
+                Err("policy does not support this egress effect".to_string()),
+                EnrichmentFacts::NONE,
+            ),
         };
 
         // A response entry that a temporal rule reads labels each reply that arrives.
@@ -505,9 +432,9 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 host,
                 websocket: false,
                 ..
-            } if !self.policy.response_enrichment().is_empty() => self
-                .enricher
-                .response_limit(host)
+            } => self
+                .policy
+                .response_limit(self.enricher.as_ref(), host)
                 .map(|limit| (limit, (*host).to_string())),
             _ => None,
         };
@@ -1194,9 +1121,9 @@ impl EgressEffectPermit for LocalPolicyEffectPermit {
         let Some((enricher, _, host)) = &self.enricher else {
             return;
         };
-        self.response = enricher
-            .enrich_response(host, body_content(content))
-            .declared(self.policy.enrichment_names());
+        self.response = self
+            .policy
+            .label_response(enricher.as_ref(), host, body_content(content));
     }
 
     fn record_outcome(self: Box<Self>, outcome: EgressEffectOutcome) -> io::Result<()> {
@@ -1282,31 +1209,6 @@ fn mcp_request<'a>(frame: &McpFrame<'a>) -> Request<'a> {
             arguments: None,
         },
     }
-}
-
-/// An admitted request's token, or the decision that refused it.
-type Admitted = Result<RequestId, Decision>;
-
-/// The body question of an `http:request` that is not a WebSocket handshake, including a message
-/// to a remote MCP server.
-fn body_request<'a>(effect: &EgressEffectAttempt<'a>) -> Option<BodyRequest<'a>> {
-    let EgressEffectAttempt::HttpRequest {
-        host,
-        method,
-        path,
-        body,
-        websocket: false,
-        ..
-    } = *effect
-    else {
-        return None;
-    };
-    Some(BodyRequest {
-        host,
-        method,
-        path,
-        content: body_content(body),
-    })
 }
 
 /// What policy's helpers are told of a body the gateway holds, or does not.

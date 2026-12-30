@@ -150,6 +150,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                     body_bytes: 5,
                     intercepted: true,
                     websocket,
+                    body: policy::BodyContent::Unread,
                     enrichment: policy::EnrichmentFacts::none(),
                 },
                 Outcome::Http {
@@ -268,6 +269,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             body_bytes: 5,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
             enrichment: policy::EnrichmentFacts::none(),
         },
     );

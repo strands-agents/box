@@ -623,6 +623,82 @@ unless { context.input.enrichment.threat.answered };
         assert_eq!(enricher.asked(), 1);
     }
 
+    /// An enricher that counts every call the policy engine makes to it.
+    #[derive(Default)]
+    struct Calls(AtomicUsize);
+
+    impl RequestEnricher for Calls {
+        fn enrich(&self, _host: &str) -> EnrichmentFacts {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            EnrichmentFacts::NONE
+        }
+
+        fn enrich_body(&self, _request: &policy::BodyRequest<'_>) -> EnrichmentFacts {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            EnrichmentFacts::NONE
+        }
+
+        fn enrich_response(
+            &self,
+            _host: &str,
+            _content: policy::BodyContent<'_>,
+        ) -> EnrichmentFacts {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            EnrichmentFacts::NONE
+        }
+
+        fn response_limit(&self, _host: &str) -> Option<usize> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(1024)
+        }
+
+        fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            facts
+        }
+    }
+
+    /// A box that declares no entry decides each resolution, connection and request, and releases
+    /// each response, without calling its enricher at all, not even to note a skip.
+    #[test]
+    fn a_box_with_no_entry_never_calls_its_enricher() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let policy = Arc::new(
+            open(
+                r#"
+@id("allow_connects")
+permit (principal, action == Box::Action::"net:connect", resource);
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+"#,
+                &names(&[]),
+                directory.path(),
+            )
+            .expect("the policy opens"),
+        );
+        let calls = Arc::new(Calls::default());
+        let interceptor = interceptor(&policy, calls.clone());
+
+        for attempt in [resolve("api.example"), connect("api.example")] {
+            assert!(interceptor.intercept(&attempt).is_ok(), "{attempt:?}");
+        }
+        let mut permit = interceptor
+            .intercept(&post(
+                "api.example",
+                egress_gateway::BodyContent::Held(b"{}"),
+            ))
+            .expect("the request is admitted");
+        assert_eq!(permit.response_limit(), None);
+        permit.label_response(egress_gateway::BodyContent::Held(b"{}"));
+        permit
+            .record_outcome(EffectOutcome::Replied {
+                accepted_bytes: 2,
+                status: 200,
+            })
+            .expect("the outcome records");
+        assert_eq!(calls.0.load(Ordering::SeqCst), 0);
+    }
+
     /// An enricher that reloads its box's policy in the window between the screen's skip and the
     /// decision, and answers from a table when it is asked.
     struct ReloadOnSkip {
@@ -1477,6 +1553,7 @@ when { context.input.enrichment.pii.secret && context.input.method != "GET" };
                                 body_bytes: CLEAN_BODY.len(),
                                 intercepted: true,
                                 websocket: false,
+                                body: policy::BodyContent::Unread,
                                 enrichment: &pii(answer.clone()),
                             },
                         );

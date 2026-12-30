@@ -22,12 +22,12 @@ use crate::schema::{
     mcp_tool_action,
 };
 use crate::spelling::{Operator, PolicyWarning};
+#[cfg(feature = "egress-adapter")]
+use crate::{BodyRequest, EnrichmentFacts, EnrichmentHow, EnrichmentSubject, RequestEnricher};
 use crate::{
     Decision, EnrichmentNames, Outcome, PendingToolResponse, PolicyError, PolicyStagingError,
     Principal, Request, RequestId,
 };
-#[cfg(feature = "egress-adapter")]
-use crate::{EnrichmentFacts, EnrichmentHow};
 
 #[derive(Debug, Clone)]
 struct CandidatePolicy {
@@ -290,19 +290,61 @@ impl Authority {
         &self.response_enrichment
     }
 
-    /// Every declared entry of the subject of the `net:connect` or `http:request` `request`
-    /// unanswered when the installed rules decide it alike whatever a read entry answers, and
-    /// `None` when an answer can change the decision.
+    /// Decides the `net:connect` or `http:request` `request` with what the box's entries answer
+    /// about its subject, and returns the facts the decision read. It reads `known` when the caller
+    /// holds an answer about this subject, and otherwise skips the question when the installed
+    /// rules decide the request alike whatever an entry answers, else asks `enricher` without the
+    /// decision lock. Under that lock it checks a skipped answer again, so a reload between the
+    /// skip and the decision makes it ask and decide again.
     #[cfg(feature = "egress-adapter")]
-    pub(super) fn alike_whatever_answered(
+    pub(super) fn decide_enriched(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        enricher: &dyn RequestEnricher,
+        known: Option<EnrichmentFacts>,
+    ) -> (Decision, Option<RequestId>, EnrichmentFacts) {
+        let subject = request.enrichment_subject();
+        let Some(subject) = subject.filter(|_| !self.enrichment.is_empty()) else {
+            let (decision, request_id) =
+                self.decide(governed, principal, ActionRequest::Request(request));
+            return (decision, request_id, EnrichmentFacts::NONE);
+        };
+        let facts = known
+            .unwrap_or_else(|| match self.skips(principal, request, subject) {
+                Some(skipped) => enricher.skipped(skipped),
+                None => asked(enricher, request),
+            })
+            .declared(&self.enrichment);
+        if let Some(enriched) = request.with_enrichment(&facts)
+            && let Some((decision, request_id)) =
+                self.decide_screened(governed, principal, &enriched)
+        {
+            return (decision, request_id, facts);
+        }
+        let facts = asked(enricher, request).declared(&self.enrichment);
+        let enriched = request.with_enrichment(&facts);
+        let (decision, request_id) = self.decide(
+            governed,
+            principal,
+            ActionRequest::Request(enriched.as_ref().unwrap_or(request)),
+        );
+        (decision, request_id, facts)
+    }
+
+    /// Every declared entry of `subject` unanswered when the installed rules decide `request` alike
+    /// whatever a read entry answers, and `None` when an answer can change the decision.
+    #[cfg(feature = "egress-adapter")]
+    fn skips(
         &self,
         principal: &Principal,
         request: &Request<'_>,
+        subject: EnrichmentSubject,
     ) -> Option<EnrichmentFacts> {
         if self.read_enrichment.is_empty() || self.reads_enrichment_history {
             return None;
         }
-        let subject = request.enrichment_subject()?;
         let live = self.live.lock().ok()?;
         live.engine
             .alike_whatever_answered(principal, request, &self.enrichment, &self.read_enrichment)
@@ -623,7 +665,7 @@ impl Authority {
     /// installed rules no longer decide alike whatever an entry answers, so a reload between the
     /// screen and the decision cannot lend the old rules' skip to the new rules.
     #[cfg(feature = "egress-adapter")]
-    pub(super) fn decide_screened(
+    fn decide_screened(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -832,12 +874,6 @@ impl Authority {
             &enrichment.clone().declared(&self.enrichment),
             &response.clone().declared(&self.enrichment),
         )
-    }
-
-    /// The enrichment entries the box declares.
-    #[cfg(feature = "egress-adapter")]
-    pub(super) fn enrichment_names(&self) -> &crate::EnrichmentNames {
-        &self.enrichment
     }
 
     /// Records the `::response` of one completed action whose `input` is a JSON record.
@@ -1762,6 +1798,28 @@ fn is_inert(error: &PolicyError) -> bool {
     )
 }
 
+/// What `enricher` says about the subject of the `net:connect` or `http:request` `request`.
+#[cfg(feature = "egress-adapter")]
+fn asked(enricher: &dyn RequestEnricher, request: &Request<'_>) -> EnrichmentFacts {
+    match *request {
+        Request::Connect { host, .. } => enricher.enrich(host),
+        Request::Http {
+            host,
+            method,
+            path,
+            body,
+            websocket: false,
+            ..
+        } => enricher.enrich_body(&BodyRequest {
+            host,
+            method,
+            path,
+            content: body,
+        }),
+        _ => EnrichmentFacts::NONE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1850,6 +1908,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    body: crate::BodyContent::Unread,
                     enrichment: &crate::EnrichmentFacts::NONE,
                 }),
             )

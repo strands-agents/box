@@ -2926,6 +2926,8 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
+            // The body reaches no decision input: only its entries' answers do.
+            body: _,
             enrichment,
         } => {
             let mut fields = http_fields(
@@ -4565,6 +4567,7 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            body: crate::BodyContent::Unread,
             enrichment: crate::EnrichmentFacts::none(),
         }
     }

@@ -175,8 +175,8 @@ Internationalized domains reach the gateway in punycode form, which rules must a
 
 ### Enrichment before the host decision
 
-Before the first `net:connect` decision on a host, the gateway's policy adapter, in the box's
-trusted process, can ask each `[enrichment.<name>]` helper that some rule reads about the host's DNS
+Before the first `net:connect` decision on a host, the policy engine, in the box's trusted
+process, can ask each `[enrichment.<name>]` helper that some rule reads about the host's DNS
 name. The helper is a host program that Box starts once per run, outside every sandbox, and speaks
 JSON lines to over its stdin and stdout. It grants nothing: its answer is a fact on the request, and the authored policy
 decides, including what an unanswered question means. See [every decision is local, and an
@@ -185,7 +185,13 @@ enrichment helper is the one outside call](decisions.md#every-decision-is-local-
 host](../user/egress.md#ask-an-enrichment-helper-about-each-host) states what the request carries,
 what Box asks, when, and what it keeps.
 
-The adapter asks only when the answer can change the host decision. The host decision runs before
+The gateway's policy adapter only builds the request for each decision, including the body the
+gateway holds for an `http:request`, and passes it to the engine. The engine runs the whole step: it
+checks whether an answer can change the decision, asks through Box's enricher outside the box's one
+decision lock, decides, and records. The helpers are Box processes behind that enricher, so the
+policy crate neither starts a helper nor talks to one.
+
+The engine asks only when the answer can change the host decision. The host decision runs before
 DNS so that a workload cannot carry data out in the labels of a name the gateway refuses, and a
 question to a helper about such a name would carry those labels out anyway. So each time the engine
 installs rules, it also sets apart the stateless rules that read no entry, which decide alike
@@ -195,9 +201,9 @@ whatever a helper answers. A rule that could see an entry is not among them: one
 condition that reads none, as a `forbid` of its own, because that branch alone makes the whole
 `forbid` hold. Dogwood lowers `unless { X }` to `when { !(X) }`, which has no such branch. A rule
 with a temporal clause stays out, because history the screen does not read can change its result.
-Before it asks, the adapter decides the request on those rules alone, in plain Cedar, with no
+Before it asks, the engine decides the request on those rules alone, in plain Cedar, with no
 history event. When one of their `forbid`s holds, or none of their `permit`s does and no other rule
-can permit `net:connect`, the host is refused whatever the helper says. The adapter then asks
+can permit `net:connect`, the host is refused whatever the helper says. The engine then asks
 nothing, and the engine decides and records the request as usual, with every entry unanswered, so
 log-only mode still lets the denial through. When the rules that read no entry reach the same
 verdict on their own, the record names only the determining rules they hold through, including a
@@ -205,8 +211,8 @@ verdict on their own, the record names only the determining rules they hold thro
 that holds only on `answered: false` would otherwise read as a broken helper. When those rules
 cannot tell, or an allow would keep no rule, the record keeps the engine's rules. Each skipped
 entry still reads `answered: false`, and a refusal's reason says that Box did not ask. When the engine cannot sort the rules, it prints a
-`B0217` note, and the adapter asks about every name. When a `when temporal` clause reads an entry,
-the adapter sets nothing apart and asks about every name: a skipped question leaves an unanswered
+`B0217` note, and asks about every name. When a `when temporal` clause reads an entry,
+the engine sets nothing apart and asks about every name: a skipped question leaves an unanswered
 event in history, and a later decision on that history could differ from the one a real answer
 would give. Because this changes which names leave the box, [a reload may not change
 it](policy.md#what-refuses-to-load).
@@ -235,13 +241,13 @@ same decision. It evaluates in plain Cedar and writes no history. With more than
 makes the branch check alone, because each set is one evaluation under the box's one policy lock: one
 table with eight labels gives 257. A reload can install rules between the screen and the decision, so
 the engine checks a skipped answer again under the same lock as the decision, and when the new rules
-could decide differently, the adapter asks and decides again.
+could decide differently, it asks and decides again, still outside that lock.
 
 ### Enrichment before the request decision
 
 A table with `subject = "body"` asks about the body of an `http:request` rather than a host. The
 gateway already holds a request's body, up to 16 MiB, before policy decides the request, so the
-question adds no buffering, and a request no body entry reads streams as before. The adapter sends
+question adds no buffering, and a request no body entry reads streams as before. Box sends
 the body whole or not at all: a body over the table's `max-body-bytes`, a body that streams unread
 past the gateway's limit, and a body whose request names a content coding read unanswered, with
 `large` or `encoded` as how. Sending part of a body would let a workload hide data past the cut.

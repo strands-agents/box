@@ -112,6 +112,7 @@ fn history_example() -> Result<(), PolicyError> {
             body_bytes: 512,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
             enrichment: policy::EnrichmentFacts::none(),
         },
     );

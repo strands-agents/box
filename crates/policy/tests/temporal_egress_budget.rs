@@ -36,6 +36,7 @@ fn request(body_bytes: usize) -> Request<'static> {
         body_bytes,
         intercepted: true,
         websocket: false,
+        body: policy::BodyContent::Unread,
         enrichment: policy::EnrichmentFacts::none(),
     }
 }

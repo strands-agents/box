@@ -680,12 +680,6 @@ impl PolicyEngine {
         )
     }
 
-    /// The enrichment entries the box declares.
-    #[cfg(feature = "egress-adapter")]
-    pub(crate) fn enrichment_names(&self) -> &crate::EnrichmentNames {
-        self.authority.enrichment_names()
-    }
-
     /// Return the loaded engine and source identity.
     #[must_use]
     pub fn effective(&self) -> &EffectivePolicy {
@@ -712,38 +706,55 @@ impl PolicyEngine {
         self.authority.response_enrichment()
     }
 
-    /// Admit the `net:connect` or `http:request` `request` under one hold of the live authority, or
-    /// `None`, with nothing recorded, when an answer the screen skipped no longer holds under the
-    /// installed rules, so the adapter asks and decides again.
+    /// Admit the `net:connect` or `http:request` `request` with what the box's entries answer about
+    /// its subject, asking `enricher` only when an answer can change the decision, and return the
+    /// facts the decision read, which its outcome records. `known` is an answer about this subject
+    /// the caller already holds.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn admit_screened(
+    pub(crate) fn admit_enriched(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
         request: &Request<'_>,
-    ) -> Option<Result<RequestId, Decision>> {
-        let (decision, request_id) = self
+        enricher: &dyn crate::RequestEnricher,
+        known: Option<crate::EnrichmentFacts>,
+    ) -> (Result<RequestId, Decision>, crate::EnrichmentFacts) {
+        let (decision, request_id, facts) = self
             .authority
-            .decide_screened(governed, principal, request)?;
+            .decide_enriched(governed, principal, request, enricher, known);
         let action = ActionRequest::Request(request);
-        Some(
-            match self.conclude(&action.identity(), action.resource(), decision) {
-                Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
-                denied => Err(denied),
-            },
-        )
+        let admitted = match self.conclude(&action.identity(), action.resource(), decision) {
+            Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
+            denied => Err(denied),
+        };
+        (admitted, facts)
     }
 
-    /// Every declared entry of the subject of the `net:connect` or `http:request` `request`
-    /// unanswered when the installed rules decide it alike whatever a read entry answers, whether
-    /// they allow or refuse it, and `None` when an answer can change the decision.
+    /// The longest response body from `host` that `enricher` reads before the workload receives
+    /// it, or `None` when no temporal rule reads a response entry or none asks about `host`.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn alike_whatever_answered(
+    pub(crate) fn response_limit(
         &self,
-        principal: &Principal,
-        request: &Request<'_>,
-    ) -> Option<crate::EnrichmentFacts> {
-        self.authority.alike_whatever_answered(principal, request)
+        enricher: &dyn crate::RequestEnricher,
+        host: &str,
+    ) -> Option<usize> {
+        if self.response_enrichment().is_empty() {
+            return None;
+        }
+        enricher.response_limit(host)
+    }
+
+    /// What the response entries that a temporal rule reads say about one response body from
+    /// `host`, which the request's outcome records; asked only of a response that
+    /// [`Self::response_limit`] gave a limit.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn label_response(
+        &self,
+        enricher: &dyn crate::RequestEnricher,
+        host: &str,
+        content: crate::BodyContent<'_>,
+    ) -> crate::EnrichmentFacts {
+        enricher.enrich_response(host, content)
     }
 
     /// The per-tool refinement for one `tools/call`, and the `::response` an allowed call owes.
@@ -1325,6 +1336,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                body: crate::BodyContent::Unread,
                 enrichment: crate::EnrichmentFacts::none(),
             },
         ]
@@ -2189,6 +2201,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                     body_bytes: 0,
                     intercepted: true,
                     websocket: false,
+                    body: crate::BodyContent::Unread,
                     enrichment: crate::EnrichmentFacts::none(),
                 };
                 let (decision, _) =
