@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,8 +47,8 @@ const WRITE_QUEUE: usize = 64;
 /// busy unless none waits, so one body at the largest `max-body-bytes` can always be asked about.
 const MAXIMUM_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 
-/// The questions in a row that time out, while the helper writes no answer line for as many of
-/// their timeouts, after which Box takes the helper for down and starts it again, so a helper that
+/// The questions in a row that time out, while questions waited as many of their timeouts with no
+/// answer line, after which Box takes the helper for down and starts it again, so a helper that
 /// reads and never answers does not cost every later question its full timeout.
 const MAXIMUM_TIMEOUTS: u32 = 5;
 
@@ -63,15 +64,57 @@ enum Reply {
 /// The questions waiting for a helper's answer, by id, while its stdout is read.
 #[derive(Default)]
 struct Pending {
-    waiting: Mutex<HashMap<u64, SyncSender<Reply>>>,
+    waiting: Mutex<Waiting>,
     /// Whether the process stopped answering: it exited, or wrote a line Box cannot read.
     down: AtomicBool,
     /// The bytes of question lines queued and not yet written or dropped.
     queued: AtomicUsize,
-    /// The questions in a row that timed out since the helper last wrote an answer line.
-    timeouts: AtomicU32,
-    /// When the helper last wrote an answer line, or its handshake.
-    answered: Mutex<Option<Instant>>,
+}
+
+/// The waiting questions, and how long some question waited since the helper last answered.
+#[derive(Default)]
+struct Waiting {
+    questions: HashMap<u64, SyncSender<Reply>>,
+    /// When the current stretch of waiting began, or the last answer line if that came later,
+    /// while some question waits.
+    since: Option<Instant>,
+    /// How long questions waited before `since`, since the last answer line.
+    unanswered: Duration,
+    /// The questions in a row that timed out since the last answer line.
+    timeouts: u32,
+}
+
+impl Waiting {
+    fn insert(&mut self, id: u64, answered: SyncSender<Reply>) {
+        if self.questions.is_empty() {
+            self.since = Some(Instant::now());
+        }
+        self.questions.insert(id, answered);
+    }
+
+    /// Take a question out; when none is left, its waiting counts toward the helper's silence.
+    fn remove(&mut self, id: u64) -> Option<SyncSender<Reply>> {
+        let removed = self.questions.remove(&id);
+        if self.questions.is_empty()
+            && let Some(since) = self.since.take()
+        {
+            self.unanswered += since.elapsed();
+        }
+        removed
+    }
+
+    /// Note an answer line: silence starts again, and counts only while a question waits, so idle
+    /// time is never counted against the helper.
+    fn answered(&mut self) {
+        self.timeouts = 0;
+        self.unanswered = Duration::ZERO;
+        self.since = (!self.questions.is_empty()).then(Instant::now);
+    }
+
+    /// How long some question waited with no answer line.
+    fn silence(&self) -> Duration {
+        self.unanswered + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 /// One line for the writer: a question's, with its `id`, or the handshake.
@@ -81,33 +124,32 @@ struct Line {
 }
 
 impl Pending {
-    /// Note an answer line: the helper is answering, whatever the question.
-    fn answer(&self) {
-        self.timeouts.store(0, Ordering::Release);
-        if let Ok(mut answered) = self.answered.lock() {
-            *answered = Some(Instant::now());
-        }
+    /// Take question `id` out for an answer line, which shows the helper is answering whatever
+    /// the question.
+    fn answer(&self, id: u64) -> Option<SyncSender<Reply>> {
+        let mut waiting = self.waiting.lock().ok()?;
+        let answered = waiting.remove(id);
+        waiting.answered();
+        answered
     }
 
-    /// Count a question that timed out after `timeout`, and say whether the helper is silent:
-    /// [`MAXIMUM_TIMEOUTS`] questions in a row timed out and it wrote no answer line for as many
-    /// timeouts.
-    fn silent(&self, timeout: Duration) -> bool {
-        let timeouts = self.timeouts.fetch_add(1, Ordering::AcqRel) + 1;
-        let quiet = self
-            .answered
-            .lock()
-            .ok()
-            .and_then(|answered| *answered)
-            .is_some_and(|answered| answered.elapsed() >= timeout * MAXIMUM_TIMEOUTS);
-        timeouts >= MAXIMUM_TIMEOUTS && quiet
+    /// Take out question `id`, which timed out after `timeout`, and say whether the helper is
+    /// silent: [`MAXIMUM_TIMEOUTS`] questions in a row timed out, and questions waited as many
+    /// timeouts with no answer line.
+    fn silent(&self, id: u64, timeout: Duration) -> bool {
+        let Ok(mut waiting) = self.waiting.lock() else {
+            return false;
+        };
+        waiting.remove(id);
+        waiting.timeouts += 1;
+        waiting.timeouts >= MAXIMUM_TIMEOUTS && waiting.silence() >= timeout * MAXIMUM_TIMEOUTS
     }
 
     /// Mark the helper down and wake each waiting question, which then reads it down.
     fn fail(&self) {
         self.down.store(true, Ordering::Release);
         if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.clear();
+            waiting.questions.clear();
         }
     }
 }
@@ -127,7 +169,8 @@ impl Running {
         self.pending.down.load(Ordering::Acquire)
     }
 
-    /// Close the helper's stdin, give it [`EXIT_GRACE`] to exit, then kill it.
+    /// Close the helper's stdin, give it [`EXIT_GRACE`] to exit, then kill its process group, so
+    /// a worker that a wrapper started does not outlive the stop.
     fn stop(&self) {
         if let Ok(mut lines) = self.lines.lock() {
             lines.take();
@@ -137,14 +180,24 @@ impl Running {
             return;
         };
         let deadline = Instant::now() + EXIT_GRACE;
-        while Instant::now() < deadline {
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
-            }
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The group outlives its leader while a member runs, so its id still names it here.
+        kill_group(&child);
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// Kill each process of the group that `child` leads.
+fn kill_group(child: &Child) {
+    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+        return;
+    };
+    // SAFETY: `kill` dereferences no pointer; the negative id names the group `child` leads.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
     }
 }
 
@@ -365,11 +418,13 @@ impl Inner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|error| format!("it did not start ({})", error.kind()))?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
+            kill_group(&child);
             let _ = child.kill();
             let _ = child.wait();
             return Err("its pipes did not open".to_string());
@@ -504,7 +559,7 @@ impl Source for Helper {
             .insert(id, answered);
         let forget = || {
             if let Ok(mut waiting) = running.pending.waiting.lock() {
-                waiting.remove(&id);
+                waiting.remove(id);
             }
         };
         // A stalled helper must not let workload bodies pile up in the trusted process.
@@ -543,8 +598,7 @@ impl Source for Helper {
             Ok(Reply::Labels(classification)) => Ok(classification),
             Ok(Reply::Error) => Err(Unanswered::Error),
             Err(RecvTimeoutError::Timeout) => {
-                forget();
-                if running.pending.silent(timeout) {
+                if running.pending.silent(id, timeout) {
                     running.pending.fail();
                 }
                 Err(Unanswered::Timeout)
@@ -595,7 +649,7 @@ fn write_lines(mut stdin: ChildStdin, pending: Arc<Pending>) -> SyncSender<Line>
                     pending
                         .waiting
                         .lock()
-                        .is_ok_and(|waiting| waiting.contains_key(&id))
+                        .is_ok_and(|waiting| waiting.questions.contains_key(&id))
                 });
                 let written = !wanted
                     || stdin
@@ -637,8 +691,7 @@ fn read_answers(
                     return;
                 };
                 if let Some(ready) = ready.take() {
-                    // Silence counts from the handshake, so a slow start is not taken for it.
-                    pending.answer();
+                    // No question waits before the handshake, so a slow start is no silence.
                     let _ = ready.send(Some(line));
                     continue;
                 }
@@ -646,13 +699,8 @@ fn read_answers(
                     pending.fail();
                     return;
                 };
-                pending.answer();
                 let reply = serde_json::from_str::<Answer>(&line).map_or(Reply::Error, reply);
-                let waiting = pending
-                    .waiting
-                    .lock()
-                    .ok()
-                    .and_then(|mut waiting| waiting.remove(&id));
+                let waiting = pending.answer(id);
                 // An answer to a question that already timed out has no one waiting.
                 if let Some(waiting) = waiting {
                     let _ = waiting.try_send(reply);
@@ -714,6 +762,7 @@ echo start >> "$dir/starts"
 env > "$dir/env"
 pwd > "$dir/cwd"
 echo $$ > "$dir/pid"
+if [ -f "$dir/worker" ]; then sleep 300 > /dev/null 2>&1 & echo $! > "$dir/worker-pid"; fi
 if [ -f "$dir/slow-start" ] && [ "$(wc -l < "$dir/starts")" -gt 1 ]; then sleep "$(cat "$dir/slow-start")"; fi
 read -r hello
 if [ -f "$dir/slow-hello" ] && [ "$(wc -l < "$dir/starts")" -eq 1 ]; then sleep "$(cat "$dir/slow-hello")"; fi
@@ -939,8 +988,7 @@ done
             }
             fixture.answered_within("clean.example", Duration::from_secs(5));
         }
-        // Past as many timeouts since the last answer, one more timeout starts a new run.
-        std::thread::sleep(short * MAXIMUM_TIMEOUTS);
+        // One more timeout after the answer starts a new run.
         let answer = fixture
             .helper
             .classify(Question::Host("silent.example"), short);
@@ -949,7 +997,7 @@ done
         assert_eq!(fixture.starts(), 1, "an answer ends each run of timeouts");
     }
 
-    /// Silence counts from the handshake, so a helper that took long to start and then meets a
+    /// No question waits before the handshake, so a helper that took long to start and then meets a
     /// burst of questions that time out together is not taken for down.
     #[test]
     fn a_slow_start_is_not_taken_for_silence() {
@@ -977,6 +1025,107 @@ done
             1,
             "a burst after a slow start keeps the helper"
         );
+    }
+
+    /// Silence counts only while a question waits, so a healthy helper that sat idle and then
+    /// meets a burst of questions that time out together is not taken for down.
+    #[test]
+    fn idle_time_is_not_taken_for_silence() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let short = Duration::from_millis(100);
+        std::thread::sleep(short * (MAXIMUM_TIMEOUTS + 1));
+        std::thread::scope(|scope| {
+            for _ in 0..MAXIMUM_TIMEOUTS {
+                scope.spawn(|| {
+                    let answer = fixture
+                        .helper
+                        .classify(Question::Host("silent.example"), short);
+                    assert!(
+                        matches!(answer, Err(Unanswered::Timeout)),
+                        "{:?}",
+                        answer.err()
+                    );
+                });
+            }
+        });
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        assert_eq!(
+            fixture.starts(),
+            1,
+            "a burst after idle time keeps the helper"
+        );
+    }
+
+    /// An answer line clears the silence before it, so a burst of timeouts after an answer counts
+    /// only its own waiting, not the timeouts the answer ended.
+    #[test]
+    fn an_answer_clears_the_silence_before_it() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        let short = Duration::from_millis(100);
+        for _ in 1..MAXIMUM_TIMEOUTS {
+            let answer = fixture
+                .helper
+                .classify(Question::Host("silent.example"), short);
+            assert!(matches!(answer, Err(Unanswered::Timeout)));
+        }
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        std::thread::scope(|scope| {
+            for _ in 0..MAXIMUM_TIMEOUTS {
+                scope.spawn(|| {
+                    let answer = fixture
+                        .helper
+                        .classify(Question::Host("silent.example"), short);
+                    assert!(
+                        matches!(answer, Err(Unanswered::Timeout)),
+                        "{:?}",
+                        answer.err()
+                    );
+                });
+            }
+        });
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        assert_eq!(
+            fixture.starts(),
+            1,
+            "the answer cleared the earlier silence"
+        );
+    }
+
+    /// Silence after an answer counts while a question that was waiting before it still waits, so
+    /// a helper that stops answering is taken for down though its questions never all end.
+    #[test]
+    fn silence_counts_while_a_question_waits_across_an_answer() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let short = Duration::from_millis(100);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = fixture
+                    .helper
+                    .classify(Question::Host("silent.example"), Duration::from_secs(5));
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                fixture.ask("clean.example").is_ok(),
+                "an answer while one waits"
+            );
+            for _ in 0..MAXIMUM_TIMEOUTS {
+                let answer = fixture
+                    .helper
+                    .classify(Question::Host("silent.example"), short);
+                assert!(
+                    matches!(answer, Err(Unanswered::Timeout)),
+                    "{:?}",
+                    answer.err()
+                );
+            }
+        });
+        fixture.answered_within("clean.example", Duration::from_secs(10));
+        assert_eq!(fixture.starts(), 2, "the silent helper was started again");
     }
 
     /// A body that waits behind a stalled helper and times out is dropped unwritten, so the
@@ -1081,6 +1230,38 @@ done
             "a question waited {:?} for the last process to stop",
             started.elapsed()
         );
+    }
+
+    /// Dropping the helper stops each process still in its process group, such as a wrapper
+    /// script's worker, though the helper itself exits when its stdin closes.
+    #[test]
+    fn a_stopped_helper_takes_its_workers_with_it() {
+        let fixture = Fixture::new(&[]);
+        std::fs::write(fixture.dir.path().join("worker"), "").expect("the marker");
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let worker = fixture.read("worker-pid").trim().to_string();
+        assert!(runs(&worker), "the worker {worker} runs before the stop");
+        let Fixture { dir, helper } = fixture;
+        drop(helper);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runs(&worker) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!runs(&worker), "the helper's worker {worker} still runs");
+        drop(dir);
+    }
+
+    /// Whether process `pid` runs: it exists and is not a zombie that no one reaped yet.
+    fn runs(pid: &str) -> bool {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                let state = String::from_utf8_lossy(&output.stdout);
+                !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+            })
     }
 
     /// Dropping the helper at the end of the run closes its stdin and the process exits.

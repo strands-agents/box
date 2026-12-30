@@ -2067,7 +2067,7 @@ most four starts in one run, and each question asked while it is down reads unan
 no connection waits for a restart. A helper that does not start leaves its entry unanswered, and the
 run goes on. From each process it starts, Box copies at most 64 lines of the helper's stderr to its
 own, each line at most 1 KiB, after `[enrichment.<name>] helper: `. Each of these prints a `B0217` line, and so does the first answer
-that gives a label Box drops, once for each label.
+that gives a label Box drops, once for each label and for at most 16 labels of one entry in a run.
 
 Before the workload starts, Box prints one line on stderr for each table. For a table that a rule
 reads:
@@ -2130,8 +2130,11 @@ has no such limit: a body question is as long as its body in base64, about four 
    `{"id":2,"body_base64":"eyJzc24iOi4uLn0="}`. Box sends no host, method, path, query, or header.
    A request body and a response body are asked the same way. The helper answers it as it answers
    a host. Box keeps no answer about a body, whatever its `ttl_seconds`, so it asks about each body
-   anew.
-4. When the run ends, Box closes the helper's stdin, waits two seconds, and then stops it.
+   anew. A request or response with no body is asked about too, as `{"id":3,"body_base64":""}`,
+   so a helper should answer an empty body at once.
+4. When the run ends, Box closes the helper's stdin, waits two seconds, and then stops each process
+   left in the helper's process group, so a worker the helper started stops with it. A process that
+   left the group can outlive the run.
 
 A line that is not JSON, a line without an `id` or with an `id` that is not a whole number, and a
 line that is too long end the helper: Box stops it, every waiting question reads unanswered, and Box
@@ -2140,9 +2143,11 @@ question alone, and Box keeps no answer about that host: an answer with neither 
 `error`, a `labels` that is not a list, and a label without a `label` or whose `confidence` is not
 `HIGH`, `MEDIUM`, or `LOW`.
 
-A helper that reads questions and answers none also ends: when five questions in a row time out
-and the helper writes no answer line for five of their timeouts, Box stops it and starts it again
-in the background, within the same four starts. A late answer between timeouts keeps it running.
+A helper that reads questions and answers none also ends: when five questions in a row time out,
+and some question has waited, for five timeouts in all, since its last answer line, Box stops it
+and starts it again in the background, within the same four starts. Time when no question waits
+does not count, so a helper that sat idle is not stopped for one burst of slow answers. A late
+answer between timeouts keeps it running.
 
 ## Errors
 

@@ -587,6 +587,14 @@ mod tests {
             );
         }
         assert_eq!(source.calls(), 2, "no body answer is kept");
+        let empty = body(BodyContent::Held(b""));
+        assert_eq!(
+            empty.how(),
+            EnrichmentHow::Asked,
+            "an empty body is asked about"
+        );
+        assert!(empty.is_answered() && empty.labels().is_empty());
+        assert_eq!(source.calls(), 3);
         for (content, how) in [
             (
                 BodyContent::Held(b"ssn 078-05-1120 again"),
@@ -599,7 +607,7 @@ mod tests {
             assert!(!answer.is_answered(), "{content:?}");
             assert_eq!(answer.how(), how, "{content:?}");
         }
-        assert_eq!(source.calls(), 2, "no partial body is asked about");
+        assert_eq!(source.calls(), 3, "no partial body is asked about");
         assert!(
             enricher.enrich("api.example").is_empty(),
             "a host question asks no body entry"
