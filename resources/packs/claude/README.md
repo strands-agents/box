@@ -36,6 +36,12 @@ the box, and a change in the box doesn't reach your settings. `additionalDirecto
 because the box grants no folder outside the project for it. So does
 `disableBypassPermissionsMode`, so `agent.skip-permissions = true` below still works.
 
+Each rule comes in as you wrote it. So a key typed in a rule, such as a token in a `curl` command
+that you allowed, is one the agent can read. Take the key out of the rule in
+`~/.claude/settings.json` before the profile's first run, or set `claude.import-settings = false`
+under `[options]`, which also leaves out your display preferences and your model. If the profile
+has run already, take the key out of the copy in its storage too.
+
 Three places in the box can set the starting mode and add rules:
 
 - Claude Code's own `config/settings.json` in the profile's storage, which starts as that copy.

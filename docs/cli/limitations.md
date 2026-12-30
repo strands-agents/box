@@ -330,6 +330,13 @@ run in, and it follows a link that passes through another one. So keep the skill
 every project folder. Don't link a folder with secrets into your skills: `box` copies what the link
 points to.
 
+`box` copies the files and the settings that a pack names, and it doesn't check what they hold. So
+a key that you typed into one of them comes in too, and the agent can read it. Your Claude Code
+permission rules and your Codex rules are copied this way, and so is each command that you
+approved for Codex. A token in a command that a rule names, such as a `curl` command with an
+`Authorization` header, is in the copy. Keep keys out of those rules, or take them out before the
+profile's first run and out of the copy in the profile's storage.
+
 To turn a copy off, set the agent pack's option under `[options]`, such as
 `claude.import-skills = false`. `box profile show` lists the options a profile takes. An agent pack
 can also bring your agent's hooks into the box, and its README says which hooks run there and what
