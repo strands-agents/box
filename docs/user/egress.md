@@ -279,7 +279,7 @@ another charset, and it refuses a response that says it is in one it can't read.
 | Request or response | What the gateway does |
 |---|---|
 | A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
-| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows every `charset` in it, up to the next `;`, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
+| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;`, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
 | A response whose body starts with a UTF-16 or UTF-32 byte-order mark (`FF FE`, `FE FF`, or `00 00 FE FF`), whatever its `Content-Type` | Ends the response without its body. The client gets an empty or incomplete reply, not a `403`. |
 | A response that names no charset, or one from the list | Delivers the response, with each copy of the credential replaced. |
 | A response with no body, such as one to `HEAD` | Delivers the response, whatever charset it names. |

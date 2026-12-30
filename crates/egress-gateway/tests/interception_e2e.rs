@@ -2137,7 +2137,7 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
     let host = "api.echo.test";
     // (the charset the body is written in, each `Content-Type` of the reply)
-    let cases: [(&str, &[&str]); 18] = [
+    let cases: [(&str, &[&str]); 19] = [
         ("utf-16le", &["application/json; charset=utf-16le"]),
         ("utf-16be", &["application/json; charset=UTF-16BE"]),
         ("utf-16le", &["application/json; charset=\"utf-16\""]),
@@ -2156,6 +2156,8 @@ fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
         ("utf-16le", &["text/plain; x=charset=utf-16"]),
         ("utf-16le", &["text/plain; x=1 charset=utf-16"]),
         ("utf-16le", &["text/plain; x=1,charset=utf-16"]),
+        // A long s in place of the `s`.
+        ("utf-16le", &["text/plain; char\u{17f}et=utf-16"]),
         // A second parameter, and a second header, are read too.
         ("utf-16le", &["text/plain; charset=utf-8; charset=utf-16"]),
         (

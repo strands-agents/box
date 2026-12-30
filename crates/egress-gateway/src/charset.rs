@@ -52,21 +52,31 @@ fn in_ascii_byte_family(charset: &str) -> bool {
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
 /// quotes or spaces around it, and none where `charset` has no value after it.
 pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
-    const NAME: &[u8] = b"charset";
-    // Every `charset` in the value is read, in any letter case and whatever stands before it,
-    // not only one that is a whole parameter name: that can only find one more name to check.
-    content_type
-        .as_bytes()
-        .windows(NAME.len())
-        .enumerate()
-        .filter(|(_, window)| window.eq_ignore_ascii_case(NAME))
-        .filter_map(move |(at, _)| {
-            let rest = &content_type[at + NAME.len()..];
-            let rest = rest.split(';').next().unwrap_or(rest);
-            let (_, value) = rest.split_once('=')?;
-            let value = value.trim().trim_matches('"').trim();
-            (!value.is_empty()).then_some(value)
-        })
+    // Every `charset` in the value is read, whatever stands before it, not only one that is a
+    // whole parameter name: that can only find one more name to check.
+    content_type.char_indices().filter_map(move |(at, _)| {
+        let rest = after_the_word(&content_type[at..])?;
+        let rest = rest.split(';').next().unwrap_or(rest);
+        let (_, value) = rest.split_once('=')?;
+        let value = value.trim().trim_matches('"').trim();
+        (!value.is_empty()).then_some(value)
+    })
+}
+
+/// What follows `charset` at the start of `text`, in any letter case, and with the long s
+/// (U+017F) that some clients read as an `s`.
+fn after_the_word(text: &str) -> Option<&str> {
+    let rest = after_letters(text, "char")?;
+    let rest = after_letters(rest, "s").or_else(|| rest.strip_prefix('\u{17f}'))?;
+    after_letters(rest, "et")
+}
+
+/// What follows `letters` at the start of `text`, in any letter case.
+fn after_letters<'a>(text: &'a str, letters: &str) -> Option<&'a str> {
+    let start = text.get(..letters.len())?;
+    start
+        .eq_ignore_ascii_case(letters)
+        .then(|| &text[letters.len()..])
 }
 
 /// Whether a scan of plain bytes reads a body in `charset`, a whole name in any letter case.
@@ -97,7 +107,8 @@ pub(crate) fn may_start_wide_mark(start: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// Each `charset` parameter of a `Content-Type` value is found, however it is spelled.
+    /// Each charset a `Content-Type` value names is found, wherever it stands and however it is
+    /// spelled.
     #[test]
     fn each_charset_parameter_is_named() {
         for (content_type, names) in [
@@ -145,6 +156,13 @@ mod tests {
             ("text/plain; x=1,charset=utf-16", &["utf-16"]),
             ("a=b charset=utf-16", &["utf-16"]),
             ("text/plain; x=1 CharSet=utf-16", &["utf-16"]),
+            // A long s in place of the `s`, in either letter case of the rest.
+            ("text/plain; char\u{17f}et=utf-16", &["utf-16"]),
+            ("text/plain; CHAR\u{17f}ET=utf-16", &["utf-16"]),
+            ("text/plain; char\u{17f}\u{17f}et=utf-16", &[]),
+            ("text/plain; \u{e9}charset\u{e9}=utf-16", &["utf-16"]),
+            ("char", &[]),
+            ("text/plain; chars", &[]),
             (
                 "text/plain; charset=utf-8, text/plain; charset=utf-16",
                 &["utf-8, text/plain", "utf-16"],
