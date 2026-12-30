@@ -291,6 +291,22 @@ async fn run_l7_legs(
         _ => None,
     };
     let forwarded_bytes = canonical_body.as_ref().map_or(req.body.len(), Vec::len);
+    // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
+    // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
+    // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
+    // compressed one.
+    if mcp_target.is_some() {
+        req.headers.set("Accept-Encoding", "identity");
+    }
+    // These edits come before the credential pass, so a SigV4 signature covers the range fields
+    // that no longer leave.
+    // A response that policy may label is read whole by the helper, so ask for all of it,
+    // uncompressed; otherwise the workload could leave its reply unlabelled by asking for a
+    // compressed one, or have it labelled in fragments by asking for byte ranges.
+    if !websocket && state.effect_interceptor.labels_responses(&connect.host) {
+        req.headers.set("Accept-Encoding", "identity");
+        ask_for_whole_response(&method, &mut req.headers);
+    }
     let mut response_checks = match state.controls.prepare_http_request(
         &mut req,
         body_bytes(forwarded_bytes),
@@ -341,20 +357,6 @@ async fn run_l7_legs(
     // (docs/design/decisions.md#a-re-routed-request-presents-the-backend-as-its-origin).
     if let Some(dial) = backend {
         req.headers.set("Host", backend_host_header(dial));
-    }
-    // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
-    // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
-    // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
-    // compressed one.
-    if mcp_target.is_some() {
-        req.headers.set("Accept-Encoding", "identity");
-    }
-    // A response that policy may label is read whole by the helper, so ask for all of it,
-    // uncompressed; otherwise the workload could leave its reply unlabelled by asking for a
-    // compressed one, or have it labelled in fragments by asking for byte ranges.
-    if !websocket && state.effect_interceptor.labels_responses(&connect.host) {
-        req.headers.set("Accept-Encoding", "identity");
-        ask_for_whole_response(&method, &mut req.headers);
     }
 
     let list_request = if mcp_target
