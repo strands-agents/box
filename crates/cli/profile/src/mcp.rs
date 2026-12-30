@@ -1077,23 +1077,21 @@ pub(crate) fn detect(
             .map(|destination| authority(destination).0.to_string())
             .collect()
     };
-    let mut keyed: BTreeMap<String, String> = mcp
-        .iter()
-        .filter(|(_, entry)| entry.get("type").and_then(toml::Value::as_str) == Some("http"))
-        .flat_map(|(name, entry)| {
-            key_variables(entry)
-                .into_iter()
-                .map(|variable| (variable.to_string(), name.clone()))
-        })
-        .collect();
-    // A table with no `type` gives the detected server of its name no key of its own, but it can
-    // add a backend, whose key goes to no other server. A remote server that the profile declares
-    // holds its variable first, so the server of the table's own name cannot take it from one.
-    for (name, entry) in mcp.iter().filter(|(_, entry)| entry.get("type").is_none()) {
-        for variable in backend_variables(entry) {
+    // Each variable with every table or server that holds it. A table with no `type` gives the
+    // detected server of its name no key of its own, but it can add a backend, whose key goes to
+    // no other server.
+    let mut keyed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, entry) in mcp.iter() {
+        let variables = match entry.get("type").map(toml::Value::as_str) {
+            Some(Some("http")) => key_variables(entry),
+            Some(_) => Vec::new(),
+            None => backend_variables(entry).collect(),
+        };
+        for variable in variables {
             keyed
                 .entry(variable.to_string())
-                .or_insert_with(|| name.clone());
+                .or_default()
+                .push(name.clone());
         }
     }
     let mut hosts: Vec<(String, String)> = Vec::new();
@@ -1259,14 +1257,20 @@ pub(crate) fn detect(
         {
             // Box Core sends a server with a backend to that backend, and its own key nowhere,
             // so a server can name the variable that the backend of its own table reads.
-            if let Some(other) = keyed.get(variable).filter(|other| **other != name) {
+            if let Some(other) = keyed
+                .get(variable)
+                .and_then(|holders| holders.iter().find(|other| **other != name))
+            {
                 servers.skipped.push(skip(format!(
                     "takes its key from {variable}, which the server {other} takes too; the box \
                      gives each key to one remote server"
                 )));
                 continue;
             }
-            keyed.insert(variable.clone(), name.clone());
+            keyed
+                .entry(variable.clone())
+                .or_default()
+                .push(name.clone());
         }
         if let Some(host) = host {
             hosts.push((format!("the server {name}"), host.to_string()));
@@ -6655,6 +6659,8 @@ mod tests {
             ("GATEWAY_KEY", "a-key"),
             ("OTHER_KEY", "a-key"),
             ("OWN_KEY", "a-key"),
+            ("SHARED_KEY", "a-key"),
+            ("TWICE_KEY", "a-key"),
         ];
         let file = host.file(
             ".claude.json",
@@ -6663,7 +6669,9 @@ mod tests {
                 "first": {"url": "https://first.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}"}},
                 "fourth": {"url": "https://fourth.example.com", "headers": {"Authorization": "Bearer ${BROKEN_KEY}"}},
                 "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}},
+                "mid": {"url": "https://mid.example.com", "headers": {"Authorization": "Bearer ${TWICE_KEY}"}},
                 "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}},
+                "shared": {"url": "https://shared.example.com", "headers": {"Authorization": "Bearer ${SHARED_KEY}"}},
                 "third": {"url": "https://third.example.com", "headers": {"Authorization": "Bearer ${ABSENT_KEY}"}}
             }}"#,
         );
@@ -6675,7 +6683,15 @@ mod tests {
              [[absent.backends]]\nurl = \"https://absent-gateway.example.com\"\n\
              auth = { ref = \"env://ABSENT_KEY\" }\n\
              [[broken.backends]]\nurl = \"https://broken-gateway.example.com\"\n\
-             auth = { ref = \"env://BROKEN_KEY\" }",
+             auth = { ref = \"env://BROKEN_KEY\" }\n\
+             [[early.backends]]\nurl = \"https://early-gateway.example.com\"\n\
+             auth = { ref = \"env://SHARED_KEY\" }\n\
+             [[shared.backends]]\nurl = \"https://shared-gateway.example.com\"\n\
+             auth = { ref = \"env://SHARED_KEY\" }\n\
+             [[mid.backends]]\nurl = \"https://mid-gateway.example.com\"\n\
+             auth = { ref = \"env://TWICE_KEY\" }\n\
+             [[zed.backends]]\nurl = \"https://zed-gateway.example.com\"\n\
+             auth = { ref = \"env://TWICE_KEY\" }",
         )
         .expect("TOML");
         let servers = host.detect(
@@ -6699,8 +6715,18 @@ mod tests {
                      remote server"
                 ),
                 (
+                    "early",
+                    "`[mcp.early]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named early"
+                ),
+                (
                     "fourth",
                     "takes its key from BROKEN_KEY, which the server broken takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "mid",
+                    "takes its key from TWICE_KEY, which the server zed takes too; the box \
                      gives each key to one remote server"
                 ),
                 (
@@ -6709,12 +6735,23 @@ mod tests {
                      gives each key to one remote server"
                 ),
                 (
+                    "shared",
+                    "takes its key from SHARED_KEY, which the server early takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
                     "third",
                     "takes its key from ABSENT_KEY, which the server absent takes too; the box \
                      gives each key to one remote server"
                 ),
+                (
+                    "zed",
+                    "`[mcp.zed]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named zed"
+                ),
             ],
-            "a table counts whether its server comes in, cannot come in, or is not found"
+            "a table counts whether its server comes in, cannot come in, or is not found, and \
+             a variable that two tables read goes to the server of neither"
         );
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -6739,54 +6776,46 @@ mod tests {
 
     #[test]
     fn a_backend_of_an_addition_takes_no_key_from_a_server_the_profile_declares() {
-        let mut host = Host::new();
-        host.set = vec![("EARLY_KEY", "a-key"), ("LATE_KEY", "a-key")];
-        let file = host.file(
-            ".claude.json",
-            r#"{"s": {
-                "alpha": {"url": "https://alpha.example.com", "headers": {"Authorization": "Bearer ${LATE_KEY}"}},
-                "zeta": {"url": "https://zeta.example.com", "headers": {"Authorization": "Bearer ${EARLY_KEY}"}}
-            }}"#,
-        );
-        let mut mcp: toml::Table = toml::from_str(
-            "[docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
-             secret.ref = \"env://EARLY_KEY\"\n\
-             [[zeta.backends]]\nurl = \"https://zeta-gateway.example.com\"\n\
-             auth = { ref = \"env://EARLY_KEY\" }\n\
-             [[alpha.backends]]\nurl = \"https://alpha-gateway.example.com\"\n\
-             auth = { ref = \"env://LATE_KEY\" }\n\
-             [wiki]\ntype = \"http\"\ndestinations = [\"wiki.example.com\"]\n\
-             secret.ref = \"env://LATE_KEY\"",
-        )
-        .expect("TOML");
-        let servers = host.detect(
-            &[with_roles(
-                row(&file, &["s"]),
-                &[("headers", "header-references")],
-            )],
-            &mut mcp,
-        );
-        assert_eq!(
-            reasons(&servers),
-            vec![
-                (
-                    "alpha",
-                    "takes its key from LATE_KEY, which the server wiki takes too; the box gives \
-                     each key to one remote server"
-                ),
-                (
-                    "zeta",
-                    "takes its key from EARLY_KEY, which the server docs takes too; the box gives \
-                     each key to one remote server"
-                ),
-            ],
-            "a declared server holds its key, whether its name sorts before the table's or after"
-        );
-        assert_eq!(
-            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["docs", "wiki"],
-            "neither server comes in"
-        );
+        for declared in ["docs", "zeta"] {
+            let mut host = Host::new();
+            host.set = vec![("SHARED_KEY", "a-key")];
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {
+                    "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${SHARED_KEY}"}}
+                }}"#,
+            );
+            let mut mcp: toml::Table = toml::from_str(&format!(
+                "[{declared}]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                 secret.ref = \"env://SHARED_KEY\"\n\
+                 [[own.backends]]\nurl = \"https://gateway.example.com\"\n\
+                 auth = {{ ref = \"env://SHARED_KEY\" }}",
+            ))
+            .expect("TOML");
+            let servers = host.detect(
+                &[with_roles(
+                    row(&file, &["s"]),
+                    &[("headers", "header-references")],
+                )],
+                &mut mcp,
+            );
+            assert_eq!(
+                reasons(&servers),
+                vec![(
+                    "own",
+                    format!(
+                        "takes its key from SHARED_KEY, which the server {declared} takes too; \
+                         the box gives each key to one remote server"
+                    )
+                    .as_str()
+                )],
+                "a declared server holds its key, whether its name sorts before `own` or after"
+            );
+            assert_eq!(
+                mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+                [declared]
+            );
+        }
     }
 
     #[test]
