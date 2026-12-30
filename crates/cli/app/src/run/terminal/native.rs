@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
 /// The mouse modes an agent can turn on, which the activity view replaces while it is open.
@@ -9,12 +11,15 @@ pub(super) struct OutputState {
     sequence: Sequence,
     parameters: Vec<u8>,
     continuation: u8,
+    previous: u8,
     alternate: Option<u16>,
     cursor_hidden: bool,
     synchronized: bool,
     mouse: [bool; MOUSE_MODES.len()],
     /// Whether `box` ended the agent's unfinished sequence on the host, which must not get the rest.
     cut: bool,
+    /// When the agent last wrote what a terminal may answer.
+    pub(super) asked: Option<Instant>,
 }
 
 #[derive(Default, PartialEq)]
@@ -85,6 +90,11 @@ impl OutputState {
     }
 
     fn byte(&mut self, byte: u8) {
+        // ENQ, and a control of two bytes, which some terminals take for the start of a sequence
+        if byte == 0x05 || (self.previous == 0xc2 && (0x80..=0x9f).contains(&byte)) {
+            self.ask();
+        }
+        self.previous = byte;
         self.sequence = match std::mem::take(&mut self.sequence) {
             Sequence::Ground => {
                 self.continuation = match byte {
@@ -105,7 +115,14 @@ impl OutputState {
                     self.parameters.clear();
                     Sequence::Csi
                 }
-                b']' | b'P' | b'X' | b'^' | b'_' => Sequence::String,
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    self.parameters = vec![byte];
+                    Sequence::String
+                }
+                b'Z' => {
+                    self.ask();
+                    Sequence::Ground
+                }
                 b'c' => {
                     self.reset();
                     Sequence::Ground
@@ -124,23 +141,73 @@ impl OutputState {
                     if !self.cut {
                         self.csi(byte);
                     }
+                    if !self.only_draws(byte) {
+                        self.ask();
+                    }
                     Sequence::Ground
                 }
                 0x1b => Sequence::Escape,
                 0x18 | 0x1a => Sequence::Ground,
                 _ => {
-                    if self.parameters.len() < 64 {
-                        self.parameters.push(byte);
-                    }
+                    self.parameter(byte);
                     Sequence::Csi
                 }
             },
             Sequence::String => match byte {
-                0x07 | 0x18 | 0x1a => Sequence::Ground,
-                0x1b => Sequence::Escape,
-                _ => Sequence::String,
+                0x07 | 0x18 | 0x1a | 0x1b => {
+                    // A title, a link and a notification
+                    if !matches!(
+                        self.parameters[..],
+                        [b']', b'0' | b'1' | b'2' | b'8' | b'9', b';', ..]
+                    ) {
+                        self.ask();
+                    }
+                    if byte == 0x1b {
+                        Sequence::Escape
+                    } else {
+                        Sequence::Ground
+                    }
+                }
+                _ => {
+                    self.parameter(byte);
+                    Sequence::String
+                }
             },
         };
+    }
+
+    fn parameter(&mut self, byte: u8) {
+        if self.parameters.len() < 64 {
+            self.parameters.push(byte);
+        }
+    }
+
+    fn ask(&mut self) {
+        if !self.cut {
+            self.asked = Some(Instant::now());
+        }
+    }
+
+    /// Whether no terminal answers the control sequence that ends with `action`.
+    fn only_draws(&self, action: u8) -> bool {
+        match self.parameters.as_slice() {
+            // A terminal reports the state of a few modes when they turn on
+            [b'?', modes @ ..] => match action {
+                b'l' => true,
+                b'h' => !modes
+                    .split(|byte| *byte == b';')
+                    .any(|mode| matches!(mode, b"1004" | b"2031" | b"2048")),
+                _ => false,
+            },
+            // The keyboard protocols
+            [b'<' | b'=' | b'>', ..] => matches!(action, b'm' | b'u'),
+            // The cursor's style
+            [.., b' '] => action == b'q',
+            plain => {
+                plain.iter().all(|byte| (b'0'..=b';').contains(byte))
+                    && !matches!(action, b'c' | b'n' | b't' | b'x')
+            }
+        }
     }
 
     fn csi(&mut self, action: u8) {
@@ -323,6 +390,37 @@ mod tests {
         assert!(state.synchronized());
         state.process(b"\x1b[?2026l");
         assert!(!state.synchronized());
+    }
+
+    #[test]
+    fn output_state_knows_what_a_terminal_may_answer() {
+        let draws = "text é\r\n\x1b[31m\x1b[5;7H\x1b[2J\x1b[?25l\x1b[?2026h\x1b[?1049;2004h\x1b[?1004l\x1b[>1u\
+                     \x1b[<u\x1b[>4;2m\x1b[0 q\x1b7\x1b(B\x1b]0;a title?\x07\x1b]8;;https://a.test/?\x1b\\";
+        let mut state = OutputState::default();
+        state.process(draws.as_bytes());
+        assert!(state.asked.is_none());
+        for question in [
+            "\x05",
+            "\x1bZ",
+            "\u{9b}6n",
+            "\x1b[c",
+            "\x1b[>c",
+            "\x1b[6n",
+            "\x1b[21t",
+            "\x1b[x",
+            "\x1b[?u",
+            "\x1b[>q",
+            "\x1b[?4m",
+            "\x1b[?2026$p",
+            "\x1b[?25;2048h",
+            "\x1b]11;?\x07",
+            "\x1bP$qm\x1b\\",
+            "\x1b_Gi=1,a=q;\x1b\\",
+        ] {
+            let mut state = OutputState::default();
+            state.process(question.as_bytes());
+            assert!(state.asked.is_some(), "{question:?}");
+        }
     }
 
     #[test]

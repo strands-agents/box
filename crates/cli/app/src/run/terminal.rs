@@ -21,6 +21,7 @@ use crate::error::Error;
 use input::Input;
 use log::Log;
 
+mod answers;
 mod input;
 mod log;
 mod mouse;
@@ -668,9 +669,7 @@ fn relay(
         if master_closed && diagnostics_closed {
             if output.is_empty() {
                 if finishing {
-                    termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
-                    terminal.active = false;
-                    return Ok(());
+                    return terminal.hand_back();
                 }
                 if let Some(open) = view.take() {
                     close_view(terminal, &mut output, master, open, &mut nudge)?;
@@ -758,6 +757,14 @@ fn relay(
                 revents: 0,
             },
         ];
+        // The time for an answer runs once the terminal has the question and `box` reads
+        if let Some(asked) = &mut terminal.output_state.asked {
+            if !output.is_empty() || view.is_some() || fds[1].fd == -1 {
+                *asked = Instant::now();
+            } else if asked.elapsed() >= answers::WAIT {
+                terminal.output_state.asked = None;
+            }
+        }
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, 30) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -1098,6 +1105,17 @@ impl Terminal {
         self.active = true;
         Ok(())
     }
+
+    /// Give the terminal back to the shell, without the answers that it still owes the agent.
+    fn hand_back(&mut self) -> io::Result<()> {
+        if self.output_state.asked.take().is_some() {
+            // A terminal that does not answer keeps nobody waiting
+            let _ = answers::read_owed(self);
+        }
+        termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original)?;
+        self.active = false;
+        Ok(())
+    }
 }
 
 impl Drop for Terminal {
@@ -1109,7 +1127,7 @@ impl Drop for Terminal {
             let _ = (&self.output).write_all(b"\x1b[?1049l");
         }
         let _ = restore_screen(&mut &self.output, self.output_state.alternate());
-        let _ = termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original);
+        let _ = self.hand_back();
     }
 }
 
@@ -1698,6 +1716,39 @@ mod tests {
                 std::mem::take(&mut self.output),
             )
         }
+    }
+
+    /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
+    /// user types after it.
+    #[test]
+    fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
+        session.wait(|screen| screen.cursor_position() == (0, 6));
+        let mut shell = session._host_lifetime.try_clone().unwrap();
+        session.child = tempfile::tempfile().unwrap();
+        session._core = tempfile::tempfile().unwrap();
+        let mut answers = b"\x1b]la title\x1b\\\x1b[1;7R".to_vec();
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !asked.ends_with(b"\x1b[6n\x1b8") {
+            let mut byte = [0];
+            if session.host.read(&mut byte).is_ok_and(|count| count == 1) {
+                asked.push(byte[0]);
+                session.screen.process(&byte);
+                if asked.ends_with(b"\x1b[6n") {
+                    let (row, column) = session.screen.screen().cursor_position();
+                    answers.extend(format!("\x1b[{};{}R", row + 1, column + 1).bytes());
+                }
+            }
+            assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
+        }
+        answers.extend(b"typed");
+        session.host.write_all(&answers).unwrap();
+        session.relay.take().unwrap().join().unwrap().unwrap();
+        let mut bytes = [0; 64];
+        let count = shell.read(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes[..count]), "typed");
     }
 
     fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
