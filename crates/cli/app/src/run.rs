@@ -1546,8 +1546,10 @@ pub(crate) fn prepare_tool_scratch(resolved: &Resolved, run: &Path) -> Result<()
         if process.env.get("TMPDIR").map(Path::new) != Some(folder.as_path()) {
             continue;
         }
-        create_real_directory(&folder, run)?; // refuses a link
-        remove_box_written(&folder)?;
+        if let Err(link @ Error::Symlink { .. }) = create_real_directory(&folder, run) {
+            return Err(link);
+        }
+        remove_box_written(&folder)?; // opens a folder that its tool closed
         create_real_directory(&folder, run)?;
     }
     Ok(())

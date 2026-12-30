@@ -6392,6 +6392,8 @@ mod on_the_host {
         std::fs::create_dir_all(&outside).expect("a folder outside the run");
         std::fs::write(outside.join("kept.txt"), "not box's").expect("a file");
         std::os::unix::fs::symlink(&outside, left.join("link")).expect("a link");
+        let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+        std::fs::set_permissions(&left, closed).expect("git closed its folder");
         let again = host
             .launcher()
             .prepare("claude", &host.project(), Some(&name))
