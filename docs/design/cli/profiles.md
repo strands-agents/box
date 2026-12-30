@@ -271,6 +271,27 @@ modes wrong until the agent happens to redraw everything. When `box` stops readi
 writes to its terminal synchronously waits in that write. Claude Code does not: it runs on Bun,
 which queues the write, so it keeps working and its output waits in its own memory.
 
+The view opens between two of the agent's escape sequences, because the terminal would read the first
+bytes of the view as part of an open one. An agent that doesn't finish a sequence or a synchronized
+update within 250 ms (`SEQUENCE_WAIT`) can't keep the view closed: `box` ends the sequence on the
+terminal and drops its rest, which would show as text.
+
+A string that the terminal sends as an answer, such as a color or its name, goes to the agent as a
+whole, also while the view is open. It is never a key of `box`, whatever letters it holds.
+
+`box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
+left unread. It holds that input, so a large paste reaches a slow agent whole. Once more than 16 MiB
+wait (`UNREAD_LIMIT`), `box` drops each new key, answer, and paste as a whole until the agent has read
+some.
+
+At the end of a run, the terminal can still owe the agent an answer, such as where the cursor is, and the
+shell would take it for typed text. When the agent asked anything in the last second that `box` read the
+terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer. A
+terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
+the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
+nothing more, and what the user typed is for the shell. A terminal that doesn't answer holds the shell up for a
+second (`answers::WAIT`).
+
 Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
 agent asks for itself, and `box` takes the key instead. It stops the process group that leads the agent's
 session and the one that gets the keys, gives the terminal its own modes back, and stops its own process group,

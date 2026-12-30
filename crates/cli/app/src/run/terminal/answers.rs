@@ -1,0 +1,69 @@
+//! What the terminal still answers when `box` gives it back to the shell, which would read it as typed.
+
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::os::fd::AsRawFd as _;
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::libc;
+
+use super::{Terminal, write_until};
+
+/// How long a terminal may take to answer.
+pub(super) const WAIT: Duration = Duration::from_secs(1);
+
+/// Read the input up to the answer to a question of `box`, which the terminal sends after each answer
+/// that it owes the agent, and leave what the user types after that to the shell.
+pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
+    let deadline = Instant::now() + WAIT;
+    let (question, answer) = question(terminal.size.ws_col)?;
+    write_until(&mut terminal.output, question.as_bytes(), deadline)?;
+    let mut input = Vec::new();
+    let mut bytes = [0; 64];
+    loop {
+        // how much of the answer is here, so that no read goes past its end
+        let here = (0..=answer.len())
+            .rev()
+            .find(|&length| input.ends_with(&answer.as_bytes()[..length]))
+            .unwrap_or(0);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if here == answer.len() || left.is_zero() {
+            return Ok(());
+        }
+        let mut ready = libc::pollfd {
+            fd: terminal.input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one descriptor that is open for the whole call.
+        if unsafe { libc::poll(&mut ready, 1, left.as_millis() as i32 + 1) } <= 0 {
+            continue;
+        }
+        let missing = (answer.len() - here).min(bytes.len());
+        match nix::unistd::read(ready.fd, &mut bytes[..missing]) {
+            Ok(0) => return Ok(()),
+            Ok(count) => input.extend_from_slice(&bytes[..count]),
+            Err(Errno::EINTR | Errno::EAGAIN) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// A question that every terminal answers, and its answer: where the cursor is, in four random columns.
+/// The agent can ask any fixed question too, and its answer would then pass for this one.
+fn question(columns: u16) -> io::Result<(String, String)> {
+    let mut random = [0; 8];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let columns = random
+        .chunks(2)
+        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]) % columns + 1);
+    let mut question = String::from("\x1b7");
+    let mut answer = String::new();
+    for column in columns {
+        question += &format!("\x1b[1;{column}H\x1b[6n");
+        answer += &format!("\x1b[1;{column}R");
+    }
+    question += "\x1b8";
+    Ok((question, answer))
+}

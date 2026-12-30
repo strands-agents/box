@@ -23,6 +23,8 @@ pub(super) struct Input {
     paste: bool,
     /// Whether the paste in progress reaches the agent, which it does when the view was closed.
     paste_forwarded: bool,
+    /// Whether the terminal is inside an answer to the agent that is a string, such as its colors.
+    answer: bool,
     escape_at: Option<Instant>,
     pub(super) controls: Option<(u16, Heading)>,
     pub(super) files: Vec<(Rect, String)>,
@@ -63,6 +65,7 @@ impl Input {
             pending: Vec::new(),
             paste: false,
             paste_forwarded: false,
+            answer: false,
             escape_at: None,
             controls: None,
             files: Vec::new(),
@@ -84,6 +87,27 @@ impl Input {
                 self.pasted(byte, agent);
                 continue;
             }
+            // Alt with a key sends the same two bytes, and no other key can come right after them.
+            if matches!(self.pending[..], [0x1b, b']' | b'P' | b'X' | b'^' | b'_']) {
+                let start = std::mem::take(&mut self.pending);
+                self.answer = byte >= 0x20;
+                if self.answer {
+                    agent.extend(start);
+                } else {
+                    self.key(&start, agent);
+                }
+            }
+            if self.answer {
+                let end = matches!((&self.pending[..], byte), (b"", 0x07) | (b"\x1b", b'\\'));
+                if end || (self.pending.is_empty() && byte >= 0x20) {
+                    agent.append(&mut self.pending);
+                    agent.push(byte);
+                    self.answer = !end;
+                    continue;
+                }
+                // Any other control byte is a key, so an answer without an end takes none from the user.
+                self.answer = self.pending.is_empty() && byte == 0x1b;
+            }
             if self.pending.is_empty() && byte != 0x1b {
                 self.key(&[byte], agent);
                 continue;
@@ -93,10 +117,8 @@ impl Input {
             }
             self.pending.push(byte);
             let complete = match self.pending.as_slice() {
-                [0x1b] => false,
+                [0x1b] | [0x1b, b'O' | b']' | b'P' | b'X' | b'^' | b'_'] => false,
                 [0x1b, b'[', rest @ ..] => !rest.is_empty() && (0x40..=0x7e).contains(&byte),
-                [0x1b, b'O'] => false,
-                [0x1b, b']', ..] => byte == 7 || self.pending.ends_with(b"\x1b\\"),
                 _ => true,
             };
             if complete || self.pending.len() == 256 {
@@ -105,6 +127,11 @@ impl Input {
                 self.escape_at = None;
             }
         }
+    }
+
+    /// Whether the next byte starts a key, a paste or an answer of its own.
+    pub(super) fn between_units(&self) -> bool {
+        !self.paste && !self.answer
     }
 
     pub(super) fn flush_escape(&mut self, agent: &mut Vec<u8>) {
@@ -132,7 +159,7 @@ impl Input {
             }
             return;
         }
-        if bytes.starts_with(b"\x1b]") || matches!(bytes, b"\x1b[I" | b"\x1b[O") {
+        if matches!(bytes, b"\x1b[I" | b"\x1b[O") {
             agent.extend(bytes);
             return;
         }
@@ -324,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_closed_view_forwards_every_byte_but_its_shortcut() {
-        let keys = b"\x1b[A\x1b[5~\x1bOP\x1bx\x03\rhello q\t\x1c\x1b\x12\x1b[<0;3;4M\x1b[<0;3;4m\x1b[M !!\x1b[I\x1b]11;rgb:0/0/0\x07\x1b[112u\x1b[93;1u";
+        let keys = b"\x1b[A\x1b[5~\x1bOP\x1bx\x1bP\x1bP\x03\rhello q\t\x1c\x1b\x12\x1b[<0;3;4M\x1b[<0;3;4m\x1b[M !!\x1b[I\x1b]11;rgb:0/0/0\x07\x1b[112u\x1b[93;1u";
         let mut input = Input::new();
         input.reload_available = true;
         input.agent_mouse = true;
@@ -471,6 +498,32 @@ mod tests {
         assert!(agent.is_empty());
     }
 
+    /// **What the terminal answers is never a key**: a string of each kind, however long and slow it is.
+    #[test]
+    fn an_answer_of_the_terminal_goes_to_the_agent_and_not_to_the_view() {
+        for kind in [b"\x1b]", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_"] {
+            for end in [b"\x07".as_slice(), b"\x1b\\"] {
+                let answer = [kind.as_slice(), "1$rq✳".as_bytes(), &[b'q'; 300], end].concat();
+                let mut input = open();
+                let mut agent = Vec::new();
+                input.route(&answer[..3], &mut agent);
+                input.escape_at = Some(Instant::now() - Duration::from_millis(100));
+                input.flush_escape(&mut agent);
+                assert!(!input.between_units());
+                for byte in &answer[3..] {
+                    input.route(&[*byte], &mut agent);
+                }
+                assert_eq!(agent, answer);
+                assert!(!input.toggle_view, "{kind:?} {end:?}");
+                input.route(b"q", &mut agent);
+                assert!(input.toggle_view, "a key after the answer");
+            }
+            let mut input = open();
+            input.route(&[kind.as_slice(), b"no end\x1d"].concat(), &mut Vec::new());
+            assert!(input.toggle_view, "a key inside an answer without an end");
+        }
+    }
+
     #[test]
     fn clicks_in_the_view_copy_paths_and_use_its_controls() {
         let mut input = open();
@@ -550,6 +603,7 @@ mod tests {
         let mut agent = Vec::new();
         for byte in pasted {
             input.route(&[*byte], &mut agent);
+            assert_eq!(input.between_units(), !input.paste);
         }
         assert_eq!(agent, pasted);
         assert!(!input.toggle_view);

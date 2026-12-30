@@ -21,6 +21,7 @@ use crate::error::Error;
 use input::Input;
 use log::Log;
 
+mod answers;
 mod input;
 mod log;
 mod mouse;
@@ -33,11 +34,14 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const DECISION_CAPACITY: usize = 8 * 1024;
 /// The most policy decisions the activity view takes before it draws a frame.
 const DECISIONS_PER_FRAME: usize = 8 * 1024;
-/// How long the activity view waits for the agent to finish a synchronized update before it opens.
-const SYNCHRONIZED_WAIT: Duration = Duration::from_millis(250);
+/// How long the activity view and a pause wait for the agent to finish an escape sequence or a
+/// synchronized update.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(250);
 /// The agent output the open activity view holds before `box` stops reading the agent, which a
 /// streaming Claude Code fills in about 100 minutes (docs/design/cli/profiles.md#start-box-core).
 const HELD_LIMIT: usize = 16 * 1024 * 1024;
+/// The input the agent has not read that `box` holds before it drops more, far above a usual paste.
+const UNREAD_LIMIT: usize = 16 * 1024 * 1024;
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
 /// The time that an agent below the shell's lines gets to draw for itself after a pause.
@@ -582,7 +586,7 @@ fn relay(
         }
         if !master_closed
             && output.is_empty()
-            && suspending.is_some_and(|at| may_pause(&terminal.output_state, at))
+            && suspending.is_some_and(|at| may_open(&terminal.output_state, at))
         {
             suspending = None;
             if !pause(terminal, &mut output, master)? {
@@ -699,9 +703,8 @@ fn relay(
             if output.is_empty() {
                 if finishing {
                     if terminal.active {
-                        termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
+                        terminal.hand_back()?;
                     }
-                    terminal.active = false;
                     return Ok(());
                 }
                 if let Some(open) = view.take() {
@@ -739,7 +742,7 @@ fn relay(
                 },
                 // An agent that prints without a break would put a pause off for ever
                 events: (if phase != DisplayPhase::Ready
-                    && !suspending.is_some_and(|at| may_pause(&terminal.output_state, at))
+                    && !suspending.is_some_and(|at| may_open(&terminal.output_state, at))
                     && held < HELD_LIMIT
                     && output.len()
                         + native_startup
@@ -769,11 +772,8 @@ fn relay(
                 } else {
                     terminal.input.as_raw_fd()
                 },
-                events: if pending_input.keyboard < INPUT_LIMIT {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                // Whatever the agent reads, because the keys of `box` are in here too
+                events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
@@ -800,6 +800,14 @@ fn relay(
                 revents: 0,
             },
         ];
+        // The time for an answer runs once the terminal has the question and `box` reads
+        if let Some(asked) = &mut terminal.output_state.asked {
+            if !output.is_empty() || view.is_some() || fds[1].fd == -1 {
+                *asked = Instant::now();
+            } else if asked.elapsed() >= answers::WAIT {
+                terminal.output_state.asked = None;
+            }
+        }
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, 30) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -839,16 +847,14 @@ fn relay(
                         && let Some(at) = opening
                     {
                         // Pass the agent's bytes through up to the first place the view may open.
-                        let mut split = agent.len();
-                        for (index, &byte) in agent.iter().enumerate() {
-                            terminal.output_state.process(&[byte]);
-                            if may_open(&terminal.output_state, at) {
-                                split = index + 1;
-                                break;
-                            }
+                        while let Some((byte, rest)) = agent.split_first()
+                            && !may_open(&terminal.output_state, at)
+                        {
+                            output.extend_from_slice(
+                                terminal.output_state.process(std::slice::from_ref(byte)),
+                            );
+                            agent = rest;
                         }
-                        output.extend_from_slice(&agent[..split]);
-                        agent = &agent[split..];
                         if may_open(&terminal.output_state, at) && !finishing {
                             opening = None;
                             view = Some(open_view(terminal, &mut output));
@@ -856,7 +862,7 @@ fn relay(
                             dirty = true;
                         }
                     }
-                    terminal.output_state.process(agent);
+                    agent = terminal.output_state.process(agent);
                     match &mut view {
                         Some(open) => open.held.extend_from_slice(agent),
                         None => output.extend_from_slice(agent),
@@ -887,11 +893,9 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
+        let whole = input.between_units();
         if fds[1].revents != 0 {
-            let room = bytes
-                .len()
-                .min(INPUT_LIMIT.saturating_sub(pending_input.keyboard));
-            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes[..room]) {
+            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -904,23 +908,18 @@ fn relay(
             }
         }
         input.flush_escape(&mut forwarded_input);
-        pending_input.push(std::mem::take(&mut forwarded_input));
+        pending_input.push(&forwarded_input, whole);
+        forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
         }
     }
 }
 
-/// Whether the activity view may open now: between the agent's escape sequences and characters,
-/// and after the agent's synchronized update or a short wait for it.
+/// Whether the activity view may open or the run pause now: between the agent's escape sequences and
+/// characters and after its synchronized update, or anywhere after a short wait for that.
 fn may_open(state: &native::OutputState, requested: Instant) -> bool {
-    state.boundary() && (!state.synchronized() || requested.elapsed() >= SYNCHRONIZED_WAIT)
-}
-
-/// Whether the run may pause now: where the activity view may open, or anywhere after a short wait, so
-/// that an agent can't put a pause off with a sequence that it never ends.
-fn may_pause(state: &native::OutputState, requested: Instant) -> bool {
-    may_open(state, requested) || requested.elapsed() >= SYNCHRONIZED_WAIT
+    state.boundary() && !state.synchronized() || requested.elapsed() >= SEQUENCE_WAIT
 }
 
 /// Open the activity view on the host's alternate screen, which keeps the agent's screen. An agent
@@ -928,6 +927,7 @@ fn may_pause(state: &native::OutputState, requested: Instant) -> bool {
 fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     let over_alternate = terminal.output_state.alternate().is_some();
     let synchronized = terminal.output_state.synchronized();
+    terminal.output_state.cut(output);
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
@@ -1083,10 +1083,12 @@ pub(super) fn nonblocking_output(output: impl AsFd) -> io::Result<File> {
         .open(nix::unistd::ttyname(output)?)
 }
 
+/// The input that the agent has not read.
 #[derive(Default)]
 struct PendingInput {
-    chunks: VecDeque<(Vec<u8>, usize)>,
-    keyboard: usize,
+    bytes: VecDeque<u8>,
+    /// Whether the agent leaves so much unread that `box` drops what comes.
+    dropping: bool,
     closed: bool,
 }
 
@@ -1099,30 +1101,31 @@ impl PendingInput {
     }
 
     fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.bytes.is_empty()
     }
-    fn push(&mut self, bytes: Vec<u8>) {
-        if self.closed || bytes.is_empty() {
-            return;
+
+    /// Hold `bytes` for the agent, or drop them. Only at a `start` does that change, so a paste or an
+    /// answer of the terminal arrives whole or not at all.
+    fn push(&mut self, bytes: &[u8], start: bool) {
+        if start {
+            self.dropping = self.bytes.len() >= UNREAD_LIMIT;
         }
-        self.keyboard += bytes.len();
-        self.chunks.push_back((bytes, 0));
+        if !self.closed && !self.dropping {
+            self.bytes.extend(bytes);
+        }
     }
+
     fn write(&mut self, master: &mut impl Write) -> io::Result<()> {
-        let Some((bytes, consumed)) = self.chunks.front_mut() else {
+        if self.is_empty() {
             return Ok(());
-        };
-        match master.write(&bytes[*consumed..]) {
+        }
+        match master.write(self.bytes.as_slices().0) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "terminal input write stopped",
             )),
             Ok(n) => {
-                *consumed += n;
-                self.keyboard -= n;
-                if *consumed == bytes.len() {
-                    self.chunks.pop_front();
-                }
+                self.bytes.drain(..n);
                 Ok(())
             }
             Err(e)
@@ -1181,6 +1184,17 @@ impl Terminal {
         self.active = true;
         Ok(())
     }
+
+    /// Give the terminal back to the shell, without the answers that it still owes the agent.
+    fn hand_back(&mut self) -> io::Result<()> {
+        if self.output_state.asked.take().is_some() {
+            // A terminal that does not answer keeps nobody waiting
+            let _ = answers::read_owed(self);
+        }
+        termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original)?;
+        self.active = false;
+        Ok(())
+    }
 }
 
 impl Drop for Terminal {
@@ -1192,7 +1206,7 @@ impl Drop for Terminal {
             let _ = (&self.output).write_all(b"\x1b[?1049l");
         }
         let _ = restore_screen(&mut &self.output, self.output_state.alternate());
-        let _ = termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original);
+        let _ = self.hand_back();
     }
 }
 
@@ -1783,6 +1797,39 @@ mod tests {
         }
     }
 
+    /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
+    /// user types after it.
+    #[test]
+    fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
+        session.wait(|screen| screen.cursor_position() == (0, 6));
+        let mut shell = session._host_lifetime.try_clone().unwrap();
+        session.child = tempfile::tempfile().unwrap();
+        session._core = tempfile::tempfile().unwrap();
+        let mut answers = b"\x1b]la title\x1b\\\x1b[1;7R".to_vec();
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !asked.ends_with(b"\x1b[6n\x1b8") {
+            let mut byte = [0];
+            if session.host.read(&mut byte).is_ok_and(|count| count == 1) {
+                asked.push(byte[0]);
+                session.screen.process(&byte);
+                if asked.ends_with(b"\x1b[6n") {
+                    let (row, column) = session.screen.screen().cursor_position();
+                    answers.extend(format!("\x1b[{};{}R", row + 1, column + 1).bytes());
+                }
+            }
+            assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
+        }
+        answers.extend(b"typed");
+        session.host.write_all(&answers).unwrap();
+        session.relay.take().unwrap().join().unwrap().unwrap();
+        let mut bytes = [0; 64];
+        let count = shell.read(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes[..count]), "typed");
+    }
+
     fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack
             .windows(needle.len())
@@ -1844,6 +1891,23 @@ mod tests {
         session.finish();
     }
 
+    /// **An escape sequence that the agent never finishes can't keep the view closed**, and its rest
+    /// doesn't show as text after the view.
+    #[test]
+    fn the_view_opens_inside_a_sequence_that_the_agent_does_not_finish() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b" title").unwrap();
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        session.child.write_all(b" end\x07 after").unwrap();
+        session.wait(|screen| screen.contents().contains("AGENT after"));
+        session.finish();
+    }
+
     #[test]
     fn a_policy_key_waits_until_the_view_shows_it() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
@@ -1853,7 +1917,7 @@ mod tests {
         assert!(
             session
                 .installs
-                .recv_timeout(Duration::from_millis(300))
+                .recv_timeout(Duration::from_millis(150))
                 .is_err(),
             "policy changed with no view on screen"
         );
@@ -1888,7 +1952,7 @@ mod tests {
         let requested = Instant::now();
         session.type_keys(b"\x1d");
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
-        assert!(requested.elapsed() >= SYNCHRONIZED_WAIT);
+        assert!(requested.elapsed() >= SEQUENCE_WAIT);
         let frame = position(&session.output, b"frame").unwrap();
         assert!(
             position(&session.output[frame..], b"\x1b[?2026l\x1b[?1049h").is_some(),
@@ -1992,6 +2056,43 @@ mod tests {
         session.type_keys(b"b");
         assert_eq!(session.agent_input(1), b"b");
         session.finish();
+    }
+
+    /// **The view opens while the agent reads nothing**, and a large paste still reaches the agent whole.
+    #[test]
+    fn an_agent_that_reads_nothing_does_not_keep_the_view_closed() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        let paste = [b"\x1b[200~", [b'x'; 200 * 1024].as_slice(), b"\x1b[201~"].concat();
+        let keys = [paste.as_slice(), b"\x1d"].concat();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut typed = 0;
+        while typed < keys.len() {
+            match session.host.write(&keys[typed..]) {
+                Ok(count) => typed += count,
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+            assert!(Instant::now() < deadline, "`box` read {typed} bytes");
+        }
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        assert!(session.agent_input(paste.len()) == paste);
+        session.finish();
+    }
+
+    #[test]
+    fn input_over_the_limit_is_dropped_by_the_whole_paste() {
+        let mut pending = PendingInput::default();
+        let limit = vec![b'x'; UNREAD_LIMIT];
+        pending.push(&limit, true);
+        pending.push(b"the rest of a paste", false);
+        assert_eq!(pending.bytes.len(), limit.len() + 19);
+        pending.push(b"the start of the next", true);
+        pending.bytes.clear();
+        pending.push(b"its rest", false);
+        assert!(pending.is_empty());
+        pending.push(b"a key", true);
+        assert_eq!(pending.bytes, b"a key");
     }
 
     #[test]
@@ -2164,17 +2265,15 @@ mod tests {
             }
         }
         let mut pending = PendingInput::default();
-        pending.push(b"keys".to_vec());
-        pending.push(b"\x1b[2;4R".to_vec());
-        pending.push(b"more".to_vec());
+        pending.push(b"keys\x1b[2;4R", true);
+        pending.push(b"more", true);
         let mut writer = ShortWriter(Vec::new(), None);
         pending.write(&mut writer).unwrap();
-        assert_eq!(pending.keyboard, 12);
+        assert_eq!(pending.bytes.len(), 12);
         while !pending.is_empty() {
             pending.write(&mut writer).unwrap();
         }
         assert_eq!(writer.0, b"keys\x1b[2;4Rmore");
-        assert_eq!(pending.keyboard, 0);
 
         writer.0.clear();
         let mut written = 0;
@@ -2191,14 +2290,13 @@ mod tests {
 
         for error in [libc::EIO, libc::EPIPE] {
             let mut pending = PendingInput::default();
-            pending.push(b"keys".to_vec());
+            pending.push(b"keys", true);
             let mut writer = ShortWriter(Vec::new(), Some(io::Error::from_raw_os_error(error)));
             pending.write(&mut writer).unwrap();
-            pending.push(b"more".to_vec());
+            pending.push(b"more", true);
             pending.write(&mut writer).unwrap();
             assert!(writer.0.is_empty());
             assert!(pending.is_empty());
-            assert_eq!(pending.keyboard, 0);
         }
     }
 
