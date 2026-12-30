@@ -1810,6 +1810,8 @@ exec = [{cp:?}]
         Default::default()
     };
     let script = [
+        // the test makes `left` in the folder of another start meanwhile
+        ": > ready; until [ -e made ]; do :; done\n".to_string(),
         check("empty", r#"! compgen -G "$CODE/*" >/dev/null"#),
         check(
             "runs",
@@ -1829,10 +1831,31 @@ exec = [{cp:?}]
     ]
     .concat();
     let run = |flags: &[&str]| {
-        let output = scene
+        let [ready, made] = ["ready", "made"].map(|name| scene.workspace().join(name));
+        let started = scene
             .command_with(&scene.workspace(), "unpacks", flags, &["-c", &script])
-            .output()
-            .expect("box runs");
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("box starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let [directory] = scene.runs().try_into().expect("one run");
+        let left = directory.join("code/1");
+        let stayed = left.exists();
+        std::fs::create_dir_all(&left).expect("a folder");
+        std::fs::write(left.join("left"), "").expect("a file");
+        std::fs::write(&made, "").expect("a file");
+        let output = started.wait_with_output().expect("box runs");
+        assert!(
+            !stayed,
+            "{flags:?}: the start removes what a killed run left"
+        );
+        for file in [&ready, &made] {
+            std::fs::remove_file(file).expect("a file");
+        }
         succeeded(&output);
         assert_eq!(
             stdout(&output),
@@ -1842,7 +1865,6 @@ exec = [{cp:?}]
             "{flags:?}: {}",
             stderr(&output)
         );
-        let [directory] = scene.runs().try_into().expect("one run");
         assert!(!directory.join("code").exists(), "{flags:?}: it is removed");
         directory
     };
