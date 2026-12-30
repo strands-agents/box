@@ -46,7 +46,7 @@ impl Observations {
             targets.iter().map(|target| McpTarget {
                 path: &target.path,
                 format: match target.kind {
-                    Format::Json | Format::Jsonc => McpFormat::Json,
+                    Format::Json => McpFormat::Json,
                     Format::Toml => McpFormat::Toml,
                 },
                 key: &target.key,

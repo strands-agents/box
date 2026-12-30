@@ -97,11 +97,9 @@ impl Edit {
     /// `copy` with each `set` row applied, or `None` when it already holds each value.
     pub(crate) fn rewrite(&self, copy: &str) -> Result<Option<String>, Failure> {
         let mut document = Document::parse(self.kind, copy)?;
-        // a `jsonc` copy with the same values keeps its comments
-        let before = (self.kind == Format::Jsonc).then(|| document.text());
         document.set(&self.set)?;
         let text = document.text();
-        Ok((text != before.as_deref().unwrap_or(copy)).then_some(text))
+        Ok((text != copy).then_some(text))
     }
 
     /// A new file that holds only the `set` values, or `None` when the row sets nothing.
@@ -110,7 +108,7 @@ impl Edit {
             return Ok(None);
         }
         let empty = match self.kind {
-            Format::Json | Format::Jsonc => "{}",
+            Format::Json => "{}",
             Format::Toml => "",
         };
         let mut document = Document::parse(self.kind, empty)?;
@@ -145,9 +143,7 @@ enum Document {
 impl Document {
     fn parse(kind: Format, text: &str) -> Result<Self, Failure> {
         match kind {
-            Format::Json | Format::Jsonc => {
-                kind.parse(text).map(Self::Json).map_err(Failure::Parse)
-            }
+            Format::Json => kind.parse(text).map(Self::Json).map_err(Failure::Parse),
             Format::Toml => text
                 .parse::<DocumentMut>()
                 .map(Self::Toml)
@@ -675,7 +671,7 @@ mod tests {
     {
         for kind in [Format::Json, Format::Toml] {
             let (string_parent, table_key, list_key) = match kind {
-                Format::Json | Format::Jsonc => (
+                Format::Json => (
                     r#"{"projects": "none"}"#,
                     r#"{"projects": {"/Users/me/my.app": {"trust_level": {"a": "b"}}}}"#,
                     r#"{"projects": {"/Users/me/my.app": {"trust_level": ["a"]}}}"#,
@@ -771,30 +767,15 @@ mod tests {
         assert_eq!(typed(Format::Toml, &values()).rewrite(&text), Ok(None));
     }
 
-    /// **A comment in a `jsonc` copy stops no run and stays** until a value changes.
-    #[test]
-    fn a_jsonc_copy_keeps_its_comments_until_a_value_changes() {
-        let edit = edit(Format::Jsonc, Some(&[&["model"]]), &[(&["theme"], "dark")]);
-        let copy = "{\n  // mine\n  \"model\": \"o3\",\n  \"theme\": \"dark\",\n}";
-        assert_eq!(edit.rewrite(copy), Ok(None));
-        let changed = edit.rewrite(&copy.replace("dark", "light"));
-        let text = changed.expect("read").expect("a new text");
-        assert_eq!(
-            serde_json::from_str::<Value>(&text).expect("JSON"),
-            serde_json::json!({"model": "o3", "theme": "dark"})
-        );
-        let filled = edit.fill("{ /* mine */ }", r#"{"model": "o4"}"#);
-        assert!(filled.expect("read").is_some());
-    }
-
     #[test]
     fn a_file_that_is_not_its_kind_is_refused() {
         let json = edit(Format::Json, None, &[(&["a"], "b")]);
         assert!(matches!(json.rewrite("a = 1"), Err(Failure::Parse(_))));
-        assert!(matches!(
-            json.rewrite("// a comment\n{}"),
-            Err(Failure::Parse(_))
-        ));
+        let commented = json.rewrite("{\n  // mine\n  \"c\": 1,\n}");
+        assert_eq!(
+            commented,
+            Ok(Some("{\n  \"c\": 1,\n  \"a\": \"b\"\n}\n".to_string()))
+        );
         let toml = edit(Format::Toml, None, &[(&["a"], "b")]);
         assert!(matches!(toml.rewrite("{\"a\": 1}"), Err(Failure::Parse(_))));
     }
@@ -1038,25 +1019,6 @@ mod tests {
             fill: true,
             ..edit(Format::Json, Some(keep), &[])
         }
-    }
-
-    /// **A `jsonc` row reads comments and trailing commas in the host file**, and writes the copy as
-    /// plain JSON, on the first copy and on each fill.
-    #[test]
-    fn a_jsonc_row_reads_comments_in_the_host_file_and_writes_plain_json() {
-        let host = "{\n  // mine\n  \"model\": \"m\", /* and */ \"theme\": \"dark\",\n}";
-        let mut row = filling(&[&["model"], &["theme"]]);
-        assert!(matches!(row.first_copy(host), Err(Failure::Parse(_))));
-        row.kind = Format::Jsonc;
-        let (copy, _) = row.first_copy(host).expect("a first copy");
-        assert_eq!(copy, "{\n  \"model\": \"m\",\n  \"theme\": \"dark\"\n}\n");
-        assert_eq!(
-            row.fill("{\"model\": \"box\"}", host).expect("a fill"),
-            Some((
-                "{\n  \"model\": \"box\",\n  \"theme\": \"dark\"\n}\n".to_string(),
-                vec![path(&["theme"])]
-            ))
-        );
     }
 
     #[test]
