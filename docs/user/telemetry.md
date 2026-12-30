@@ -258,7 +258,7 @@ them, and no record carries a body. `.how` says how Box got the answer:
 |---|---|
 | `asked` | The helper answered this decision's question. |
 | `cache` | Box held an answer from an earlier question. |
-| `skipped` | Box asked nothing, because the policy decides the request alike whatever the helper answers, or because the table's `skip-hosts` names the host. [Ask an enrichment helper about each host](egress.md#ask-an-enrichment-helper-about-each-host) states when that is. |
+| `skipped` | Box asked nothing, because the policy decides the request alike whatever the helper answers, or because the table's `skip-hosts` names the host. [Ask an enrichment helper about each host](egress.md#ask-an-enrichment-helper-about-each-host) states when that is. The record then names only the rules that decide the request whatever the helper answers, when there are such rules, and a refusal's `strands.box.policy.reason` says that Box did not ask the table. |
 | `address` | The host is an IP address, which Box never asks about. |
 | `unread` | No rule reads the entry. |
 | `timeout` | The helper did not answer within `timeout`. |

@@ -370,6 +370,9 @@ impl EffectiveDecision {
     /// State what each enrichment entry answered about this connection's destination or this
     /// request's body.
     fn enriched(mut self, facts: EnrichmentFacts) -> Self {
+        if let (EffectiveVerdict::Deny, Some(reason)) = (&self.verdict, &mut self.reason) {
+            reason.push_str(&skipped_entries(&self.action, &facts));
+        }
         self.enrichment = facts;
         self
     }
@@ -1400,6 +1403,21 @@ fn decision_cause(reason: &DenyReason) -> DecisionCause {
         DenyReason::PolicyPending => DecisionCause::PolicyPending,
         DenyReason::InternalFault => DecisionCause::InternalFault,
     }
+}
+
+/// The words a refusal's reason adds for each entry of `facts` that Box did not ask, about an
+/// `action` request, so the record says the helper was not asked and why.
+fn skipped_entries(action: &str, facts: &EnrichmentFacts) -> String {
+    let why = if action == r#"Box::Action::"net:connect""# {
+        "no answer could change the decision"
+    } else {
+        "no answer could change the decision or its table skips this host"
+    };
+    facts
+        .iter()
+        .filter(|(_, answer)| answer.how() == policy::EnrichmentHow::Skipped)
+        .map(|(name, _)| format!("; Box did not ask [enrichment.{name}], because {why}"))
+        .collect()
 }
 
 /// A refusal's class, in words an operator reads rather than a type name.

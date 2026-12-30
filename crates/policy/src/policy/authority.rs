@@ -613,7 +613,7 @@ impl Authority {
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>) {
         match self.live.lock() {
-            Ok(live) => self.decide_in(&live, governed, principal, request),
+            Ok(live) => self.decide_in(&live, governed, principal, request, false),
             Err(_) => (Decision::internal_fault(), None),
         }
     }
@@ -648,16 +648,25 @@ impl Authority {
         {
             return None;
         }
-        Some(self.decide_in(&live, governed, principal, ActionRequest::Request(request)))
+        Some(self.decide_in(
+            &live,
+            governed,
+            principal,
+            ActionRequest::Request(request),
+            skipped,
+        ))
     }
 
-    /// Decides through the ready live authority `live` and denies every other state.
+    /// Decides through the ready live authority `live` and denies every other state, naming only
+    /// the rules that decide it whatever an entry answers when `skipped`, because it carries an
+    /// answer the screen skipped.
     fn decide_in(
         &self,
         live: &LiveAuthority,
         governed: &GovernedBox,
         principal: &Principal,
         request: ActionRequest<'_>,
+        skipped: bool,
     ) -> (Decision, Option<RequestId>) {
         // Each entry's answer carries one `Bool` per label it declares, whoever built the facts.
         let declared = match &request {
@@ -741,6 +750,12 @@ impl Authority {
                     return (Decision::no_match(), None);
                 }
                 let (mut decision, request_id) = live.engine.decide(governed, principal, request);
+                #[cfg(feature = "egress-adapter")]
+                if skipped && let ActionRequest::Request(inner) = request {
+                    decision = live.engine.attributed_unread(principal, inner, decision);
+                }
+                #[cfg(not(feature = "egress-adapter"))]
+                let _ = skipped;
                 if ambiguous && decision.is_allow() {
                     decision = Decision::no_match();
                 }

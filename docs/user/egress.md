@@ -905,7 +905,11 @@ What Box asks, and when:
 - **Only a label in `labels`, at `min-confidence` or above, reaches policy.** Box drops the rest.
 
 Each `net:connect` decision record states what each table answered and how Box got the answer,
-including `skipped` for a refusal for which Box asked no helper, as above. [A
+including `skipped` for a decision for which Box asked no helper, as above. Where the rules
+that read no entry decide it on their own, a skipped decision names only those rules. So a host
+that no rule permits names no rule, even when a `forbid` that reads `answered` also matches. A
+skipped refusal's reason says that Box did not ask the table, because no answer could change the
+decision. [A
 decision](telemetry.md#a-decision) lists the keys.
 
 <a id="a-connection-to-an-ip-address"></a>

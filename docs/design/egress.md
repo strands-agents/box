@@ -199,7 +199,12 @@ Before it asks, the adapter decides the request on those rules alone, in plain C
 history event. When one of their `forbid`s holds, or none of their `permit`s does and no other rule
 can permit `net:connect`, the host is refused whatever the helper says. The adapter then asks
 nothing, and the engine decides and records the request as usual, with every entry unanswered, so
-log-only mode still lets the denial through. When the engine cannot sort the rules, it prints a
+log-only mode still lets the denial through. When the rules that read no entry reach the same
+verdict on their own, the record names only the determining rules they hold through, including a
+`forbid` through a `||` branch that reads none, or the default refusal when none holds. A `forbid`
+that holds only on `answered: false` would otherwise read as a broken helper. When those rules
+cannot tell, or an allow would keep no rule, the record keeps the engine's rules. Each skipped
+entry still reads `answered: false`, and a refusal's reason says that Box did not ask. When the engine cannot sort the rules, it prints a
 `B0217` note, and the adapter asks about every name. When a `when temporal` clause reads an entry,
 the adapter sets nothing apart and asks about every name: a skipped question leaves an unanswered
 event in history, and a later decision on that history could differ from the one a real answer

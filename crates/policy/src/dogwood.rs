@@ -715,6 +715,91 @@ impl DogwoodEngine {
         )
     }
 
+    /// `decision`, made on `request` with an entry Box skipped, naming only the rules that decide
+    /// it whatever an entry answers: it drops each determining rule that reads an entry unless the
+    /// rules that read none hold through it, and names the default refusal when a refusal keeps no
+    /// rule. It returns `decision` as it was when the rules that read no entry decide otherwise or
+    /// cannot tell, or when an allow would keep no rule.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn attributed_unread(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        decision: Decision,
+    ) -> Decision {
+        let (Some(screen), Some(subject)) = (&self.screen, request.enrichment_subject()) else {
+            return decision;
+        };
+        let Some((permitted, held)) =
+            crate::schema::to_unbound_cedar_request(principal, request, &self.request_schema.cedar)
+                .ok()
+                .and_then(|cedar| screen.decided_unread(&cedar, subject))
+        else {
+            return decision;
+        };
+        let (allowed, reason) = match &decision {
+            Decision::Allow {
+                would_deny: None, ..
+            } => (true, None),
+            Decision::Deny {
+                reason: reason @ (DenyReason::Forbidden | DenyReason::NoMatch),
+                ..
+            } => (false, Some(reason.clone())),
+            _ => return decision,
+        };
+        if allowed != permitted {
+            return decision;
+        }
+        let Ok(engine) = self.engine.lock() else {
+            return decision;
+        };
+        let installed = engine.list();
+        let statement = |token: &str| {
+            installed
+                .iter()
+                .find(|entry| entry.token.0 == token)
+                .map(|entry| entry.statement.as_str())
+        };
+        let kept = decision
+            .attribution()
+            .iter()
+            .filter(|entry| {
+                statement(&entry.token).is_none_or(|rule| {
+                    held.contains(rule) || screen.reads(rule).is_none_or(|reads| !reads)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(engine);
+        if kept.len() == decision.attribution().len() || (allowed && kept.is_empty()) {
+            return decision;
+        }
+        let resource = decision.resource().to_string();
+        let rule = kept
+            .first()
+            .map(|entry| entry.rule.clone())
+            .unwrap_or_else(RuleId::default_deny);
+        if allowed {
+            return Decision::Allow {
+                rule,
+                attribution: kept,
+                resource,
+                would_deny: None,
+            };
+        }
+        let reason = if kept.is_empty() {
+            DenyReason::NoMatch
+        } else {
+            reason.unwrap_or(DenyReason::Forbidden)
+        };
+        Decision::Deny {
+            reason,
+            rule,
+            attribution: kept,
+            resource,
+        }
+    }
+
     /// Decide one request at the current point in history.
     pub(crate) fn decide(
         &self,

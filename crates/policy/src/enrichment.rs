@@ -497,6 +497,11 @@ pub(crate) struct AnswerScreen {
     /// Every stateless `forbid`, then every stateless `permit`, or `None` when a rule with a
     /// temporal clause reads an entry, so that its verdict can follow an answer.
     exact: Option<(cedar_policy::PolicySet, cedar_policy::PolicySet)>,
+    /// Each installed rule's text by position, and whether it reads an entry, or empty when the
+    /// installed texts are not one rule each.
+    rules: Vec<(String, bool)>,
+    /// The position of the installed rule that each policy of `fixed` comes from, by its id.
+    fixed_rules: BTreeMap<String, usize>,
 }
 
 impl AnswerScreen {
@@ -541,13 +546,24 @@ impl AnswerScreen {
         let mut forbids = cedar_policy::PolicySet::new();
         let mut permits = cedar_policy::PolicySet::new();
         let mut exact = true;
+        let mut rules: Vec<(String, bool)> = if temporal.len() == installed.len() {
+            installed.iter().map(|rule| (rule.clone(), false)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut fixed_rules = BTreeMap::new();
         for policy in lowered.as_cedar().policies() {
-            let stateless = lowered
+            let position = lowered
                 .rule_ref(policy.id().as_ref())
-                .and_then(|rule| temporal.get(rule.rule_index))
+                .map(|rule| rule.rule_index);
+            let stateless = position
+                .and_then(|position| temporal.get(position))
                 .is_some_and(|uses_temporal| !uses_temporal);
             let est = policy.to_json().ok()?;
             let reads = reads_enrichment(&est["conditions"]);
+            if reads && let Some(rule) = position.and_then(|position| rules.get_mut(position)) {
+                rule.1 = true;
+            }
             let permit = policy.effect() == cedar_policy::Effect::Permit;
             if stateless {
                 if permit {
@@ -560,6 +576,7 @@ impl AnswerScreen {
             }
             if stateless && !reads {
                 fixed.add(policy.clone()).ok()?;
+                fixed_rules.extend(position.map(|position| (policy.id().to_string(), position)));
             } else if permit {
                 other_permit.extend(
                     [EnrichmentSubject::Host, EnrichmentSubject::Body]
@@ -569,6 +586,7 @@ impl AnswerScreen {
             } else if stateless {
                 for (ordinal, branch) in unread_branches(&est).into_iter().enumerate() {
                     let id = cedar_policy::PolicyId::new(format!("{}#{ordinal}", policy.id()));
+                    fixed_rules.extend(position.map(|position| (id.to_string(), position)));
                     fixed
                         .add(cedar_policy::Policy::from_json(Some(id), branch).ok()?)
                         .ok()?;
@@ -584,7 +602,50 @@ impl AnswerScreen {
             fixed: Some((fixed, entities)),
             other_permit,
             exact: exact.then_some((forbids, permits)),
+            rules,
+            fixed_rules,
         })
+    }
+
+    /// What the rules that read no entry decide about `request`, of `subject`, whatever an entry
+    /// answers: whether they permit it, and the text of each installed rule they hold through, or
+    /// `None` when they leave the decision to a rule that reads an entry or cannot be evaluated.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn decided_unread(
+        &self,
+        request: &cedar_policy::Request,
+        subject: EnrichmentSubject,
+    ) -> Option<(bool, BTreeSet<&str>)> {
+        let (policies, entities) = self.fixed.as_ref()?;
+        if self.rules.is_empty() {
+            return None;
+        }
+        let response = cedar_policy::Authorizer::new().is_authorized(request, policies, entities);
+        if response.diagnostics().errors().next().is_some() {
+            return None;
+        }
+        let held = response
+            .diagnostics()
+            .reason()
+            .map(|id| {
+                let position = self.fixed_rules.get(&id.to_string())?;
+                self.rules.get(*position).map(|(rule, _)| rule.as_str())
+            })
+            .collect::<Option<BTreeSet<&str>>>()?;
+        let permitted = response.decision() == cedar_policy::Decision::Allow;
+        // A refusal no `permit` of theirs stands behind is theirs only when no other rule can
+        // permit the action.
+        (permitted || !held.is_empty() || !self.other_permit.contains(&subject))
+            .then_some((permitted, held))
+    }
+
+    /// Whether the installed rule `rule` reads an entry, or `None` when it is not installed.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn reads(&self, rule: &str) -> Option<bool> {
+        self.rules
+            .iter()
+            .find(|(installed, _)| installed == rule)
+            .map(|(_, reads)| *reads)
     }
 
     /// Whether the fixed rules refuse `request`, of `subject`, whatever an entry answers: one of

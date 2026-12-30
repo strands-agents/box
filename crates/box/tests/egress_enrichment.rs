@@ -101,6 +101,21 @@ fn rules(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Each list of policies that determined a decision, from the run's decision records.
+fn determining_ids(root: &Path) -> Vec<Vec<String>> {
+    values_of(root, "strands.box.policy.determining.ids")
+        .into_iter()
+        .map(|value| {
+            value["arrayValue"]["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id["stringValue"].as_str().map(str::to_string))
+                .collect()
+        })
+        .collect()
+}
+
 /// Each value of the attribute `key` on the run's decision records.
 fn values_of(root: &Path, key: &str) -> Vec<serde_json::Value> {
     let text = std::fs::read_to_string(root.join("private/telemetry/records.jsonl"))
@@ -168,16 +183,16 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
         "a clean name passes policy and fails only at resolution: {clean}"
     );
 
-    // An unasked entry reads unanswered, so `require_answer` refuses this name as well as
-    // `no_exfil`, and the record names one of the two forbids.
+    // An unasked entry reads unanswered, so `require_answer` holds as well as `no_exfil`, but
+    // only `no_exfil` refuses the name whatever the helper says, and the record names it alone.
     let skipped = probe(&box_, "c2vjcmv0.exfil.invalid");
-    let refusing = rules(&box_.root());
+    let determining = determining_ids(&box_.root());
     assert!(
         skipped.contains("status=403")
-            && refusing
+            && determining
                 .last()
-                .is_some_and(|rule| ["no_exfil", "require_answer"].contains(&rule.as_str())),
-        "a forbid refuses the name: {refusing:?} {skipped}"
+                .is_some_and(|ids| ids == &["no_exfil".to_string()]),
+        "the forbid that reads no entry alone refuses the name: {determining:?} {skipped}"
     );
     assert_eq!(
         helper.asked(),
@@ -189,6 +204,98 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
             "stringValue": "skipped"
         })),
         "the decision record says the question was skipped"
+    );
+}
+
+/// A box that permits one host by name and refuses each host its helper did not answer about.
+const NAMED_HOST_POLICY: &str = r#"
+@id("allow_named")
+permit(principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "named.invalid" };
+@id("require_answer")
+forbid(principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
+"#;
+
+/// A host no rule permits is refused whatever the helper says, so Box never asks it, and the
+/// record names the default refusal and says the entry was skipped, never the forbid that reads
+/// the unasked entry.
+#[test]
+fn a_host_no_rule_permits_is_refused_by_default_and_never_asked() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    let box_ = Request::with_config(
+        "enrichment-unpermitted",
+        NAMED_HOST_POLICY,
+        &helper.table("threat", &[], ""),
+    )
+    .expect();
+
+    let output = probe(&box_, "unnamed.invalid");
+    let refusing = rules(&box_.root());
+    let determining = determining_ids(&box_.root());
+    assert!(
+        output.contains("status=403")
+            && refusing == ["<default-deny>"]
+            && determining
+                .iter()
+                .flatten()
+                .all(|id| id != "require_answer"),
+        "no permit matched, and no rule that reads the entry is named: {refusing:?} \
+         {determining:?} {output}"
+    );
+    assert!(helper.asked().is_empty(), "the helper is never asked");
+    assert_eq!(
+        attribute_values(&box_.root(), "threat", "how"),
+        [serde_json::json!({ "stringValue": "skipped" })]
+    );
+    assert_eq!(
+        values_of(&box_.root(), "strands.box.policy.reason"),
+        [serde_json::json!({
+            "stringValue": "no permit matched; Box did not ask [enrichment.threat], because no \
+                            answer could change the decision"
+        })],
+        "the reason says why the helper was not asked"
+    );
+}
+
+/// A box that permits one host by name and refuses a labelled host under one domain.
+const WATCHED_DOMAIN_POLICY: &str = r#"
+@id("allow_named")
+permit(principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "named.invalid" };
+@id("block_watched")
+forbid(principal, action == Box::Action::"net:connect", resource)
+when { context.input.host like "*.watched.invalid" && context.input.enrichment.threat.malware };
+"#;
+
+/// A host its permit allows and no forbid can refuse is allowed without asking the helper, and the
+/// record names the permit and says the entry was skipped.
+#[test]
+fn a_skipped_allow_keeps_its_permit() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    let box_ = Request::with_config(
+        "enrichment-skipped-allow",
+        WATCHED_DOMAIN_POLICY,
+        &helper.table("threat", &[], ""),
+    )
+    .expect();
+
+    let output = probe(&box_, "named.invalid");
+    let allowing = rules(&box_.root());
+    assert!(
+        !output.contains("status=403") && allowing == ["allow_named"],
+        "the permit allows the host and the record names it: {allowing:?} {output}"
+    );
+    assert!(helper.asked().is_empty(), "the helper is never asked");
+    assert_eq!(
+        attribute_values(&box_.root(), "threat", "how"),
+        [serde_json::json!({ "stringValue": "skipped" })]
     );
 }
 
