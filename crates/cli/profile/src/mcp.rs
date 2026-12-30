@@ -6586,6 +6586,7 @@ mod tests {
         ];
         host.egress = toml::from_str(
             "[model]\ndestinations = [\"api.model.example.com\"]\n\
+             [[model.backends]]\nurl = \"https://open.example.com\"\n\
              [[model.backends]]\nurl = \"https://backend.example.com\"\n\
              auth = { ref = \"env://BACKEND_KEY\" }",
         )
