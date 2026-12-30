@@ -2028,7 +2028,7 @@ it with no quoting. It cannot be one of the words `true`, `false`, `if`, `then`,
 | `timeout` | string | `"500ms"` | How long Box waits for one answer. A whole number followed by `ms`, `s`, `m`, or `h`, from `1ms` to `30s`; a bare number, such as `500`, is refused. A helper that does not answer in time leaves the host unanswered. |
 | `start-timeout` | string | `"10s"` | How long Box waits for the helper to say it is ready, from `1ms` to `10m`, written as `timeout` is. |
 | `max-age` | string | `"1h"` | The longest Box keeps an answer, from `1s` to `1h`, written as `timeout` is. Box keeps an answer for the time the helper states, and never longer than `max-age`. |
-| `pass-env` | string array | none | The names of variables in the environment of `strands-box` that the helper also receives. It cannot name `PATH` or `HOME`. |
+| `pass-env` | string array | none | The names of variables in the environment of `strands-box` that the helper also receives. It cannot name `PATH`, `HOME`, or `PYTHONNOUSERSITE`. |
 | `reads` | string array | none | Absolute paths that the helper reads, such as its own configuration. Box refuses a grant that reaches one, as it does for a [secret source's `reads`](#secret-sourcescheme). |
 
 ```toml
@@ -2046,7 +2046,9 @@ The file refuses a table that breaks a rule of this table, or holds a key it doe
 loads, before any box state exists, and the refusal names the table and the key.
 
 The helper runs outside every sandbox, as the operator. It starts with an empty environment except
-`PATH=/usr/bin:/bin`, the operator's `HOME`, and each `pass-env` variable, in the directory `/`. Box
+`PATH=/usr/bin:/bin`, `PYTHONNOUSERSITE=1`, the operator's `HOME`, and each `pass-env` variable, in
+the directory `/`. As with a secret source, a helper in Python therefore doesn't load the packages
+that `pip install --user` put under your home; see [a secret source's environment](#secret-sourcescheme). Box
 checks the program as it checks a [secret source's program](#secret-sourcescheme): it must be a
 regular file that the workload and its tools cannot write, and Box protects every symbolic link on
 the route to it. It keeps the files that the helper's `command` runs from the workload as it does

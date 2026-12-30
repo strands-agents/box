@@ -25,6 +25,10 @@ const FIXED_PATH: &str = "/usr/bin:/bin";
 /// The directory a helper starts in.
 const WORKING_DIRECTORY: &str = "/";
 
+/// Keeps a helper in Python from loading code out of the per-user package folder under `HOME`,
+/// which a workload can hold a write grant over.
+const NO_USER_PACKAGES: &str = "PYTHONNOUSERSITE";
+
 /// How many times one run starts a helper, counting the first.
 pub(crate) const MAXIMUM_STARTS: usize = 4;
 
@@ -335,10 +339,13 @@ impl Helper {
 }
 
 impl Inner {
-    /// The environment of the helper: the fixed `PATH`, the operator's `HOME`, and each variable
-    /// of `pass-env` that is set.
+    /// The environment of the helper: the fixed `PATH`, [`NO_USER_PACKAGES`], the operator's
+    /// `HOME`, and each variable of `pass-env` that is set.
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let mut composed = vec![(OsString::from("PATH"), OsString::from(FIXED_PATH))];
+        let mut composed = vec![
+            (OsString::from("PATH"), OsString::from(FIXED_PATH)),
+            (OsString::from(NO_USER_PACKAGES), OsString::from("1")),
+        ];
         composed.extend(
             std::iter::once("HOME")
                 .chain(self.pass_env.iter().map(String::as_str))
@@ -788,8 +795,9 @@ done
         }
     }
 
-    /// The helper starts with the fixed `PATH`, the operator's `HOME`, each `pass-env` variable,
-    /// no other variable of Box's environment, and `/` as its working directory.
+    /// The helper starts with the fixed `PATH`, `PYTHONNOUSERSITE=1`, the operator's `HOME`, each
+    /// `pass-env` variable, no other variable of Box's environment, and `/` as its working
+    /// directory.
     #[test]
     fn a_helper_starts_with_a_composed_environment_in_the_root_directory() {
         let fixture = Fixture::new(&["CARGO_PKG_NAME"]);
@@ -801,12 +809,16 @@ done
             .filter_map(|line| line.split_once('=').map(|(name, _)| name))
             .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_" | "OLDPWD"))
             .collect();
-        let mut wanted = BTreeSet::from(["PATH", "CARGO_PKG_NAME"]);
+        let mut wanted = BTreeSet::from(["PATH", NO_USER_PACKAGES, "CARGO_PKG_NAME"]);
         if std::env::var_os("HOME").is_some() {
             wanted.insert("HOME");
         }
         assert_eq!(names, wanted, "the helper's environment is composed: {env}");
         assert!(env.lines().any(|line| line == format!("PATH={FIXED_PATH}")));
+        assert!(
+            env.lines()
+                .any(|line| line == format!("{NO_USER_PACKAGES}=1"))
+        );
         assert_eq!(fixture.read("cwd").trim(), WORKING_DIRECTORY);
     }
 

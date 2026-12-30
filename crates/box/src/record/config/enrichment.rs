@@ -430,7 +430,8 @@ fn refuse_labels(entry: &EnrichmentEntry) -> Result<(), String> {
     }
 }
 
-/// Refuse a `pass-env` entry that is not a variable name, or that names `PATH` or `HOME`.
+/// Refuse a `pass-env` entry that is not a variable name, or that names `PATH`, `HOME`, or
+/// `PYTHONNOUSERSITE`.
 fn refuse_pass_env(entry: &EnrichmentEntry) -> Result<(), String> {
     for variable in &entry.pass_env {
         if variable.is_empty()
@@ -442,7 +443,7 @@ fn refuse_pass_env(entry: &EnrichmentEntry) -> Result<(), String> {
                 "pass-env names {variable:?}, which is not a variable name"
             ));
         }
-        if matches!(variable.as_str(), "PATH" | "HOME") {
+        if matches!(variable.as_str(), "PATH" | "HOME" | "PYTHONNOUSERSITE") {
             return Err(format!(
                 "pass-env names {variable}, which every helper receives from Box"
             ));
@@ -652,6 +653,10 @@ pub(crate) mod tests {
             (
                 format!("{TABLE}pass-env = [\"PATH\"]\n"),
                 "pass-env names PATH",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"PYTHONNOUSERSITE\"]\n"),
+                "pass-env names PYTHONNOUSERSITE",
             ),
             (
                 format!("{TABLE}pass-env = [\"A-B\"]\n"),
