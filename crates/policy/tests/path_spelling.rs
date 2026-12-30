@@ -800,6 +800,11 @@ fn a_lower_case_request_method_is_refused_with_the_spelling_to_write() {
             r#""G*""#,
         ),
         (
+            "http:request",
+            r#"when { ["GET", "put"].contains(context.input.method) }"#,
+            r#""PUT""#,
+        ),
+        (
             "net:connect",
             r#"when temporal { formerly within 1h (
                 Box::Action::"http:request"::response{ input.method: "post" }) }"#,
@@ -834,6 +839,7 @@ fn a_lower_case_request_method_is_refused_with_the_spelling_to_write() {
         let upper = clause
             .replace("\"delete\"", "\"DELETE\"")
             .replace("\"g*\"", "\"G*\"")
+            .replace("\"put\"", "\"PUT\"")
             .replace("\"post\"", "\"POST\"")
             .replace("\"Get\"", "\"GET\"");
         assert_ne!(upper, clause);
