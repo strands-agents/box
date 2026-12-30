@@ -6,8 +6,8 @@
 //! | First | each port on `0.0.0.0`, let go at once | the bind conflicts with every IPv4 socket on the port, so a port in use refuses the start |
 //! | Before the agent starts | each port on each IPv4 address beyond the loopback | a bind rule names a port on every address, so a box program could listen where another machine reaches it |
 //! | When an address appears, until the port's server listens | the port on that address, or the box stops | no hold covers the new address yet |
-//! | Once the port's server listens on `127.0.0.1` | `0.0.0.0`, then the port on each address once more, or the box stops | a later bind of the port conflicts on every address, a new one too |
-//! | From then on, once a second | the port on each address without a hold, or the box stops | an address can come back with a socket that was bound to it before |
+//! | Once the port's server listens on `127.0.0.1` | `0.0.0.0` | a later bind of the port conflicts on every address, a new one too |
+//! | When an address appears after that | nothing on `0.0.0.0` for a moment, then the port on that address, or the box stops, and `0.0.0.0` again | only a bind without `SO_REUSEADDR` finds a connection that a program of the box already accepted there |
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -18,17 +18,14 @@ use tokio::net::TcpSocket;
 
 use crate::error::{BoxError, SuperviseError};
 
-/// How long the watcher waits between looks while the agent's server starts.
+/// How long the watcher waits between looks while the agent starts.
 const QUICK: Duration = Duration::from_millis(20);
 
-/// How long the watcher waits between looks once the server has taken longer than `QUICK_FOR`.
+/// How long the watcher waits between looks after `QUICK_FOR`; one look costs 15 microseconds.
 const SLOW: Duration = Duration::from_millis(250);
 
 /// How long the watcher looks every `QUICK`.
 const QUICK_FOR: Duration = Duration::from_secs(10);
-
-/// How long the watcher waits between looks once the box holds every wildcard.
-const RESTING: Duration = Duration::from_secs(1);
 
 /// Lists this host's IPv4 addresses beyond the loopback.
 type Addresses = fn() -> std::io::Result<Vec<Ipv4Addr>>;
@@ -68,7 +65,7 @@ impl OwnPorts {
             .spawn(move || watch.run(&stopped, breached))
             .map_err(|error| {
                 refuse(format!(
-                    "box can't start watching the agent's ports: {error}"
+                    "box can't start watching the agent's ports: {error}. Start the box again"
                 ))
             })?;
         Ok(Self {
@@ -83,7 +80,8 @@ impl OwnPorts {
         let reason = (&mut self.breach).await.unwrap_or_else(|_| {
             // The watcher keeps its sender until the box ends, so a closed channel is a watcher
             // that died.
-            "box stopped watching the agent's ports, so it stopped the run".to_string()
+            "box stopped watching the agent's ports, so it stopped the run. Start the box again"
+                .to_string()
         });
         SuperviseError::LoopbackPort { reason }.into()
     }
@@ -106,9 +104,7 @@ impl Watch {
                 let _ = stop.recv();
                 return;
             }
-            let interval = if self.ports.iter().all(Port::holds_wildcard) {
-                RESTING
-            } else if started.elapsed() < QUICK_FOR {
+            let interval = if started.elapsed() < QUICK_FOR {
                 QUICK
             } else {
                 SLOW
@@ -127,9 +123,6 @@ impl Watch {
             port.hold(&addresses)?;
             if !port.holds_wildcard() && listens_on_loopback(port.number) {
                 port.hold(&[Ipv4Addr::UNSPECIFIED])?;
-                // The wildcard lets stand an earlier bind of the agent's on an address that appeared
-                // after the last look.
-                port.hold(&list(self.addresses)?)?;
             }
         }
         Ok(())
@@ -139,7 +132,7 @@ impl Watch {
 fn list(addresses: Addresses) -> Result<Vec<Ipv4Addr>, String> {
     addresses().map_err(|error| format!(
             "box can't list this Mac's addresses: {error}. It can't keep other machines off the agent's \
-             ports, so the run can't go on"
+             ports, so the run can't go on. Start the box again"
         ))
 }
 
@@ -176,23 +169,24 @@ impl Port {
         self.held.contains_key(&Ipv4Addr::UNSPECIFIED)
     }
 
-    /// Bind the port on each of `addresses` that no hold covers yet, with `SO_REUSEADDR` only for and
-    /// beside the wildcard: with it, the same address alone conflicts, so the server's `127.0.0.1` and
-    /// the other holds stay.
+    /// Bind the port on each of `addresses` that no hold covers yet, with `SO_REUSEADDR` for the wildcard
+    /// alone: with it, only a socket on the same address conflicts, and an accepted connection does not.
     fn hold(&mut self, addresses: &[Ipv4Addr]) -> Result<(), String> {
         for &address in addresses {
             if self.held.contains_key(&address) {
                 continue;
             }
-            let reuse = address.is_unspecified() || self.holds_wildcard();
-            match bound(address, self.number, reuse) {
+            // A bind with no option conflicts with the box's own wildcard.
+            self.held.remove(&Ipv4Addr::UNSPECIFIED);
+            match bound(address, self.number, address.is_unspecified()) {
                 Ok(socket) => _ = self.held.insert(address, socket),
                 // Gone since the list was read.
                 Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {}
                 Err(error) => {
                     return Err(format!(
                         "box can't reserve port {} on {address}: {error}. Other machines could reach \
-                         a program there, so the run can't go on",
+                         a program there, so the run can't go on. Stop the program that uses the port, \
+                         or name another port, and start the box again",
                         self.number
                     ));
                 }
@@ -346,23 +340,6 @@ mod macos_tests {
             == Some(libc::EADDRINUSE)
     }
 
-    /// **Before the agent starts, the box holds its port on every IPv4 address beyond the loopback**, and
-    /// `127.0.0.1` stays free for the agent's server. `macos_own_ports` compares the list with `ifconfig`.
-    #[test]
-    fn a_port_is_held_beyond_the_loopback_before_the_agent_starts() {
-        let addresses = addresses().expect("this Mac's addresses");
-        if addresses.is_empty() {
-            println!("skipping: this Mac has no IPv4 address beyond the loopback");
-            return;
-        }
-        let number = a_free_port();
-        let _held = Port::taken_at_start(number, &addresses).expect("the port is free");
-        for &address in &addresses {
-            assert!(conflicts(address, number, true), "the box holds {address}");
-        }
-        taken(LOOPBACK, number).expect("the agent's server binds 127.0.0.1");
-    }
-
     /// **A port that any IPv4 socket uses refuses the start**, whatever the address: a listener on
     /// `127.0.0.1`, a dual-stack listener on `[::]`, which answers IPv4 callers too, and the port of
     /// a connection that closed and still waits in the kernel.
@@ -429,6 +406,35 @@ mod macos_tests {
         assert!(conflicts(LOOPBACK, waiting, true), "the box holds it");
     }
 
+    /// **A free address that appears once the wildcard is held is held too, and the wildcard after it**: the
+    /// box's own wildcard does not count as another socket.
+    #[test]
+    fn a_new_address_is_held_and_the_wildcard_again() {
+        // The Mac's own addresses stand in for one that appears.
+        static APPEARED: AtomicBool = AtomicBool::new(false);
+        fn appeared() -> std::io::Result<Vec<Ipv4Addr>> {
+            if APPEARED.load(SeqCst) {
+                addresses()
+            } else {
+                no_address()
+            }
+        }
+        let new = addresses().expect("this Mac's addresses");
+        if new.is_empty() {
+            println!("skipping: this Mac has no IPv4 address beyond the loopback");
+            return;
+        }
+        let port = a_free_port();
+        let mut watch = watch(&[port], appeared);
+        let _server = std::net::TcpListener::bind((LOOPBACK, port)).expect("the agent's server");
+        watch.look().expect("the wildcard");
+        APPEARED.store(true, SeqCst);
+        watch.look().expect("the new addresses");
+        for address in new.into_iter().chain([WILDCARD]) {
+            assert!(conflicts(address, port, true), "the box holds {address}");
+        }
+    }
+
     /// **An address that appears with one port already bound by another socket stops the box**, which
     /// keeps every other hold until the run ends.
     #[tokio::test]
@@ -456,21 +462,31 @@ mod macos_tests {
         assert!(conflicts(LOOPBACK, free, true), "the other hold stays");
     }
 
-    /// **An address that the agent bound just before the wildcard fails the hold**: the wildcard sets
-    /// `SO_REUSEADDR` and lets that bind stand, so the box looks at the addresses once more.
+    /// **A connection that a program of the box accepted on a new address stops the box**, also when it has
+    /// closed its listener since: a bind with `SO_REUSEADDR` would succeed beside the connection.
     #[test]
-    fn an_address_bound_before_the_wildcard_fails_the_hold() {
-        static LISTED: AtomicBool = AtomicBool::new(false);
-        // The server's own bind stands in for the agent's bind on the address that appears after the
-        // first list.
+    fn an_accepted_connection_on_a_new_address_fails_the_hold() {
+        // `127.0.0.1` stands in for the address that appears.
+        static APPEARED: AtomicBool = AtomicBool::new(false);
         fn appeared() -> std::io::Result<Vec<Ipv4Addr>> {
-            let later = LISTED.swap(true, SeqCst);
-            Ok(later.then_some(LOOPBACK).into_iter().collect())
+            Ok(APPEARED
+                .load(SeqCst)
+                .then_some(LOOPBACK)
+                .into_iter()
+                .collect())
         }
         let port = a_free_port();
         let mut watch = watch(&[port], appeared);
-        let _server = a_server(port);
-        let refused = watch.look().expect_err("the bind there fails the hold");
+        let server = std::net::TcpListener::bind((LOOPBACK, port)).expect("the agent's server");
+        watch.look().expect("the wildcard");
+        let _caller =
+            std::net::TcpStream::connect((LOOPBACK, port)).expect("another machine calls");
+        // The first caller is the box, which asked whether the server listens.
+        let _accepted = [(); 2].map(|()| server.accept().expect("the agent accepts"));
+        drop(server);
+        assert!(!conflicts(LOOPBACK, port, true), "the option hides it");
+        APPEARED.store(true, SeqCst);
+        let refused = watch.look().expect_err("the connection is still there");
         assert!(
             refused.contains(&format!("port {port} on 127.0.0.1")),
             "{refused}"
@@ -503,24 +519,19 @@ mod macos_tests {
             LOOKS.fetch_add(1, SeqCst);
             Ok(BACK.load(SeqCst).then_some(LOOPBACK).into_iter().collect())
         }
-        // The watcher slows down once it holds every wildcard. A probe of a wildcard before that
-        // could meet the watcher's own bind.
-        let looks_slow_down = || {
-            (0..50).any(|_| {
-                let before = LOOKS.load(SeqCst);
-                std::thread::sleep(QUICK * 10);
-                LOOKS.load(SeqCst) == before
-            })
+        // A probe of a wildcard before the watcher holds it could meet the watcher's own bind.
+        let wait_for_a_whole_look = || {
+            let before = LOOKS.load(SeqCst);
+            while LOOKS.load(SeqCst) < before + 2 {
+                std::thread::sleep(QUICK);
+            }
         };
         let (first, second) = (a_free_port(), a_free_port());
         let mut held = OwnPorts::hold_with(&[first, second], counted).expect("the holds");
         let _second = a_server(second);
-        std::thread::sleep(QUICK * 5);
-        let looked = LOOKS.load(SeqCst);
-        std::thread::sleep(QUICK * 10);
-        assert!(LOOKS.load(SeqCst) > looked, "it goes on for the other port");
+        wait_for_a_whole_look();
         let _first = a_server(first);
-        assert!(looks_slow_down(), "the watcher rests once both listen");
+        wait_for_a_whole_look();
         for port in [first, second] {
             assert!(
                 conflicts(WILDCARD, port, true),
@@ -530,7 +541,7 @@ mod macos_tests {
         let quiet = tokio::time::timeout(QUICK * 5, held.breached()).await;
         assert!(quiet.is_err(), "no failure while the box runs on");
         BACK.store(true, SeqCst);
-        let breach = tokio::time::timeout(RESTING * 5, held.breached())
+        let breach = tokio::time::timeout(SLOW * 20, held.breached())
             .await
             .expect("the watcher still looks");
         assert!(breach.to_string().contains("on 127.0.0.1"), "{breach}");

@@ -103,8 +103,8 @@ that never listen:
 | --- | --- | --- |
 | Before the agent starts | the port on each IPv4 address beyond the loopback | a conflict on each of those addresses, and so on `0.0.0.0` |
 | When an address appears, until the server listens | the port on the new address | a conflict there too |
-| Once the server listens on `127.0.0.1` | `0.0.0.0`, then the port on each address once more, with `SO_REUSEADDR` | a conflict on every address, a new one too |
-| From then on, once a second | the port on each address that has no hold | nothing new: this look finds a socket that was bound before |
+| Once the server listens on `127.0.0.1` | `0.0.0.0`, with `SO_REUSEADDR` | a conflict on every address, a new one too |
+| When an address appears after that | nothing on `0.0.0.0` for a moment, then the port on the new address, and `0.0.0.0` again | a conflict on every address |
 
 Three kernel rules make this work. They were measured on macOS 26:
 
@@ -112,10 +112,12 @@ Three kernel rules make this work. They were measured on macOS 26:
    a wildcard, and a bind of `0.0.0.0` with no option conflicts with every IPv4 socket on the port.
    Before the
    agent starts, such a bind of `0.0.0.0` finds a port that is in use, a dual-stack `[::]` listener
-   and a closed connection that still waits included. With `SO_REUSEADDR`, only the same address
-   conflicts. So Box binds the wildcard only after the server holds `127.0.0.1`. The wildcard then
-   lets stand a bind of the agent's on an address that appeared after Box's last look, so Box binds
-   the port on each address once more, and stops the box when one of them is taken.
+   and a closed connection that still waits included. With `SO_REUSEADDR`, only a socket that is not
+   connected conflicts, and only at the same address. So Box binds the wildcard with the option, once
+   the server holds `127.0.0.1`. It binds a new address without the option, because a program of the
+   agent's can have accepted a caller there and closed its listener: with the option, that connection
+   would stay, unseen. Such a bind also conflicts with Box's own wildcard, so Box lets the wildcard go
+   first. What the agent binds in that moment, the next look finds, and Box stops the box.
 2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
    of `127.0.0.1:<port>` reach the server.
 3. A connection attempt to a socket that does not listen gets no answer, so a caller from another
@@ -124,10 +126,15 @@ Three kernel rules make this work. They were measured on macOS 26:
 A client of `localhost:<port>` that tries `[::1]` first is refused at once and goes on to
 `127.0.0.1`: curl, Node, Python's `urllib` and Bun reached the server with no added wait.
 
-The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET`, so no
-bind of the agent's shares a port that Box holds, and a server that sets either option fails to
-listen. A server sets the option before it binds, when its socket has no port, so the refusal covers
-every socket of the agent: a server on an ingress `workload_port` that sets either option fails too.
+The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET` on an IPv4
+socket, and a server that sets either option there fails to listen. A server sets the option before
+it binds, when its socket has no port, so the refusal covers each IPv4 socket of the agent: a server
+on an ingress `workload_port` that sets either option on one fails too. An IPv6 socket may set them,
+because it can't bind the port at all, so a server that binds `[::]`, as Node's does when it names no
+address, can still take an ingress port. The kernel asks the profile when a process sets the
+option, not when the socket binds. So a tool, whose profile has no such rule, can set it on a socket
+and hand the socket to the agent over a Unix socket that both reach. Such a socket still conflicts
+with each address that Box holds, but not with the wildcard.
 When Box cannot hold the port, it reports `B0705`: it refuses the start, or it stops the box and
 kills the agent's process group at once. A program that left the group ends with the rest of the run,
 up to about two seconds later. On a Mac with no address beyond the loopback, the agent can bind
@@ -137,10 +144,12 @@ Box has ended the programs of the run.
 Four gaps remain:
 
 - **A new address is open until Box's next look** when a program of the agent's binds the port there
-  first. Box waits 20 ms between looks while the server starts, 250 ms once it has taken 10 seconds,
-  and one second after it listens; a look itself takes up to 50 ms for each port. After the server
-  listens, the gap needs an address that the program bound earlier, that went away before Box held it,
-  and that comes back. The kernel's source says that the socket keeps its address; no run has shown it.
+  first. Box waits 20 ms between looks for the first 10 seconds and 250 ms after that; until the server
+  listens, a look itself takes up to 50 ms for each port. Then Box stops the box, also when the program
+  has only a connection left there. Once Box holds the wildcard, the gap needs a socket from a tool, as
+  above, a bind in the moment without the wildcard, or an address that the program bound earlier, that
+  went away before Box held it, and that comes back. The kernel's source says that the socket keeps its
+  address; no run has shown it.
 - **When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends Box itself**, its holds
   close and the agent lives on, as it does on macOS without an own port.
 - **When programs remain at the end of a run**, which Box reports as `B1010`, its holds close too.

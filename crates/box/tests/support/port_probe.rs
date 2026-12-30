@@ -5,13 +5,14 @@
 //!
 //! | Line | The try |
 //! | --- | --- |
-//! | `reuse <option> <outcome>` | set `SO_REUSEADDR`, then `SO_REUSEPORT`, on a new socket |
-//! | `bind <address> <outcome>` | bind each address, then the port on each IPv6 form, with no option |
+//! | `reuse <option> <outcome>` | set `SO_REUSEADDR`, then `SO_REUSEPORT`, on a new IPv4 socket |
+//! | `bind <address> <outcome>` | bind each address with no option, then the port on each IPv6 form with `SO_REUSEADDR` |
 //! | `listen 127.0.0.1 <outcome>` | bind `127.0.0.1:<port>` with no option and listen, as the agent's server does |
 //! | `connect <host> <outcome>` | call the port at `[::1]`, then at `127.0.0.1`, as the server's client does |
 //!
-//! `box-port-probe ingress <port>` prints the `reuse` and `listen` lines, then answers one caller of
-//! the port with `served`.
+//! `box-port-probe ingress <port>` prints the `reuse` lines, binds `[::]:<port>` with
+//! `SO_REUSEADDR`, as Node's default server does, then prints the `listen` line and answers one caller
+//! of the port with `served`.
 
 // A test probe's stderr is the probe's own output to its test, not a Box Core message.
 #![allow(clippy::print_stderr)]
@@ -29,7 +30,11 @@ fn main() {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
-            TcpSocket::new_v6()?
+            let socket = TcpSocket::new_v6()?;
+            socket
+                .set_reuseaddr(true)
+                .expect("an IPv6 socket takes the option");
+            socket
         };
         socket.bind(address)?;
         Ok(socket)
@@ -63,6 +68,10 @@ fn main() {
     if ingress {
         // SAFETY: `alarm` takes no pointer; it ends a probe that no caller reaches.
         unsafe { libc::alarm(30) };
+        // Bound and closed: listening there would open the port to the network.
+        let anywhere = bind((Ipv6Addr::UNSPECIFIED, port).into());
+        println!("bind [::] {}", outcome(&anywhere));
+        drop(anywhere);
         let server = listen(port).expect("a server that sets no option listens");
         // SAFETY: the descriptor is open, and nothing else owns it.
         let server = unsafe { TcpListener::from_raw_fd(server.into_raw_fd()) };
