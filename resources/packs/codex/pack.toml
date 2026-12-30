@@ -316,6 +316,8 @@ optional = true
 sync = true
 
 # Your command rules, and the commands you approved. A matching prompt rule asks in the box too.
+# Each file comes in as it is, so a credential typed in a rule or an approved command comes in
+# with it.
 # No sync: Codex adds the commands you approve in the box to this copy, and a host copy would
 # replace them.
 [[storage.files]]
