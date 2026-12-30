@@ -198,6 +198,60 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
     );
 }
 
+/// **Above its project, a tool reads `.git` and `.hg` as absent, there or not, every other name stays
+/// refused, and its project's own repository is there.** Node's recursive `mkdir` never ends when a new
+/// directory reads as absent and its parent does not, so `~/.npm` and each deeper name must answer
+/// `EPERM`.
+#[test]
+fn a_repository_above_the_project_is_absent_and_every_other_name_is_refused() {
+    let (_fixture, root) = fixture_in_operator_home();
+    let home = root.parent().expect("the operator home");
+    std::fs::create_dir_all(root.join(".git/deeper")).expect("a repository above the grant");
+    std::fs::write(root.join("package.json"), "{}").expect("a file above the grant");
+    let project = root.join("project");
+    let mut probes = Vec::new();
+    for name in [".git", ".hg"] {
+        std::fs::create_dir_all(project.join(name)).expect("a repository in the grant");
+        probes.push(format!(
+            "expect-ok:exists-access:{}",
+            project.join(name).display()
+        ));
+    }
+    let outside = tempfile::tempdir().expect("a folder outside the operator home");
+    let outside = outside.path().canonicalize().expect("canonical");
+    std::fs::create_dir_all(outside.join(".git")).expect("a repository outside the home");
+    for directory in [home, &root, &outside] {
+        for name in [".git", ".hg", "elsewhere/.git"] {
+            probes.push(format!(
+                "expect-deny:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+    }
+    for directory in [home, &root] {
+        for name in [
+            ".npm",
+            ".npm/_logs",
+            ".git/deeper",
+            ".jj",
+            "package.json",
+            "new",
+        ] {
+            probes.push(format!(
+                "expect-ok:exists-stat:{}",
+                directory.join(name).display()
+            ));
+        }
+    }
+    let output = probed_granting(&root, &[(project, Operation::Read, Scope::Root)], &probes);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The home's second name answers nothing either.
 #[test]
 fn every_spelling_of_the_operator_home_answers_nothing() {

@@ -1256,7 +1256,7 @@ fn signed_route_to(upstream: &RecordingUpstream) -> String {
 
 /// **A box whose AWS profile names no helper can write a `PATH` folder, and runs no helper that the
 /// profile gains later**: after the agent makes the AWS configuration name a helper from that folder,
-/// the next request still signs with the keys that the profile held at the start.
+/// the next request is refused, because the keys that the profile held have no expiry.
 #[test]
 fn a_helper_that_an_aws_profile_gains_during_the_run_does_not_start() {
     if !fixture::namespace_launcher_is_usable() {
@@ -1292,8 +1292,12 @@ fn a_helper_that_an_aws_profile_gains_during_the_run_does_not_start() {
     assert!(it.bin.join("another").exists(), "{output:?}");
     let signed = upstream.authorizations();
     assert!(
-        signed.len() == 2 && signed.iter().all(|by| by.contains("Credential=STATIC/")),
-        "each request is signed with the keys that the profile held: {signed:?} {output:?}"
+        signed.len() == 1 && signed[0].contains("Credential=STATIC/"),
+        "only the first request is signed: {signed:?} {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("blocked by egress control"),
+        "the second request is refused: {output:?}"
     );
     assert_eq!(it.helper.runs().len(), 0, "the helper must not start");
 }
