@@ -33,7 +33,8 @@ reaches the tools of every mount, with the credentials of their sources.
   @id("stash_only_my_mount")
   forbid (principal, action == Box::Action::"shell:spawn", resource)
   when {
-    context.input.program == "stash" &&
+    (context.input.program == "stash" || context.input.program like "*/stash" ||
+     context.input.program_path like "*/stash") &&
     !(context.input.command like "stash search my-mount *" ||
       context.input.command == "stash status my-mount" ||
       context.input.command == "stash tool list my-mount" ||
@@ -43,6 +44,11 @@ reaches the tools of every mount, with the credentials of their sources.
       context.input.command like "stash hook --name my-mount *")
   };
   ```
+
+  The rule names `stash` by `program`, the first word of the command, as a name or a path, and by
+  `program_path`, the file that runs. When the `stash` on your `PATH` is a link to a file with
+  another name, which an npm install can be, compare that file's path as well, so that the rule
+  also applies when the command names that file.
 
 - The rule above limits the commands that the agent runs. The agent still reaches the daemon
   through those commands, and `stash tool call` runs the tools of the mount with the credentials

@@ -134,7 +134,8 @@ fn process_view(token: &str) {
                 count += 1;
                 found |= name.trim() == token;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            // the process ended before the open, or (3, ESRCH) between the open and the read
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {}
             Err(e) => panic!("DET_ERROR: read proc comm: {e}"),
         }
     }

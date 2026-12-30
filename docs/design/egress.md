@@ -409,7 +409,13 @@ flowchart LR
    refuses a compressed one, so that every copy of the secret can be found. For the same reason it
    [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
    except on a request that only a signer edits. A WebSocket's messages
-   after its `101` pass unchanged, as [WebSocket](#websocket) describes.
+   after its `101` pass unchanged, as [WebSocket](#websocket) describes. When the
+   gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
+   removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
+   these routes the gateway replaces or removes the whole `Cookie` header, or refuses the request,
+   so the process cannot send a cookie of its own there. A request that skips a credential with
+   `required = false` in `Cookie` carries no `Cookie` header, and its response keeps `Set-Cookie`.
+   [Placement](../user/egress.md#placement) states what this does not cover.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
 destination with no route. The random value reveals no real credential to the receiving server.

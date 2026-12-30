@@ -10,7 +10,13 @@ the agent a credential for a service. For how the gateway decides and forwards e
 
 A tool or local MCP server with `network.contain_egress = false` can connect directly, outside
 gateway policy. On Linux, this includes IPv4 access to reachable private networks, loopback
-services, and instance metadata endpoints. See [server network settings](./mcp.md#network).
+services, and instance metadata endpoints. On Linux, the program also reads the host's
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has it. For a tool,
+the startup report lists them with its runtime minimum. If you list one of these files yourself,
+name it as it is under `/etc`, such as `/etc/resolv.conf`, and not as the file a symbolic link there
+leads to, such as `/run/systemd/resolve/stub-resolv.conf`. An entry for the link's target takes the
+place of Box's own entry, and the program then has no `/etc/resolv.conf`. See [server network
+settings](./mcp.md#network).
 
 Such a program connects as it would on the host. Box sets no proxy variable and no CA file for it,
 so it uses its own defaults and verifies the real server's certificate. Its table's `env` may set
@@ -146,6 +152,21 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+
+The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
+whenever it takes over the request's `Cookie` header. That is a route with
+`secret.header = "Cookie"`, in any letter case, including a re-routed one whose placeholder the
+gateway strips before the backend sees the request, and a backend whose `backends.auth.header` is
+`Cookie`. It is also a route with [several credentials](#several-credentials-on-one-route) when one
+of them has `header = "Cookie"`, whatever the others attach. On such a route no cookie of the
+agent's own reaches the server, because the gateway replaces or removes the request's `Cookie`
+header, or refuses the request. A request that goes on without a `required = false` credential in
+`Cookie` has no `Cookie` header, and its response keeps `Set-Cookie`. A value that the server sends
+only in `Set-Cookie`, such as a CSRF token that the agent copies into a request header, does not
+reach the agent on such a route, so a request that needs that value fails, and no setting keeps the
+header. A new credential can still reach the agent on a route that puts its credential elsewhere,
+in a response body, in a `Location` URL, or in another header. The gateway does not carry forward a
+session that the server rotates. The route keeps sending the value from `secret.ref`.
 
 ### A credential in a response header name
 
@@ -676,7 +697,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
-  box again. Until then, a request keeps the last credentials that are still valid, or fails.
+  box again. Until then, a request keeps the last credentials until they expire, or fails. Credentials
+  with no expiry are not kept.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
