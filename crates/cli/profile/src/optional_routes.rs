@@ -254,11 +254,10 @@ fn stand_ins(entry: &toml::Value) -> Vec<StandIn> {
 /// Whether another entry of `routes` or `servers` puts the stand-in of another secret in a variable of
 /// the route `name`.
 pub(crate) fn share_a_variable(name: &str, routes: &toml::Table, servers: &toml::Table) -> bool {
-    let mut others = Taken::default();
-    for (other, entry) in routes.iter().chain(servers) {
-        if other != name {
-            others.add(entry, true);
-        }
+    let others = routes.iter().filter(|(other, _)| *other != name);
+    let mut taken = Taken::default();
+    for (_, entry) in others.chain(servers) {
+        taken.add(entry, true);
     }
-    routes.get(name).is_some_and(|route| others.clashes(route))
+    routes.get(name).is_some_and(|route| taken.clashes(route))
 }
