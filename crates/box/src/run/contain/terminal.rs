@@ -10,6 +10,7 @@
 //!
 //! Restoring is a `Drop`, so a panic between claim and exit still hands the terminal back.
 
+use super::supervise::signal_group;
 use crate::error::{BoxError, SuperviseError};
 
 pub(crate) struct ForegroundTerminal {
@@ -56,15 +57,8 @@ impl ForegroundTerminal {
             .into());
         }
         // SIGCONT to the child-led group, because handing the terminal over can stop a child
-        // that was already reading it. A negative pid addresses the group.
-        let continued = if unsafe { libc::kill(-leader, libc::SIGCONT) } == -1 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        };
-        if let Err(error) = continued
-            && error.raw_os_error() != Some(libc::ESRCH)
-        {
+        // that was already reading it.
+        if let Err(error) = signal_group(leader, libc::SIGCONT) {
             let _ = terminal.restore();
             return Err(SuperviseError::Control {
                 reason: error.to_string(),
