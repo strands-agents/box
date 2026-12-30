@@ -2,23 +2,15 @@
 
 The `@box/git` pack lets the agent run the `git` that your `PATH` finds.
 
-## The author of a commit
+## Who a commit is by
 
-A commit in the box has the same author as one you make yourself: the repository's `user.name` and
-`user.email` if it sets them, and yours if it doesn't. `box` asks `/usr/bin/git` for yours each time a
-run starts, and an `includeIf` for the project counts. The rest of your git settings stay outside the
-box, such as aliases, signing keys, and logins.
+A commit in the box has the repository's `user.name` and `user.email`, or yours if the repository sets
+none. Your other git settings, such as aliases, signing keys, and logins, stay outside the box.
 
-When `box` finds no name, the name is `Box Workload`. When it finds no address, the address is
-`workload@example.invalid`. To put another name on the agent's commits, set it in your profile:
+To put another name on the agent's commits, set `git.user.name` and `git.user.email` in your profile. A
+repository's own name still wins.
 
-```toml
-[options]
-git.user.name = "Ada's agent"
-git.user.email = "ada+agent@example.com"
-```
-
-A repository's own name still wins over these.
+Without a name, a commit is by `Box Workload`. Without an address, it has `workload@example.invalid`.
 
 ## GitHub SSH remotes go over HTTPS
 
@@ -81,11 +73,10 @@ The agent still types `git`.
 
 ## Limitations
 
-- `box` asks for your name and address when a run starts, for the folder you start in. An `includeIf`
-  for another repository below that folder doesn't count. One for a repository that the agent makes
-  counts from the next run.
-- `box` finds no name that is only in `GIT_AUTHOR_NAME` or `author.name`, and none when your machine has
-  no `/usr/bin/git`.
+- `box` reads your name and address when a run starts, for the folder you start in. An `includeIf` for
+  another repository counts only in a run that you start there.
+- `box` doesn't find a name that is only in `GIT_AUTHOR_NAME` or `author.name`, and it needs
+  `/usr/bin/git`.
 - An SSH remote on another host than GitHub stops with `cannot run ssh`. Give the project an
   HTTPS remote for that host.
 - `[tool.git.network] contain_egress = false` in your profile does not make SSH work. `@box/git`
@@ -105,7 +96,9 @@ such as with `sudo xcode-select -s /Applications/Xcode.app`, or install Homebrew
 
 ### `git push` stops with `could not read Username` or `CONNECT tunnel failed, response 403`
 
-The box has no login for GitHub. Run `git push` in your own terminal, or give the box a token: see
+With `could not read Username`, the box has no login that GitHub accepts. With `CONNECT tunnel failed,
+response 403`, your policy doesn't allow `github.com`. Run `git push` in your own terminal, or give the
+box a token, which also allows `github.com`: see
 [Push to GitHub with git](../../../docs/cli/profiles.md#push-to-github-with-git).
 
 ### `git` stops with `cannot run` or `unable to find remote helper`

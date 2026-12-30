@@ -107,14 +107,21 @@ impl Host {
         tilde(&self.home, path)
     }
 
-    /// The output of `argv`, run in `/` with the operator's environment, with one trailing newline
-    /// trimmed.
+    /// The text that `argv` prints ([`Self::output`]), with one trailing newline trimmed.
     pub fn command(&self, argv: &[String]) -> Result<String, String> {
+        let output = self.output(argv)?;
+        let text = String::from_utf8(output).map_err(|_| "printed text that is not UTF-8")?;
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        if text.is_empty() {
+            return Err("printed nothing".to_string());
+        }
+        Ok(text.to_string())
+    }
+
+    /// What `argv` prints, run in `/` with the operator's environment.
+    pub fn output(&self, argv: &[String]) -> Result<Vec<u8>, String> {
         if let Some((_, answer)) = self.answers.iter().rev().find(|(asked, _)| asked == argv) {
-            return match answer.is_empty() {
-                true => Err("printed nothing".to_string()),
-                false => Ok(answer.clone()),
-            };
+            return Ok(answer.clone().into_bytes());
         }
         let (program, args) = argv.split_first().ok_or("names no program")?;
         if !is_executable_file(Path::new(program)) {
@@ -170,12 +177,7 @@ impl Host {
         if output.len() > COMMAND_OUTPUT_CAP {
             return Err(format!("printed more than {COMMAND_OUTPUT_CAP} bytes"));
         }
-        let text = String::from_utf8(output).map_err(|_| "printed text that is not UTF-8")?;
-        let text = text.strip_suffix('\n').unwrap_or(&text);
-        if text.is_empty() {
-            return Err("printed nothing".to_string());
-        }
-        Ok(text.to_string())
+        Ok(output)
     }
 }
 

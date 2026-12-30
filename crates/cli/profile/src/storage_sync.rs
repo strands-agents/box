@@ -707,8 +707,8 @@ fn excluded_by(file: &StorageFile, key: &str) -> bool {
 /// How long a run waits for another run of the profile to finish updating its copies.
 pub const SYNC_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The links and entries the copies leave out, as `(link, reason)`, and each line about a copy
-/// that a run brought up to date with the host.
+/// The links and entries the copies leave out, as `(link, reason)`, then each of [`Storage::notices`]
+/// and each line about a copy that a run brought up to date with the host.
 #[derive(Debug, Default)]
 pub struct Copied {
     pub not_copied: Vec<(String, String)>,
@@ -779,6 +779,7 @@ pub(crate) fn copy_files_waiting(
             .iter()
             .map(|(path, reason)| (tilde(home, path), reason.clone()))
             .collect(),
+        synced: storage.notices.clone(),
         ..Copied::default()
     };
     let not_copied = &mut copied.not_copied;
@@ -1047,6 +1048,7 @@ mod tests {
                 launcher_caches: Vec::new(),
                 files: vec![file.clone()],
                 skipped: Vec::new(),
+                notices: Vec::new(),
                 turned_off: Vec::new(),
                 links: Vec::new(),
                 hooks: Vec::new(),

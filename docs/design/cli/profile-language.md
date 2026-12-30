@@ -389,8 +389,8 @@ value, and its source (`your profile`, the `from` source, `search`, or `default`
 ### Git settings
 
 `from = "git:user.name"` and `from = "git:user.email"` read who the operator is, for a commit.
-`Resolver::ask_git` runs `/usr/bin/git -C <workspace> config --show-scope -z --get-regexp <both>` outside
-the box, once per run.
+`Resolver::ask_git` runs `/usr/bin/git --no-pager -C <workspace> config --show-scope -z --get-regexp
+<both>` outside the box, once per run.
 
 - git finds its own files, follows each include, and tests each `includeIf` for the project. `box`
   parses none of them. With `--global`, git would not test `hasconfig:remote.*.url`.
@@ -401,9 +401,12 @@ the box, once per run.
   another scope.
 - A box can still choose which of the operator's own values an `includeIf` gives, with a remote or a
   branch name, as a commit outside the box would.
-- It drops each control character from a value, as git drops a line end from a name.
+- A tab in a value becomes a space. Each other control character is dropped, as git drops a line end from
+  a name.
 - If `git config` fails, or takes more than 10 seconds, the input has its `default`, and the run says so. A
   box can cause that, such as with a FIFO at `.git/commondir`.
+- `--no-pager`: `config --get-regexp` starts the pager that the repository names when its output is a
+  terminal.
 - The program is fixed, like `/usr/bin/xcode-select`. A box with a write grant on a folder of the
   operator's `PATH` could plant another `git` there, for `box profile show` or the next run.
 - `GIT_SOURCES` lists the two settings. Many others can hold a login or name a program.

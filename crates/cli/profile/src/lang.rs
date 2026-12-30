@@ -4122,6 +4122,8 @@ pub struct Storage {
     /// Each host import omitted because its environment-derived root is unsafe, and each optional
     /// source that a copy reads as absent.
     pub skipped: Vec<(PathBuf, String)>,
+    /// Each line that a run prints about a value that its files lack.
+    pub notices: Vec<String>,
     /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
     /// whose target no other row copies to.
     pub turned_off: Vec<TurnedOff>,
@@ -4319,8 +4321,10 @@ struct Resolver<'a, S> {
     /// The operator's git settings, once an input asks for one.
     git_settings: Option<BTreeMap<String, String>>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
-    /// Each file that a copy reads as absent, with the reason.
+    /// Each optional copy source that a copy reads as absent, with the reason.
     left_out: Vec<(PathBuf, String)>,
+    /// Each line that [`Storage::notices`] holds.
+    notices: Vec<String>,
     /// Each turned-off row that [`Storage::turned_off`] holds.
     turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
@@ -4455,6 +4459,7 @@ pub(crate) fn expand(
         skipped: BTreeMap::new(),
         git_settings: None,
         left_out: Vec::new(),
+        notices: Vec::new(),
         turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
@@ -4534,6 +4539,7 @@ pub(crate) fn expand(
             .into_values()
             .chain(resolver.left_out)
             .collect(),
+        notices: resolver.notices,
         turned_off: resolver.turned_off,
         links,
         hooks,
@@ -7086,22 +7092,20 @@ impl<S: Sources> Resolver<'_, S> {
     /// The operator's own name and email address in this project, by git setting.
     fn git_settings(&mut self) -> &BTreeMap<String, String> {
         if self.git_settings.is_none() {
-            let printed = self.ask_git().unwrap_or_else(|why| {
-                let reason = format!(
-                    "{why}, so a commit in the box does not have your name. To see why, run \
+            let settings = self.ask_git().unwrap_or_else(|why| {
+                self.notices.push(format!(
+                    "commits in the box may not have your name or address: {why}. To see why, run \
                      `git config user.name` here"
-                );
-                self.left_out
-                    .push((self.inputs.home.join(".gitconfig"), reason));
-                String::new()
+                ));
+                BTreeMap::new()
             });
-            self.git_settings = Some(operators_settings(&printed));
+            self.git_settings = Some(settings);
         }
         self.git_settings.get_or_insert_default()
     }
 
-    /// What `git config` prints for [`GIT_SOURCES`] in the project, with the scope of each value.
-    fn ask_git(&mut self) -> Result<String, String> {
+    /// The operator's value of each of [`GIT_SOURCES`] in the project, from `git config`.
+    fn ask_git(&mut self) -> Result<BTreeMap<String, String>, String> {
         if self.inputs.os == "macos" {
             // with no developer folder, Apple's git opens an install dialog
             let found = self.sources.developer_dir();
@@ -7111,10 +7115,13 @@ impl<S: Sources> Resolver<'_, S> {
         let names = GIT_SOURCES.join("|").replace("git:", "");
         // git fails when no setting matches, and box.asked always does
         let query = format!("^({names}|box.asked)$");
-        let command = [GIT, "-C", &project, "-c", "box.asked=1", "config"];
-        let how = ["--show-scope", "-z", "--get-regexp", &query];
+        // a project can name a pager
+        let command = [GIT, "--no-pager", "-C", &project, "-c", "box.asked=1"];
+        let how = ["config", "--show-scope", "-z", "--get-regexp", &query];
         let printed = self.sources.command(&[&command[..], &how].concat());
-        printed.map_err(|why| format!("`{GIT} config` {why}"))
+        printed
+            .and_then(|printed| operators_settings(&printed))
+            .map_err(|why| format!("`{GIT} config` {why}"))
     }
 
     /// The real file of the first `program` in the folders of `search` that the box can run.
@@ -7393,21 +7400,23 @@ const GIT: &str = "/usr/bin/git";
 const GIT_SOURCES: &[&str] = &["git:user.name", "git:user.email"];
 
 /// The last value of each setting that `git config --show-scope -z` printed, except the values of the
-/// project's own files, which a box can write. A control character is dropped, as git drops a line
-/// end, and an empty value is none.
-fn operators_settings(printed: &str) -> BTreeMap<String, String> {
+/// project's own files, which a box can write. A tab is a space, each other control character is
+/// dropped, as git drops a line end, and an empty value is none.
+fn operators_settings(printed: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let mut settings = BTreeMap::new();
-    let mut fields = printed.split('\0');
+    let mut fields = printed.split(|byte| *byte == 0);
     while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
-        if let Some((name, value)) = setting.split_once('\n')
-            && matches!(scope, "system" | "global" | "command")
-        {
-            let value: String = value.chars().filter(|c| !c.is_control()).collect();
+        if !matches!(scope, b"system" | b"global" | b"command") {
+            continue;
+        }
+        let setting = std::str::from_utf8(setting).map_err(|_| "printed text that is not UTF-8")?;
+        if let Some((name, value)) = setting.split_once('\n') {
+            let value = value.replace('\t', " ").replace(char::is_control, "");
             settings.insert(name.to_string(), value);
         }
     }
     settings.retain(|_, value| !value.is_empty());
-    settings
+    Ok(settings)
 }
 
 /// Refuse `macos.developer_dir` in a value that no `when = "macos"` governs.

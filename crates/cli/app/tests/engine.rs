@@ -6229,7 +6229,7 @@ fn box_git_commits_as_the_repositorys_author_else_the_operator() {
     let nobody = "Box Workload <workload@example.invalid>";
     let first = git(commit);
     assert_eq!(stdout(&first), format!("{nobody}, {nobody}\n"));
-    assert!(!stderr(&first).contains(".gitconfig"), "git answered");
+    assert!(!stderr(&first).contains("may not have your name"));
 
     let file = |name: &str, text: &str| std::fs::write(scene.home().join(name), text).unwrap();
     file(
@@ -6276,7 +6276,7 @@ fn box_git_commits_as_the_repositorys_author_else_the_operator() {
     let line_end = "[user]\n\tname = \"Ada\\n[core]\\n\\tpager = planted\"\n";
     file(".gitconfig", line_end);
     let listed = author("bash -c 'git config --global --list'");
-    let name = "user.name=Ada[core]pager = planted\n";
+    let name = "user.name=Ada[core] pager = planted\n";
     assert_eq!(
         listed,
         format!("{name}user.email=workload@example.invalid\n")

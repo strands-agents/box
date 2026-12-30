@@ -331,8 +331,8 @@ impl Sources for Detecting {
     }
 }
 
-/// Sources like `Fixed`, with these answers of `xcode-select -p` and of `git config`.
-struct Git(Result<String, String>, Result<String, String>);
+/// Sources like `Fixed`, with these answers of `xcode-select -p` and of the one `git config`.
+struct Git(Result<String, String>, Option<Result<Vec<u8>, String>>);
 
 impl Sources for Git {
     fn env(&self, name: &str) -> Option<String> {
@@ -355,8 +355,8 @@ impl Sources for Git {
         self.0.clone()
     }
 
-    fn command(&mut self, _: &[&str]) -> Result<String, String> {
-        self.1.clone()
+    fn command(&mut self, _: &[&str]) -> Result<Vec<u8>, String> {
+        self.1.take().expect("box asks git once")
     }
 }
 
@@ -10828,46 +10828,67 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
     let scene = Scene::new();
     scene.share(
         "who",
-        "[inputs.who]\nfrom = 'git:user.name'\ndefault = 'Nobody'\n",
+        "[inputs.name]\nfrom = 'git:user.name'\ndefault = 'Nobody'\n\
+         [inputs.mail]\nfrom = 'git:user.email'\ndefault = 'none'\n",
     );
-    let text = "packs = ['@box/who']\n[agent]\ncommand = ['/bin/x', '${{ inputs.who }}']";
-    let ok = |text: &str| Ok(text.to_string());
+    let text = "packs = ['@box/who']\n[agent]\n\
+                command = ['/bin/x', '${{ inputs.name }}', '${{ inputs.mail }}']";
+    let folder = || Ok("/dev".to_string());
     let failed = |why: &str| Err(why.to_string());
-    let asked = "command\0box.asked\n1\0";
-    let ada = "system\0user.name\nRoot\0global\0user.name\nAda\t Lovelace\0";
-    let planted = "local\0user.name\nx\nglobal\0worktree\0user.name\nEvil\0";
-    for (folder, git, name, why) in [
-        (ok("/dev"), ok(&[ada, planted].concat()), "Ada Lovelace", ""),
-        (ok("/dev"), ok(asked), "Nobody", ""),
+    let ada = b"system\0user.name\nRoot\0global\0user.name\nAda\tLove\x1blace\0\
+                global\0user.email\nada@example.com\0";
+    let planted =
+        b"local\0user.name\nx\nglobal\0worktree\0user.name\nEvil\0local\0user.email\n\xe9\0";
+    let nobody = ["Nobody", "none"];
+    for (folder, git, who, why) in [
         (
-            ok("/dev"),
-            ok("global\0user.name\n\0global\0user.name\0"),
-            "Nobody",
+            folder(),
+            Ok([&ada[..], planted].concat()),
+            ["Ada Lovelace", "ada@example.com"],
             "",
         ),
         (
-            ok("/dev"),
+            folder(),
+            Ok(b"command\0box.asked\n1\0".to_vec()),
+            nobody,
+            "",
+        ),
+        (
+            folder(),
+            Ok(b"global\0user.name\n\0global\0user.email\0".to_vec()),
+            nobody,
+            "",
+        ),
+        (
+            folder(),
+            Ok(b"global\0user.name\nAndr\xe9\0".to_vec()),
+            nobody,
+            "`/usr/bin/git config` printed text that is not UTF-8",
+        ),
+        (
+            folder(),
             failed("did not finish within 10 seconds"),
-            "Nobody",
-            "`/usr/bin/git config` did not finish within 10 seconds, so a commit",
+            nobody,
+            "`/usr/bin/git config` did not finish within 10 seconds",
         ),
         (
             failed("exited with exit status: 2"),
-            ok(ada),
-            "Nobody",
-            "`xcode-select -p` exited with exit status: 2, so a commit",
+            Ok(ada.to_vec()),
+            nobody,
+            "`xcode-select -p` exited with exit status: 2",
         ),
     ] {
         let resolved = scene
-            .resolve_using(&profile(text), &scene.context(), &mut Git(folder, git))
+            .resolve_using(
+                &profile(text),
+                &scene.context(),
+                &mut Git(folder, Some(git)),
+            )
             .expect("a resolve");
-        assert_eq!(resolved.agent.command[1], name);
-        let told: Vec<_> = resolved.storage.skipped.iter().collect();
+        assert_eq!(resolved.agent.command[1..], who);
+        let told = resolved.storage.notices;
         assert_eq!(told.len(), usize::from(!why.is_empty()), "{told:?}");
-        assert!(
-            told.iter().all(|(_, told)| told.starts_with(why)),
-            "{told:?}"
-        );
+        assert!(told.iter().all(|told| told.contains(why)), "{told:?}");
     }
 }
 

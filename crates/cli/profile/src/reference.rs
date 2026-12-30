@@ -29,7 +29,7 @@ pub trait Sources {
     fn developer_dir(&mut self) -> Result<String, String>;
 
     /// What the host program and arguments `command` print.
-    fn command(&mut self, _command: &[&str]) -> Result<String, String> {
+    fn command(&mut self, _command: &[&str]) -> Result<Vec<u8>, String> {
         Err("runs no program".into())
     }
 
