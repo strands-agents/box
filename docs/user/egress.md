@@ -152,6 +152,8 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+- writes in UTF-16 or UTF-32 without saying so. See
+  [Response charset on a credential route](#response-charset-on-a-credential-route).
 
 The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
 whenever it takes over the request's `Cookie` header. That is a route with
@@ -267,6 +269,50 @@ What this does not cover:
   and marks the response in none of the three ways above. That includes a response whose
   `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
   response from a whole one.
+
+## Response charset on a credential route
+
+The gateway looks for a credential in a response as plain bytes. A response written in UTF-16 or
+UTF-32 holds the same text in other bytes. So on a credential route the gateway does not ask for
+another charset, and it refuses a response that says it is in one it can't read.
+
+| Request or response | What the gateway does |
+|---|---|
+| A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
+| A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and every `charset` parameter, and a name it doesn't know counts as one it can't read. The request has already reached the server. |
+| A response whose body starts with a UTF-16 or UTF-32 byte-order mark (`FF FE`, `FE FF`, or `00 00 FE FF`), whatever its `Content-Type` | Ends the response without its body. The client gets an empty or incomplete reply, not a `403`. |
+| A response that names no charset, or one from the list | Delivers the response, with each copy of the credential replaced. |
+| A response with no body, such as one to `HEAD` | Delivers the response, whatever charset it names. |
+| No route matches the request | Changes neither the request nor the response. |
+
+The rows about a response apply to every request that a route matches.
+
+The gateway reads `utf-8` (also written `utf8`), `us-ascii` (`ascii`), `latin1`, every name that
+starts with `iso-8859-` or `windows-125`, `cp1252`, `windows-874`, `tis-620`, `koi8-r`, `koi8-u`,
+`ibm866`, `macintosh`, `shift_jis` (`shift-jis`, `sjis`), `euc-jp`, `euc-kr`, `gbk`, `gb2312`,
+`gb18030`, `big5`, and `big5-hkscs`, in any letter case. Each
+of them writes a letter, a digit, or a mark from ASCII as the same single byte that UTF-8 does.
+A body in `utf-16`, `utf-32`, or an EBCDIC code page writes them as other bytes, and one in
+`utf-7` or `iso-2022-jp` can, so the gateway refuses those names and every name that is not
+listed.
+
+What this costs on a credential route:
+
+- A server that answers in UTF-16 or UTF-32 can't be read through the route. Ask the server for
+  UTF-8 where it has a setting for that.
+- A download that starts with one of the three marks fails. That includes a text file saved as
+  UTF-16, which some Windows tools call `Unicode`, and an S3 object with that content on an
+  `aws://` route. Fetch it from a host that no route matches.
+
+What this does not cover:
+
+- A body in UTF-16 or UTF-32 that names no charset and has no byte-order mark. The gateway
+  delivers it and replaces no credential in it.
+- A charset that only the body names, such as an HTML `<meta charset>` tag or an XML declaration,
+  or one that a part of a `multipart` body names.
+- A credential that holds a character outside ASCII, in a body in one of the single-byte or East
+  Asian charsets from the list. Its bytes there differ from the stored ones, so the gateway does
+  not replace it.
 
 ## Several credentials on one route
 
@@ -948,7 +994,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, a response in [a charset the gateway can't read](#response-charset-on-a-credential-route), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The

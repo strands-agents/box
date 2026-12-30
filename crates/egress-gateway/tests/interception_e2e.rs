@@ -2066,6 +2066,330 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
     );
 }
 
+/// `text` as the bytes of `charset`: UTF-16 or UTF-32 code units, little or big endian.
+fn wide_bytes(charset: &str, text: &str) -> Vec<u8> {
+    match charset {
+        "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        "utf-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        "utf-32le" => text
+            .chars()
+            .flat_map(|c| u32::from(c).to_le_bytes())
+            .collect(),
+        "utf-32be" => text
+            .chars()
+            .flat_map(|c| u32::from(c).to_be_bytes())
+            .collect(),
+        other => panic!("no such fixture charset: {other}"),
+    }
+}
+
+/// The value the charset tests store for their route.
+const CHARSET_VALUE: &str = "sk_live_REALSECRET";
+
+/// The JSON echo of [`CHARSET_VALUE`] that the charset tests' upstream replies with.
+const CHARSET_ECHO: &str = "{\"echo\":\"Bearer sk_live_REALSECRET\"}";
+
+/// An upstream that replies `200` with each of `content_types` as a `Content-Type` and `body`.
+fn upstream_replying(host: &str, content_types: &[&str], body: Vec<u8>) -> TlsUpstream {
+    let fields: String = content_types
+        .iter()
+        .map(|value| format!("Content-Type: {value}\r\n"))
+        .collect();
+    TlsUpstream::start_custom(host, move |tls, _request| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\n{fields}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        std::io::Write::write_all(tls, head.as_bytes()).unwrap();
+        std::io::Write::write_all(tls, &body).unwrap();
+        std::io::Write::flush(tls).unwrap();
+    })
+}
+
+/// Send a `GET` with the route's placeholder through a gateway with one header route for `host`,
+/// and return the reply's head, its body bytes, and whether the body arrived whole.
+fn get_on_a_header_route(host: &str, upstream: &TlsUpstream) -> (String, Vec<u8>, bool) {
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, CHARSET_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, upstream, controls, FixedPolicy::allowing(&[host]));
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    let head = client.read_head();
+    let mut body = Vec::new();
+    let whole = std::io::Read::read_to_end(&mut client.response_body(&head), &mut body).is_ok();
+    (head, body, whole)
+}
+
+/// Whether `bytes` holds `needle`.
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+/// A reply on a credential route whose `Content-Type` names a charset the scan does not read is
+/// refused with a `403`, in place of a body the scan found nothing in.
+#[test]
+fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
+    let host = "api.echo.test";
+    // (the charset the body is written in, each `Content-Type` of the reply)
+    let cases: [(&str, &[&str]); 13] = [
+        ("utf-16le", &["application/json; charset=utf-16le"]),
+        ("utf-16be", &["application/json; charset=UTF-16BE"]),
+        ("utf-16le", &["application/json; charset=\"utf-16\""]),
+        ("utf-16be", &["application/json;charset=utf-16"]),
+        ("utf-32le", &["application/json; charset=utf-32le"]),
+        ("utf-32be", &["application/json; CHARSET = utf-32"]),
+        ("utf-16le", &["application/json; charset=unicode"]),
+        // An extended and a continued spelling, and a value with no media type.
+        ("utf-16le", &["text/plain; charset*=utf-16''x"]),
+        ("utf-16le", &["text/plain; charset*0=utf-16"]),
+        ("utf-16le", &["charset=utf-16"]),
+        // A second parameter, and a second header, are read too.
+        ("utf-16le", &["text/plain; charset=utf-8; charset=utf-16"]),
+        (
+            "utf-16le",
+            &["text/plain; charset=utf-8", "text/plain; charset=utf-16"],
+        ),
+        // A name the gateway does not know is not read either.
+        ("utf-16le", &["application/json; charset=x-user-defined-16"]),
+    ];
+    for (charset, content_types) in cases {
+        let body = wide_bytes(charset, CHARSET_ECHO);
+        assert!(
+            !holds(&body, CHARSET_VALUE.as_bytes()),
+            "the fixture must not hold the value as plain bytes, or the test proves nothing"
+        );
+        let upstream = upstream_replying(host, content_types, body);
+        let (head, got, whole) = get_on_a_header_route(host, &upstream);
+        assert_eq!(upstream.request_count(), 1, "the request was sent");
+        assert!(
+            head.starts_with("HTTP/1.1 403"),
+            "{content_types:?}: {head}"
+        );
+        assert!(whole, "{content_types:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "response blocked by egress control",
+            "{content_types:?}"
+        );
+    }
+}
+
+/// A reply in UTF-7, which writes a character as base64 text, is refused the same way.
+#[test]
+fn a_reply_in_utf7_is_refused() {
+    let host = "api.echo.test";
+    // `_` written as `+AF8-`, as a UTF-7 writer may write any character.
+    let body = b"{\"echo\":\"Bearer sk+AF8-live+AF8-REALSECRET\"}".to_vec();
+    let upstream = upstream_replying(host, &["application/json; charset=utf-7"], body);
+    let (head, got, _) = get_on_a_header_route(host, &upstream);
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        "response blocked by egress control"
+    );
+}
+
+/// A reply on a credential route that starts with a UTF-16 or UTF-32 byte-order mark and names no
+/// charset the scan does not read ends with no byte of its body, and does not read as complete.
+#[test]
+fn a_reply_that_starts_with_a_wide_byte_order_mark_ends_without_its_body() {
+    let host = "api.echo.test";
+    for charset in ["utf-16le", "utf-16be", "utf-32le", "utf-32be"] {
+        for content_types in [
+            &["application/json"][..],
+            &[],
+            &["text/plain; charset=utf-8"],
+        ] {
+            let mut body = wide_bytes(charset, "\u{feff}");
+            body.extend(wide_bytes(charset, CHARSET_ECHO));
+            let upstream = upstream_replying(host, content_types, body);
+            let (head, got, whole) = get_on_a_header_route(host, &upstream);
+            assert_eq!(upstream.request_count(), 1, "the request was sent");
+            assert!(got.is_empty(), "{charset} {content_types:?}: {got:02x?}");
+            assert!(
+                head.is_empty() || !whole,
+                "{charset} {content_types:?}: the reply must not read as complete: {head}"
+            );
+        }
+    }
+}
+
+/// A reply on a credential route in a charset the scan reads, or with none named, is delivered
+/// with the value replaced, as before.
+#[test]
+fn a_reply_in_a_charset_the_scan_reads_is_delivered_with_the_value_replaced() {
+    let host = "api.echo.test";
+    for content_types in [
+        &["application/json"][..],
+        &[],
+        &["application/json; charset=utf-8"],
+        &["application/json; charset=UTF-8"],
+        &["text/plain; charset=us-ascii"],
+        &["text/html; charset=ISO-8859-1"],
+        &["text/html; charset=windows-1252"],
+        &["text/html; charset=Shift_JIS"],
+        &["text/plain; charset="],
+    ] {
+        let upstream = upstream_replying(host, content_types, CHARSET_ECHO.as_bytes().to_vec());
+        let (head, got, whole) = get_on_a_header_route(host, &upstream);
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "{content_types:?}: {head}"
+        );
+        assert!(whole, "{content_types:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            "{\"echo\":\"Bearer [REDACTED]\"}",
+            "{content_types:?}"
+        );
+    }
+    // The UTF-8 byte-order mark starts a body the scan reads.
+    let mut marked = vec![0xef, 0xbb, 0xbf];
+    marked.extend_from_slice(CHARSET_ECHO.as_bytes());
+    let upstream = upstream_replying(host, &["application/json"], marked);
+    let (head, got, whole) = get_on_a_header_route(host, &upstream);
+    assert!(head.starts_with("HTTP/1.1 200") && whole, "{head}");
+    assert_eq!(got, b"\xef\xbb\xbf{\"echo\":\"Bearer [REDACTED]\"}");
+}
+
+/// A reply with no body is delivered whatever charset its `Content-Type` names.
+#[test]
+fn a_reply_with_no_body_is_delivered_whatever_charset_it_names() {
+    let host = "api.echo.test";
+    let upstream = upstream_replying(host, &["application/json; charset=utf-16"], Vec::new());
+    let (head, got, whole) = get_on_a_header_route(host, &upstream);
+    assert!(head.starts_with("HTTP/1.1 200") && whole, "{head}");
+    assert!(got.is_empty());
+}
+
+/// A request on a credential route reaches the server without `Accept-Charset`, in any letter
+/// case, and with its `Accept` as sent.
+#[test]
+fn accept_charset_is_removed_from_a_request_on_a_credential_route() {
+    let host = "api.echo.test";
+    for name in ["Accept-Charset", "accept-charset", "ACCEPT-CHARSET"] {
+        let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, CHARSET_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[
+                ("Authorization", &format!("Bearer {phantom}")),
+                (name, "utf-16"),
+                ("Accept", "text/plain;charset=utf-16"),
+            ],
+            b"",
+        );
+        let response = client.read_response();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let seen = upstream.last_request();
+        assert_eq!(seen.header("accept-charset"), None, "{name}");
+        assert_eq!(
+            seen.header("accept").as_deref(),
+            Some("text/plain;charset=utf-16")
+        );
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer sk_live_REALSECRET")
+        );
+    }
+}
+
+/// A request that a signed route signs leaves without `Accept-Charset`, and its signature does
+/// not name the field.
+#[test]
+fn a_signed_request_leaves_without_accept_charset() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let host = "s3.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/",
+        &[("Accept-Charset", "utf-16"), ("X-Kept", "yes")],
+        b"",
+    );
+    assert_eq!(client.read_status(), 200);
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("accept-charset"), None);
+    let authorization = seen.header("authorization").expect("a signed request");
+    let signed = authorization
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("the signed header names");
+    assert!(
+        signed.split(';').any(|name| name == "x-kept"),
+        "the fixture must show a sent header is signed, or the test proves nothing: {signed}"
+    );
+    assert!(
+        !signed.split(';').any(|name| name == "accept-charset"),
+        "{signed}"
+    );
+}
+
+/// A host that no credential route names is left alone: its request keeps `Accept-Charset`, and
+/// its reply in UTF-16 with a byte-order mark arrives as the server sent it.
+#[test]
+fn a_host_with_no_credential_route_keeps_its_charset() {
+    let host = "api.echo.test";
+    let mut body = wide_bytes("utf-16le", "\u{feff}");
+    body.extend(wide_bytes("utf-16le", CHARSET_ECHO));
+    let upstream = upstream_replying(host, &["application/json; charset=utf-16"], body.clone());
+    let port = upstream.port();
+    let handle = start_gateway(
+        host,
+        &upstream,
+        CapabilitySet::default(),
+        FixedPolicy::allowing(&[host]),
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1/echo", &[("Accept-Charset", "utf-16")], b"");
+    let head = client.read_head();
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut client.response_body(&head), &mut got)
+        .expect("a complete body");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(got, body);
+    assert_eq!(
+        upstream.last_request().header("accept-charset").as_deref(),
+        Some("utf-16")
+    );
+}
+
 /// A request on a credential route reaches the server without each field that asks for part of
 /// the response, sent alone and in any letter case, and the workload gets the whole response.
 #[test]

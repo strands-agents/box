@@ -501,7 +501,7 @@ async fn run_l7_legs(
         }
     }
     let mut progress = Some(body.progress());
-    let mut body = ResponseBody::streaming(body, controls.redactors);
+    let mut body = ResponseBody::streaming(body, controls.redactors, controls.refuses_wide_mark);
     if let Some(observer) = reply_observer {
         body = body.observed(
             observer,
