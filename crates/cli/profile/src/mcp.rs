@@ -1088,8 +1088,7 @@ pub(crate) fn detect(
                 Some("http") => key_variables(entry),
                 Some(_) => Vec::new(),
                 // A table with no `type` gives the detected server of its name no key of its
-                // own, but it can add a backend. That backend's key goes to no other server,
-                // and not to the host that the agent's settings give the server of that name.
+                // own, but it can add a backend, whose key goes to no other server.
                 None if found.contains(name.as_str()) => backend_variables(entry).collect(),
                 None => Vec::new(),
             };
@@ -1259,7 +1258,9 @@ pub(crate) fn detect(
         if let (Transport::Http, Some(variable)) =
             (&candidate.transport, candidate.variables.first())
         {
-            if let Some(other) = keyed.get(variable) {
+            // Box Core sends a server with a backend to that backend, and its own key nowhere,
+            // so a server can name the variable that the backend of its own table reads.
+            if let Some(other) = keyed.get(variable).filter(|other| **other != name) {
                 servers.skipped.push(skip(format!(
                     "takes its key from {variable}, which the server {other} takes too; the box \
                      gives each key to one remote server"
@@ -6684,11 +6685,6 @@ mod tests {
                      this run finds no server named absent"
                 ),
                 (
-                    "own",
-                    "takes its key from OWN_KEY, which the server own takes too; the box gives \
-                     each key to one remote server"
-                ),
-                (
                     "second",
                     "takes its key from GATEWAY_KEY, which the server first takes too; the box \
                      gives each key to one remote server"
@@ -6697,9 +6693,15 @@ mod tests {
         );
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["first", "third"],
-            "the server that a table adds to comes in with its own key, and so does one whose \
-             key only a table that no server takes names"
+            ["first", "own", "third"],
+            "the server that a table adds to comes in, with a key of its own or with the one \
+             that its own backend reads, and so does one whose key only a table that no server \
+             takes names"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
+        assert_eq!(
+            mcp["own"]["backends"][0]["auth"]["ref"].as_str(),
+            Some("env://OWN_KEY")
         );
         assert_eq!(
             mcp["third"]["secret"]["ref"].as_str(),
