@@ -1952,22 +1952,26 @@ folder in the run's directory to write and run from. What runs there has the age
 The folder has another name at each start, because on macOS a process of a killed run can live on, with
 its grants.
 Every tool and MCP server gets a `deny` on the folder, forbids that policy off keeps close it to the
-Shell and Monty, and the folder goes when the run ends. So no tool and no server of the run starts what
+Shell and Monty, and the folder goes when the run ends. So no tool and no server of the box starts what
 the agent wrote there, and a later run finds nothing. A run that is killed leaves its folder until the
-same box runs again or `box profile clean`, and so does a program on macOS that outlives the run and
-still writes there. The `deny` and the forbids cover the folder of each start of the same box. In what
-another box left, a tool that can start any program, such as git, can start one, in the tool's own
-sandbox, as it can from the project.
+next run of the same box ends or `box profile clean`, and so does a program on macOS that outlives the
+run and still writes there. The `deny` and the forbids cover the folder of each start of the same box.
+In the folder of another box, running or killed, a tool on macOS that can start any program, such as
+git, can start one, in the tool's own sandbox, as it can from the project.
 
 **Rejected.** A storage folder that the agent can run from: what one run leaves there, each later run
 can start, in every project of the profile. A folder that a first start fills and later runs only
 read: that first start can leave any code there for them, and after an update the agent can't add its
-new libraries, so it stops.
+new libraries, so it stops. A clone or a hard link of libraries that `box` keeps, to save their first
+load: macOS checks each new library file once, so a clone is checked again, and through a hard link the
+agent could write the kept file. A faster start needs a folder for each version of the agent, filled by
+a start with no project, storage, or network, and read-only after it.
 
 **Cost.** The agent unpacks its libraries on each start. On a Mac, the first screen of an agent with
 17 MB of them came after 2.3 s instead of 0.4 s, as the median. A helper that an agent installs in its
 storage still does not run. A program that the Shell starts under the agent's `exec` list has the
-agent's grants, so it reaches the folder.
+agent's file grants and, [as each tool does](../decisions.md#a-leaf-runs-its-whole-toolchain-and-loads-what-it-builds),
+can start any program in them, so it runs what is in the folder, as it runs what is in the agent's storage.
 
 <a id="an-agents-deny-write-folder-is-closed-to-the-shell-and-monty"></a>
 ### A profile's `deny` and `deny_write` reach every process, and the Shell and Monty
