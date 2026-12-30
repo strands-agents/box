@@ -6610,7 +6610,10 @@ mod tests {
         let mut mcp: toml::Table = toml::from_str(
             "[docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
              [[docs.backends]]\nurl = \"https://gateway.example.com\"\n\
-             auth = { ref = \"env://GATEWAY_KEY\" }",
+             auth = { ref = \"env://GATEWAY_KEY\" }\n\
+             [local]\ntype = \"stdio\"\ncommand = [\"local-tool\"]\n\
+             [[local.backends]]\nurl = \"https://local.example.com\"\n\
+             auth = { ref = \"env://OWN_KEY\" }",
         )
         .expect("TOML");
         let servers = host.detect(
@@ -6636,8 +6639,9 @@ mod tests {
         );
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["docs", "own"],
-            "a server with a key of its own comes in"
+            ["docs", "local", "own"],
+            "a server with a key of its own comes in, and a table that is not a remote server \
+             takes no key from it"
         );
         assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
     }
@@ -6715,6 +6719,52 @@ mod tests {
             mcp["first"]["backends"][0]["auth"]["ref"].as_str(),
             Some("env://GATEWAY_KEY")
         );
+    }
+
+    #[test]
+    fn a_backend_of_an_addition_counts_when_its_own_server_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![("FIRST_KEY", "a-key"), ("GATEWAY_KEY", "a-key")];
+        host.egress = toml::from_str(
+            "[held]\ndestinations = [\"first.example.com\"]\nsecret.ref = \"env://HELD_KEY\"",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "first": {"url": "https://first.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}}
+            }}"#,
+        );
+        let mut mcp: toml::Table = toml::from_str(
+            "[[first.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth = { ref = \"env://GATEWAY_KEY\" }",
+        )
+        .expect("TOML");
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "first",
+                    "reaches first.example.com, which the route held reaches too; the box routes \
+                     a remote server by its host alone"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server first takes too; the box \
+                     gives each key to one remote server"
+                ),
+            ],
+            "the table counts before the run knows that its server stays out"
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
     }
 
     #[test]
