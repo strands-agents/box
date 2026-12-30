@@ -558,7 +558,7 @@ fn relay(
             }
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
-        if std::mem::take(&mut input.suspend) && visible {
+        if std::mem::take(&mut input.suspend) {
             suspending = Some(Instant::now());
             opening = None;
             input.toggle_view = view.is_some();

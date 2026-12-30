@@ -721,7 +721,12 @@ impl RunInAShell {
         };
         run.step("", "shell> ", false);
         let line = format!("{before} \"$BOX\" run probe -- -c \"$SCRIPT\"\n");
-        run.step(&line, "READY", agent == FULL_SCREEN);
+        let drawn = if agent.contains("READY") {
+            "READY"
+        } else {
+            "Starting probe"
+        };
+        run.step(&line, drawn, agent == FULL_SCREEN);
         run
     }
 
@@ -861,6 +866,18 @@ fn the_shell_gets_the_keys_after_ctrl_z() {
     run.step("clear; fg\n", "RESIZED", false);
     let text = run.screen.screen().contents();
     assert!(!text.contains("REST"), "{text}");
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **Ctrl+Z also pauses an agent that has drawn nothing yet**, while `box` says that it starts.
+#[test]
+fn ctrl_z_pauses_an_agent_that_starts() {
+    let agent = IN_LINE.replace("echo READY", "read -r -t 5 line; echo DRAWN");
+    let mut run = RunInAShell::start("", &agent, false);
+    run.step("\x1a", "Stopped", false);
+    let text = run.screen.screen().contents();
+    assert!(!text.contains("DRAWN"), "{text}");
+    run.step("fg\n", "DRAWN", false);
     run.step("hello!\n", "GOT hello", false);
 }
 
