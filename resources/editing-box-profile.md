@@ -997,11 +997,6 @@ Each lives under `~/.strands/box/storage/<profile>/default/agent/` and is shared
 that profile. `${{ storage.config }}` names the example directory. Box creates it, rejects a
 symlink in its place, and supplies agent read/write grants and policy automatically.
 
-`[storage] worktrees` names one folder below a declared directory, such as
-`worktrees = "home/worktrees"`, where the agent keeps its git worktrees of the project. Box creates
-it, and with `[project] access = "write"` each tool reads and writes it, so a program that the box's
-shell starts in a worktree runs there.
-
 An agent pack's `[run] tools`, such as `tools = ["node"]`, names tools whose program the agent
 starts itself: a read and an exec grant on the program, and its folder last on the agent's `PATH`. No
 policy decides those starts, so a program with a tool grammar stays with the box's shell, and `box

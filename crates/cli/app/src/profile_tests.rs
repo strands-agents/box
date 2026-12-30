@@ -15214,57 +15214,6 @@ fn cache_references_belong_to_a_tool_and_do_not_create_workspace_state() {
     assert!(!cache.exists());
 }
 
-/// **Each tool reaches the agent's worktrees folder when it can write the project**, so Box Core
-/// starts a program in a worktree there and not in the project. A run creates the folder, never
-/// through a link.
-#[test]
-fn each_tool_reaches_the_agents_worktrees_of_a_project_that_it_can_write() {
-    let scene = Scene::new();
-    scene.share(
-        "rt",
-        "kind = \"tool\"\n[inputs.rt.path]\ntype = \"program\"\nprogram = \"rt\"\n\
-         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.rt.path }}\"]",
-    );
-    let text = |access: &str, worktrees: &str| {
-        format!(
-            "packs = [\"@box/rt\"]\n{AGENT}\n[storage]\ndirectories = ['home']\n\
-             worktrees = {worktrees}\n[project]\naccess = '{access}'\n"
-        )
-    };
-    for (access, reached) in [("write", true), ("read", false), ("none", false)] {
-        let resolved = detected(&scene, &text(access, "'home/worktrees'")).expect("a profile");
-        let worktrees = resolved.storage.root.join("agent/home/worktrees");
-        assert_eq!(
-            resolved.storage.worktrees.as_ref(),
-            Some(&worktrees),
-            "{access}"
-        );
-        let named = worktrees.display().to_string();
-        let tool = &resolved.tool["rt"].filesystem;
-        for list in [&tool.read, &tool.write] {
-            assert_eq!(list.contains(&named), reached, "{access}: {list:?}");
-        }
-        if access == "write" {
-            let prepared = || crate::run::prepare_storage(&resolved.storage, &scene.home());
-            prepared().expect("storage");
-            assert!(worktrees.is_dir(), "the run creates the worktrees folder");
-            std::fs::remove_dir(&worktrees).expect("an empty folder");
-            std::os::unix::fs::symlink(scene.workspace(), &worktrees).expect("a planted link");
-            prepared().expect_err("a link in its place stops the run");
-        }
-    }
-    for worktrees in ["'home'", "'data/worktrees'", "'home/../x'", "'/tmp/x'", "1"] {
-        let refused = match detected(&scene, &text("write", worktrees)) {
-            Err(Error::Profile { reason, .. }) => reason,
-            other => panic!("{worktrees}: a refusal, not {other:?}"),
-        };
-        assert!(
-            refused.contains("`[storage] worktrees` is a folder below"),
-            "{worktrees}: {refused}"
-        );
-    }
-}
-
 /// **An agent pack's `[run] tools` lets the agent start a tool's program itself**: the program gets
 /// a read and an exec grant and its folder goes last on the agent's `PATH`; a host without the tool
 /// changes nothing, and so does a tool that the profile lacks. Only an agent pack holds the key.

@@ -300,7 +300,6 @@ your project. Each profile gets one storage folder, which every project it runs 
 | Key | What it does |
 | --- | --- |
 | `[storage] directories` | The names of the storage directories. Each name is one folder name, with no `/`. |
-| `[storage] worktrees` | Optional. The folder where the agent keeps its git worktrees of your project, below one of the storage directories, such as `"home/worktrees"`. `box run` creates it. When your project is writable, each tool can read and write it, so a program that the box's shell starts in a worktree runs there. Without this key, `box` runs such a program in your project. |
 
 - Each directory is `~/.strands/box/storage/<profile>/default/agent/<dir>/`, and `${{ storage.<dir> }}`
   names it. `box profile show` prints the folder on its `storage` line.

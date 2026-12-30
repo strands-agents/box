@@ -913,12 +913,8 @@ After the fill, `box` composes each kept tool:
   the run directory creates each one and empties it before the agent starts, and refuses a link
   at one.
 - **Workspace.** With `[project] access = "read"` or `"write"`, the workspace is the first `read`
-  entry, and with `"write"` it is also a `write` entry. With `"write"`, the folder that
-  `[storage] worktrees` names follows it in each list; git adds no worktree to a project that it
-  cannot write. Box Core starts a tool in its caller's folder only when the folder is in
-  the agent's workspace or in one of the tool's lists, else in the workspace, so without this entry
-  a program that the box's Shell starts in a worktree runs in the project. Every `read` entry at or
-  below another is dropped.
+  entry, and with `"write"` it is also a `write` entry. Every `read` entry at or below another is
+  dropped.
 - **The folder that `PATH` names.** When `PATH` found the program through a link,
   `tool::spelling_folder` gives the folder of that link, and `box` puts it last on the tool's
   `PATH`, unless a grant writes into it. So a package script that runs the tool by name finds it.

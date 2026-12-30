@@ -479,8 +479,7 @@ a pack's `destinations`, or add `secret.ref` to give a route a credential.
 
 `[project] access` sets how much of your project `box` gives the agent. It covers the agent, each
 tool a pack names, and each MCP server on your machine that `box` finds in the agent's settings.
-With `"write"`, each tool also reaches the agent's git worktrees of your project, when its pack names
-a [`[storage] worktrees`](packs-reference.md#storage) folder. Only a profile holds `[project]`.
+Only a profile holds `[project]`.
 
 | `access` | The agent and its tools can |
 | --- | --- |
