@@ -3,6 +3,7 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] lists those charsets by name, and every other name is one the scan does not read |
+//! | Clients differ in which spellings of the `charset` parameter they accept, so a name is taken from every parameter a client could read as one | [`named_in`] takes the value of every parameter whose name holds `charset`, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
 //! | A body that starts with a UTF-16 or UTF-32 byte-order mark is in one of those charsets whatever its `Content-Type` says | [`starts_with_wide_mark`] |
 
 /// The charsets that write each ASCII character as its one ASCII byte, by the names servers send.
@@ -31,9 +32,21 @@ const ASCII_BYTE_CHARSETS: [&str; 22] = [
     "big5-hkscs",
 ];
 
-/// The start of the names of two families that do the same: ISO 8859 and Windows code pages 1250
-/// to 1258.
-const ASCII_BYTE_FAMILIES: [&str; 2] = ["iso-8859-", "windows-125"];
+/// Whether `charset`, in lowercase, is `iso-8859-1` to `iso-8859-16`, with or without the `-i`
+/// or `-e` that gives a text direction, or `windows-1250` to `windows-1258`, which do the same.
+fn in_ascii_byte_family(charset: &str) -> bool {
+    if let Some(page) = charset.strip_prefix("windows-125") {
+        return matches!(page, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8");
+    }
+    let Some(part) = charset.strip_prefix("iso-8859-") else {
+        return false;
+    };
+    let part = part
+        .strip_suffix("-i")
+        .or_else(|| part.strip_suffix("-e"))
+        .unwrap_or(part);
+    part.bytes().all(|byte| byte.is_ascii_digit()) && matches!(part.parse::<u8>(), Ok(1..=16))
+}
 
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
 /// quotes or spaces around it, and none for a `charset` parameter with no value.
@@ -43,26 +56,20 @@ pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
     content_type.split(';').filter_map(|parameter| {
         let (name, value) = parameter.split_once('=')?;
         let value = value.trim().trim_matches('"').trim();
-        (is_charset_parameter(name.trim()) && !value.is_empty()).then_some(value)
+        (holds_charset(name) && !value.is_empty()).then_some(value)
     })
 }
 
-/// Whether `name` is the `charset` parameter, in any letter case, or an extended or continued
-/// spelling of it, such as `charset*` or `charset*0`.
-fn is_charset_parameter(name: &str) -> bool {
-    const PLAIN: &str = "charset";
-    name.get(..PLAIN.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(PLAIN))
-        && (name.len() == PLAIN.len() || name[PLAIN.len()..].trim_start().starts_with('*'))
+/// Whether a parameter name holds `charset` in any letter case, whatever stands around it, such
+/// as the `*0` of a continued parameter or a quote.
+fn holds_charset(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("charset")
 }
 
-/// Whether a scan of plain bytes reads a body in `charset`, a name in any letter case.
+/// Whether a scan of plain bytes reads a body in `charset`, a whole name in any letter case.
 pub(crate) fn reads_as_ascii(charset: &str) -> bool {
     let charset = charset.to_ascii_lowercase();
-    ASCII_BYTE_CHARSETS.contains(&charset.as_str())
-        || ASCII_BYTE_FAMILIES
-            .iter()
-            .any(|family| charset.starts_with(family))
+    ASCII_BYTE_CHARSETS.contains(&charset.as_str()) || in_ascii_byte_family(&charset)
 }
 
 /// The byte-order marks of UTF-16 and UTF-32. The UTF-32 little-endian mark starts with the
@@ -103,6 +110,16 @@ mod tests {
             ),
             ("text/plain; charset*=utf-16''x", &["utf-16''x"]),
             ("text/plain; charset *=utf-16''x", &["utf-16''x"]),
+            (
+                "text/plain; charset*=iso-8859-1'en'utf-16",
+                &["iso-8859-1'en'utf-16"],
+            ),
+            // A name with a quote or another character around it, as some clients accept.
+            ("text/plain; \"charset\"=utf-16", &["utf-16"]),
+            ("text/plain; 'charset'=utf-16", &["utf-16"]),
+            ("text/plain;\u{fffd}charset=utf-16", &["utf-16"]),
+            ("text/plain; charset\u{fffd}=utf-16", &["utf-16"]),
+            ("text/plain; charset=utf-8\u{fffd}", &["utf-8\u{fffd}"]),
             ("text/plain; charset*0=utf-16", &["utf-16"]),
             ("text/plain; CHARSET*0*=utf-; charset*1=16", &["utf-", "16"]),
             (
@@ -114,10 +131,10 @@ mod tests {
             ("text/plain; charset", &[]),
             // A value with no media type.
             ("charset=utf-16", &["utf-16"]),
-            ("text/plain; xcharset=utf-16", &[]),
-            ("text/plain; charsets=utf-16", &[]),
-            ("text/plain; charset2=utf-16", &[]),
+            ("text/plain; xcharset=utf-16", &["utf-16"]),
+            ("text/plain; charset2=utf-16", &["utf-16"]),
             ("text/plain; char=utf-16", &[]),
+            ("text/plain; boundary=charset", &[]),
         ] {
             assert_eq!(
                 named_in(content_type).collect::<Vec<_>>(),
@@ -138,8 +155,11 @@ mod tests {
             "UTF-8",
             "Shift_JIS",
             "ISO-8859-1",
-            "iso-8859-15",
+            "iso-8859-9",
+            "iso-8859-10",
+            "iso-8859-16",
             "iso-8859-8-i",
+            "ISO-8859-6-E",
             "windows-1250",
             "Windows-1251",
             "windows-1252",
@@ -172,6 +192,20 @@ mod tests {
             "not-iso-8859-1",
             "x-windows-1252",
             "iso-8859",
+            "iso-8859-",
+            "iso-8859-0",
+            "iso-8859-17",
+            "iso-8859-+1",
+            "iso-8859-1x",
+            "iso-8859-i",
+            "iso-8859-1'en'utf-16",
+            "windows-125",
+            "windows-1259",
+            "windows-12520",
+            "windows-1252''utf-16",
+            "utf-8''utf-16",
+            "utf-8\u{fffd}",
+            "utf-8, utf-16",
             "windows-1361",
             "windows-949",
             "binary",
@@ -211,7 +245,6 @@ mod tests {
                 "big5-hkscs",
             ]
         );
-        assert_eq!(ASCII_BYTE_FAMILIES, ["iso-8859-", "windows-125"]);
     }
 
     /// The four marks are found at the start of a body, and nowhere else.

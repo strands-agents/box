@@ -1153,6 +1153,10 @@ pub(super) mod tests {
                 vec![("Content-Type", "text/plain; charset=some-new-name")],
                 Some("some-new-name"),
             ),
+            (
+                vec![("Content-Type", "text/plain; charset*=iso-8859-1'en'utf-16")],
+                Some("iso-8859-1'en'utf-16"),
+            ),
         ] {
             assert_eq!(unread_charset(&headers_of(&pairs)), unread, "{pairs:?}");
         }
