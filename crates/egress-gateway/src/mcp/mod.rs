@@ -233,6 +233,51 @@ mod tests {
             .map(|target| target.identity)
     }
 
+    /// A frame that starts with a byte-order mark, or is written in UTF-16 or UTF-32, is not
+    /// JSON in UTF-8, so neither kind of server is sent it.
+    #[test]
+    fn a_frame_with_a_byte_order_mark_or_in_a_wide_encoding_is_refused() {
+        let text = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let utf16 = |mark: &[u8], little: bool| {
+            let mut frame = mark.to_vec();
+            for unit in text.encode_utf16() {
+                frame.extend(if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            frame
+        };
+        let utf32 = |mark: &[u8], little: bool| {
+            let mut frame = mark.to_vec();
+            for character in text.chars() {
+                let unit = u32::from(character);
+                frame.extend(if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            frame
+        };
+        for frame in [
+            [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat(),
+            utf16(&[0xff, 0xfe], true),
+            utf16(&[0xfe, 0xff], false),
+            utf16(&[], true),
+            utf16(&[], false),
+            utf32(&[0xff, 0xfe, 0x00, 0x00], true),
+            utf32(&[0x00, 0x00, 0xfe, 0xff], false),
+            utf32(&[], true),
+            utf32(&[], false),
+        ] {
+            for classify in [McpTarget::of_stdio_request, McpTarget::of_http_request] {
+                assert!(classify(&frame).is_err(), "{frame:?}");
+            }
+        }
+    }
+
     #[test]
     fn tools_call_reports_the_tool_name() {
         let frame = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add"}}"#;

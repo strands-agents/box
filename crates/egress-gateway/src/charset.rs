@@ -1,10 +1,11 @@
-//! The charset a `Content-Type` names, and whether a scan of plain bytes reads a body written in it.
+//! The charset a `Content-Type` names, whether a scan of plain bytes reads a body written in it, and whether it is UTF-8.
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] reads the labels the WHATWG Encoding Standard gives each such encoding, and a few more that servers send, and every other name is one the scan does not read |
 //! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, or up to a `,` that a second media type follows, without quotes, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
 //! | A whole body that starts with a UTF-16 or UTF-32 byte-order mark is in one of those charsets whatever its `Content-Type` says; the callers check a whole response and not a partial one | [`starts_with_wide_mark`] |
+//! | A JSON message is read as UTF-8, so a request that names any other charset for one is not the message that was read | [`is_utf8`] matches `utf-8` and `utf8` alone, as a whole name in any letter case |
 
 /// The labels of each encoding in the WHATWG Encoding Standard ("Names and labels",
 /// <https://encoding.spec.whatwg.org/#names-and-labels>, as read on 2026-12-30) that writes each
@@ -337,6 +338,14 @@ pub(crate) fn reads_as_ascii(charset: &str) -> bool {
         || STANDARD_LABELS
             .iter()
             .any(|(_, labels)| labels.contains(&label))
+}
+
+/// Whether `charset` is a name of UTF-8, `utf-8` or `utf8`, in any letter case, without the
+/// ASCII whitespace around it.
+#[cfg(any(test, feature = "tls-intercept"))]
+pub(crate) fn is_utf8(charset: &str) -> bool {
+    let name = charset.trim_ascii();
+    name.eq_ignore_ascii_case("utf-8") || name.eq_ignore_ascii_case("utf8")
 }
 
 /// The byte-order marks of UTF-16 and UTF-32. The UTF-32 little-endian mark starts with the
@@ -682,6 +691,32 @@ mod tests {
         labels.sort_unstable();
         labels.dedup();
         assert_eq!(labels.len(), 211 + 4, "a label is listed twice");
+    }
+
+    /// UTF-8 has two names here, and a name with anything added to one of them is another
+    /// charset.
+    #[test]
+    fn only_the_two_names_of_utf8_are_utf8() {
+        for name in ["utf-8", "UTF-8", "Utf-8", "utf8", "UTF8", " utf-8\t"] {
+            assert!(is_utf8(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "utf-7",
+            "utf-16",
+            "utf-8,utf-7",
+            "utf-8 utf-7",
+            "utf-8''x",
+            "x-utf-8",
+            "utf_8",
+            "utf-80",
+            "unicode-1-1-utf-8",
+            "us-ascii",
+            "iso-8859-1",
+            "\u{feff}utf-8",
+        ] {
+            assert!(!is_utf8(name), "{name:?}");
+        }
     }
 
     /// The four marks are found at the start of a body, and nowhere else.

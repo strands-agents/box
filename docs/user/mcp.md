@@ -618,6 +618,10 @@ exit is not a `B0404`.
 The gateway refuses an HTTP MCP request with a top-level `result` or `error`, even when it
 also names a `method`. It returns status 403 with `MCP frame refused` and does not forward the
 request. Remove these response fields from request messages, including fields set to `null`.
+The gateway reads a request's body as UTF-8. It refuses the same way a request to an HTTP MCP
+server whose `Content-Type` names any other charset, such as `charset=utf-7` or
+`charset=iso-8859-1`, in any `Content-Type` header the request carries. Send
+`Content-Type: application/json`, with no charset or with `charset=utf-8`.
 A `tools/list` request must also have `jsonrpc = "2.0"`, a string or integer identifier, and a
 string cursor when present. A repeated or invalid `Mcp-Session-Id` header also causes refusal.
 

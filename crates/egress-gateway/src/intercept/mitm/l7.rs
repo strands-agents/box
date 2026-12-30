@@ -239,6 +239,15 @@ async fn run_l7_legs(
     // act frame naming no item — is fail-closed here, before the request is authorized or forwarded.
     // A protocol-floor frame (`ping`, `server/discover`) yields no target and stays a plain
     // `http:request`.
+    // The frame is read here as UTF-8. A server that reads it in another charset the request
+    // names could find another method or item in it, so that request is refused as a frame the
+    // classifier cannot read is.
+    if mcp && names_other_charset(&req.headers) {
+        return Ok(refuse(
+            &format!("MCP frame refused: {OTHER_CHARSET_REASON}"),
+            WorkloadResponse::refusal(403, b"MCP frame refused"),
+        ));
+    }
     let mcp_target: Option<(&str, McpTarget)> = match state.mcp_server_for(&connect.host) {
         Some(server) => match McpTarget::of_http_request(&req.body) {
             Ok(Some(target)) => Some((server, target)),
@@ -877,6 +886,21 @@ fn parse_list_request(body: &[u8]) -> std::result::Result<ListRequest, &'static 
     Ok(ListRequest { id, cursor })
 }
 
+/// Why an MCP request whose `Content-Type` names a charset other than UTF-8 is refused, in fixed
+/// words: the name is the workload's text, and stays out of the reason.
+const OTHER_CHARSET_REASON: &str = "an MCP request whose Content-Type names a charset other than \
+     UTF-8 is refused: the box reads the body as UTF-8 and a server could read it as another \
+     message, so the box cannot judge it";
+
+/// Whether any `Content-Type` header of a request names a charset other than UTF-8.
+fn names_other_charset(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .flat_map(|(_, value)| crate::charset::named_in(value))
+        .any(|charset| !crate::charset::is_utf8(charset))
+}
+
 fn mcp_request_session(headers: &HeaderMap) -> std::result::Result<Option<&str>, &'static str> {
     let mut values = headers
         .iter()
@@ -1123,6 +1147,62 @@ mod tests {
             ("mcp-session-id".to_string(), "second".to_string()),
         ]);
         assert!(mcp_request_session(&duplicate).is_err());
+    }
+
+    /// A charset other than UTF-8 is found in any `Content-Type` header, under any letter case of
+    /// the header's name, and a header of another name is not read.
+    #[test]
+    fn a_charset_other_than_utf8_is_found_in_every_content_type() {
+        let headers = |pairs: &[(&str, &str)]| {
+            HeaderMap::from_pairs(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string())),
+            )
+        };
+        for other in [
+            &[("Content-Type", "application/json; charset=utf-7")][..],
+            &[("content-type", "application/json; charset=utf-7")],
+            &[("CONTENT-TYPE", "text/plain;charset=\"ISO-8859-1\"")],
+            &[(
+                "Content-Type",
+                "application/json; charset=utf-8; charset=utf-7",
+            )],
+            &[("Content-Type", "application/json; charset=utf-8,utf-7")],
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Accept", "application/json"),
+                ("content-type", "application/json; charset=utf-16"),
+            ],
+        ] {
+            assert!(names_other_charset(&headers(other)), "{other:?}");
+        }
+        for utf8 in [
+            &[][..],
+            &[("Content-Type", "application/json")],
+            &[("Content-Type", "application/json; charset=utf-8")],
+            &[("Content-Type", "application/json; charset=\"UTF8\"")],
+            &[("Content-Type", "application/json; charset=")],
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("content-type", "application/json; charset=utf8"),
+            ],
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json; charset=utf-7"),
+                ("Accept-Charset", "utf-7"),
+                ("X-Content-Type", "application/json; charset=utf-7"),
+            ],
+        ] {
+            assert!(!names_other_charset(&headers(utf8)), "{utf8:?}");
+        }
+    }
+
+    /// The reason is fixed text, so a record never holds a charset name the workload wrote.
+    #[test]
+    fn the_reason_a_request_charset_is_refused_names_no_charset() {
+        assert!(!OTHER_CHARSET_REASON.to_ascii_lowercase().contains("utf-7"));
+        assert!(OTHER_CHARSET_REASON.contains("a charset other than UTF-8"));
     }
 
     /// An upgraded request speaks TLS to its own host; a backend still decides the leg.
