@@ -4603,6 +4603,15 @@ fn tool_storage_directories(
 /// Every `write` and `write_file` entry of the agent, each tool, each stdio MCP server, and each
 /// `[mcp.<name>]` table with no `type`, which adds to a detected server.
 pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
+    process_paths(table, home, ["write", "write_file"]).concat()
+}
+
+/// Each full path in the two `lists` of each process that [`write_grants`] reads.
+pub(crate) fn process_paths(
+    table: &toml::Table,
+    home: &Path,
+    lists: [&str; 2],
+) -> Vec<Vec<PathBuf>> {
     let mut filesystems: Vec<&toml::Value> = Vec::new();
     filesystems.extend(table.get("agent").and_then(|agent| agent.get("filesystem")));
     for section in ["tool", "mcp"] {
@@ -4624,15 +4633,16 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
     }
     filesystems
         .into_iter()
-        .flat_map(|filesystem| {
-            ["write", "write_file"]
-                .into_iter()
+        .map(|filesystem| {
+            lists
+                .iter()
                 .filter_map(|list| filesystem.get(list).and_then(toml::Value::as_array))
                 .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(|entry| crate::host::expand_home(home, Path::new(entry)))
+                .filter(|path| path.is_absolute())
+                .collect()
         })
-        .filter_map(toml::Value::as_str)
-        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
-        .filter(|grant| grant.is_absolute())
         .collect()
 }
 
@@ -4796,6 +4806,17 @@ const FILESYSTEM_LISTS: &[&str] = &[
     "deny_write",
 ];
 
+/// The outermost folder below the home folder that holds a profile file outside the box home, whose
+/// files and links can have come with that file.
+pub fn cloned_folder(inputs: &Inputs<'_>) -> Option<PathBuf> {
+    let [home, box_home, profile] = [inputs.home, inputs.box_home, inputs.profile].map(resolved);
+    profile
+        .ancestors()
+        .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
+        .last()
+        .map(Path::to_path_buf)
+}
+
 impl<S: Sources> Resolver<'_, S> {
     /// `table` with every placeholder filled in, then each program checked.
     fn fill(&mut self, table: toml::Table) -> Result<toml::Table, String> {
@@ -4860,11 +4881,12 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(())
     }
 
-    /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`.
+    /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or through a link
+    /// that can have come with the profile file.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
-        let roots: Vec<PathBuf> = self
-            .refusals(table)
+        let refusals = self.refusals(table);
+        let roots: Vec<PathBuf> = refusals
             .roots
             .iter()
             .map(|(root, _)| resolved(root))
@@ -4879,6 +4901,11 @@ impl<S: Sources> Resolver<'_, S> {
                         root.display()
                     ));
                 }
+            }
+            if let Some(reason) = refusals.through_cloned_link(path) {
+                return Err(format!(
+                    "`{at}` = {written:?}: {reason}; name the path that it leads to"
+                ));
             }
         }
         Ok(())
@@ -4988,6 +5015,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
+            cloned: None,
         };
         let shipped = self
             .inputs
@@ -4999,6 +5027,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
+            cloned: cloned_folder(self.inputs),
         }
     }
 
