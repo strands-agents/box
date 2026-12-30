@@ -20,6 +20,7 @@ fn homebrew_git_reads_the_cellar_and_opt_links_of_its_prefix() {
         read,
         [
             text(&host.project()),
+            text(&generated.storage().join("tool/git/gitconfig")),
             text(&host.developer()),
             text(&brew.join("Cellar")),
             text(&brew.join("opt")),

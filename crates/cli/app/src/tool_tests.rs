@@ -173,6 +173,7 @@ fn a_dnf_install_reads_named_folders_of_usr_and_npm_runs_the_node_its_line_names
         strings(&git["filesystem"]["read"]),
         [
             project.clone(),
+            text(&generated.storage().join("tool/git/gitconfig")),
             text(&trees.path("usr/libexec/git-core")),
             text(&trees.path("usr/share/git-core")),
             scratch("git"),

@@ -6213,6 +6213,62 @@ fn box_git_commits_a_file_name_that_is_not_ascii() {
     assert_eq!(stdout(&output), "?? \"caf\\303\\251.txt\"\n");
 }
 
+/// A commit in the box is by the repository's author, else the operator's, else "Box Workload", and no
+/// name adds another setting.
+#[test]
+fn box_git_commits_as_the_repositorys_author_else_the_operator() {
+    let scene = git_scene();
+    let git = |script: &str| scene.probe_with(&scene.workspace(), "git", script);
+    let commit = "bash -c 'git commit -q --allow-empty -m next' && \
+                  bash -c 'git log -1 --format=\"%an <%ae>, %cn <%ce>\"'\n";
+    let author = |script: &str| {
+        let output = git(script);
+        succeeded(&output);
+        stdout(&output)
+    };
+    let nobody = "Box Workload <workload@example.invalid>";
+    assert_eq!(author(commit), format!("{nobody}, {nobody}\n"));
+
+    let file = |name: &str, text: &str| std::fs::write(scene.home().join(name), text).unwrap();
+    file(
+        ".gitconfig",
+        "[user]\n\tname = \"Ada \\\"Ace\\\" B\\\\n ] # ; [core] pager = planted\"\n\
+         \temail = ada@home.example\n\
+         [includeIf \"gitdir:~/project/\"]\n\tpath = work.gitconfig\n\
+         [http]\n\textraHeader = \"X-Token: made-up\"\n",
+    );
+    file("work.gitconfig", "[user]\n\temail = ada@work.example\n");
+    let name = r#"Ada "Ace" B\n ] # ; [core] pager = planted"#;
+    assert_eq!(
+        author("bash -c 'git config --global --list'"),
+        format!("user.name={name}\nuser.email=ada@work.example\n")
+    );
+    let ada = format!("{name} <ada@work.example>");
+    assert_eq!(author(commit), format!("{ada}, {ada}\n"));
+    let planted = git("bash -c 'git config --global user.name Planted'");
+    assert!(!planted.status.success());
+
+    let repo = "Repo <ada@work.example>";
+    let repository = format!("bash -c 'git config user.name Repo'\n{commit}");
+    assert_eq!(author(&repository), format!("{repo}, {repo}\n"));
+    let shown = scene
+        .process(Path::new(env!("CARGO_BIN_EXE_box")))
+        .args(["profile", "show", "git"])
+        .current_dir(scene.workspace())
+        .output()
+        .expect("box runs");
+    let shown = stdout(&shown);
+    assert!(
+        shown.contains("git.user.name") && !shown.contains("Repo"),
+        "{shown}"
+    );
+
+    let line_end = "[user]\n\tname = \"Ada\\n[core]\\n\\tpager = planted\"\n";
+    file(".gitconfig", line_end);
+    let refused = stderr(&git(commit));
+    assert!(refused.contains("inputs.git.user.name"), "{refused}");
+}
+
 #[test]
 fn box_git_starts_its_https_remote_helper() {
     let scene = git_scene();

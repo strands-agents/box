@@ -1,6 +1,7 @@
 //! The profile language: `${{ name }}` placeholders, declarations, and `extend`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 pub use strands_box_cli_telemetry::PackLocation;
@@ -1859,11 +1860,16 @@ fn climb(folder: &Path, steps: &str, name: &str) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
-/// The value of `workspace` followed by `rest`: `dashed`, or steps such as `parent.parent`.
+/// The value of `workspace` followed by `rest`: `dashed`, `id`, or steps such as `parent.parent`.
 pub fn workspace_value(workspace: &Path, rest: &str) -> Result<String, String> {
     let text = |path: &Path| utf8(path).map_err(|error| error.to_string());
     if rest == "dashed" {
         return text(workspace).map(|path| dashed(&path));
+    }
+    if rest == "id" {
+        let mut hasher = DefaultHasher::new();
+        workspace.hash(&mut hasher);
+        return Ok(format!("{:016x}", hasher.finish()));
     }
     if rest.split('.').any(|step| step == "dashed") {
         return Err(format!(
@@ -2750,16 +2756,22 @@ fn declare(
         }
     };
     let from = string_field(table, "from", &owner)?;
+    let variable = from.as_ref().is_some_and(|from| from.starts_with("env:"));
     if let Some(from) = &from
-        && !from.starts_with("env:")
+        && !variable
+        && !GIT_SOURCES.contains(&from.as_str())
     {
-        return Err(format!("`{owner} from = {from:?}`; use env:<NAME>"));
+        return Err(format!(
+            "`{owner} from = {from:?}`; use env:<NAME>, {}",
+            GIT_SOURCES.join(", ")
+        ));
     }
     let key = string_field(table, "key", &owner)?;
     if let Some(key) = &key {
-        if from.is_none() {
+        if !variable {
             return Err(format!(
-                "`{owner} key` names a key of the `from` variable, so it needs `from`"
+                "`{owner} key` names a key of the `from` variable, so it needs \
+                 `from = \"env:<NAME>\"`"
             ));
         }
         if key.is_empty() || key.trim() != key || key.contains([',', '=']) {
@@ -6690,7 +6702,7 @@ impl<S: Sources> Resolver<'_, S> {
                 path_text(&climb(&root, steps, "root")?)
             }
             _ => Err(format!(
-                "`{name}` is not a name; use workspace, workspace.dashed, home, pack, profile, profile.file, box, \
+                "`{name}` is not a name; use workspace, workspace.dashed, workspace.id, home, pack, profile, profile.file, box, \
                  storage.<dir>, inputs.<name>, root, tool.<name>.root, macos.developer_dir, \
                  macos.sdk_root, or macos.toolchain"
             )),
@@ -6818,7 +6830,7 @@ impl<S: Sources> Resolver<'_, S> {
     fn is_path_name(&self, name: &str) -> bool {
         let (space, rest) = name.split_once('.').unwrap_or((name, ""));
         match space {
-            "workspace" => rest != "dashed",
+            "workspace" => !matches!(rest, "dashed" | "id"),
             "home" | "profile" | "box" | "cache" => rest.is_empty(),
             "storage" => !rest.is_empty(),
             "tool" => tool_root(rest).is_some(),
@@ -7031,6 +7043,12 @@ impl<S: Sources> Resolver<'_, S> {
                 }
             }
         }
+        if let Some((_, HostSource { from, .. })) = declaration.froms.first()
+            && let Some(setting) = from.strip_prefix("git:")
+            && let Some(value) = self.git_setting(setting)
+        {
+            return Ok((value.clone(), from.clone(), value));
+        }
         if distinct(&declaration.searches) > 1 {
             return Err(disagree(name, "search list", &declaration.searches));
         }
@@ -7061,6 +7079,19 @@ impl<S: Sources> Resolver<'_, S> {
         };
         let value = self.text(&default, &format!("[inputs.{name}] default"), false)?;
         Ok((value.clone(), "default".to_string(), value))
+    }
+
+    /// The operator's own value of the git `setting` in this project. git reads no value of the
+    /// repository's file here, because a box can write that file.
+    fn git_setting(&mut self, setting: &str) -> Option<String> {
+        if self.inputs.os == "macos" {
+            // with no developer folder, Apple's git opens an install dialog
+            self.sources.developer_dir().ok()?;
+        }
+        let project = self.inputs.workspace.to_str()?;
+        let query = ["config", "--global", "--includes", "--get", setting];
+        let command = [&[GIT, "-C", project], &query[..]].concat();
+        self.sources.command(&command).ok()
     }
 
     /// The real file of the first `program` in the folders of `search` that the box can run.
@@ -7331,6 +7362,13 @@ pub(crate) const DEVELOPER_DIR: &str = "macos.developer_dir";
 /// The host program that reports the Apple developer folder, as an operator reads it.
 const XCODE_SELECT: &str = "xcode-select -p";
 
+/// The host program that reads a git setting: a fixed one, because a box can plant a `git` in a
+/// folder of the operator's `PATH`.
+const GIT: &str = "/usr/bin/git";
+
+/// Each git setting that an input reads: none that can hold a login.
+const GIT_SOURCES: &[&str] = &["git:user.name", "git:user.email"];
+
 /// Refuse `macos.developer_dir` in a value that no `when = "macos"` governs.
 fn refuse_unguarded_developer_dir(
     value: &toml::Value,
@@ -7551,6 +7589,13 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_id_is_short_and_tells_apart_two_paths_with_one_dashed_name() {
+        let id = |path: &str| workspace_value(Path::new(path), "id").expect("an id");
+        assert_ne!(id("/work/api"), id("/work-api"));
+        assert_eq!(id(&"/a".repeat(200)).len(), 16);
+    }
+
+    #[test]
     fn a_workspace_parent_step_at_the_top_stays_at_the_top() {
         assert_eq!(
             workspace_value(Path::new("/a"), "parent.parent.parent"),
@@ -7725,6 +7770,7 @@ mod tests {
             ("type = \"number\"", "use string, bool, or program"),
             ("from = \"setup\"", "use env:<NAME>"),
             ("from = \"file:/etc/hosts\"", "use env:<NAME>"),
+            ("from = \"git:credential.helper\"", "use env:<NAME>"),
             ("pattern = \"(\"", "`[inputs.x] pattern` is invalid"),
             (
                 "default = 1",
@@ -7831,7 +7877,11 @@ mod tests {
         for (text, why) in [
             (
                 "key = \"group\"",
-                "`[inputs.x] key` names a key of the `from` variable, so it needs `from`",
+                "`[inputs.x] key` names a key of the `from` variable, so it needs `from",
+            ),
+            (
+                "from = \"git:user.name\"\nkey = \"group\"",
+                "`[inputs.x] key` names a key of the `from` variable, so it needs `from",
             ),
             (
                 "from = \"env:X\"\nkey = 1",

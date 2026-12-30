@@ -2,6 +2,24 @@
 
 The `@box/git` pack lets the agent run the `git` that your `PATH` finds.
 
+## The author of a commit
+
+A commit in the box has the same author as one you make yourself: the repository's `user.name` and
+`user.email` if it sets them, and yours if it doesn't. `box` asks `/usr/bin/git` for yours each time a
+run starts, and an `includeIf` for the project counts. The rest of your git settings stay outside the
+box, such as aliases, signing keys, and logins.
+
+When `box` finds no name, the author is `Box Workload <workload@example.invalid>`. To put another name on
+the agent's commits, set it in your profile:
+
+```toml
+[options]
+git.user.name = "Ada's agent"
+git.user.email = "ada+agent@example.com"
+```
+
+A repository's own name still wins over these.
+
 ## GitHub SSH remotes go over HTTPS
 
 The box has no `ssh` and can't read `~/.ssh`. So `@box/git` sends a GitHub SSH remote over HTTPS
@@ -63,6 +81,10 @@ The agent still types `git`.
 
 ## Limitations
 
+- `box` asks for your name and address once, for the folder you start in. If that folder holds several
+  repositories, an `includeIf` for one of them doesn't count: start in the repository.
+- `box` finds no name when it is only in `GIT_AUTHOR_NAME` or `author.name`, or when your machine has no
+  `/usr/bin/git`. With both a `~/.gitconfig` and a `~/.config/git/config`, it reads the first one.
 - An SSH remote on another host than GitHub stops with `cannot run ssh`. Give the project an
   HTTPS remote for that host.
 - `[tool.git.network] contain_egress = false` in your profile does not make SSH work. `@box/git`

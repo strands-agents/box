@@ -110,7 +110,7 @@ Each toolchain is a tool pack in `packs`, and a table named after the pack chang
 packs = ["@box/claude", "@box/bedrock", "@box/git", "@box/cargo"]  # add or delete a tool pack
 
 [tool.git.env]
-GIT_AUTHOR_NAME = "Your Name"   # a variable for git only
+GIT_TERMINAL_PROMPT = "0"   # a variable for git only
 
 [tool.git.filesystem]
 read = ["${{ tool.git.root.parent }}/share/doc/git"]   # a folder next to where git is installed

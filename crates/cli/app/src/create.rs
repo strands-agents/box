@@ -223,6 +223,11 @@ impl Sources for HostSources<'_> {
             .clone()
     }
 
+    fn command(&mut self, command: &[&str]) -> Result<String, String> {
+        let command: Vec<_> = command.iter().map(|part| part.to_string()).collect();
+        self.host.command(&command)
+    }
+
     fn apple_stubs(&self) -> PathBuf {
         self.host.apple_stubs.clone()
     }

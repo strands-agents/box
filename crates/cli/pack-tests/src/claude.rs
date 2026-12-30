@@ -150,7 +150,7 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     let states: Vec<_> = preview
         .copies
         .iter()
-        .filter(|(_, _, what)| what != "absent on this host")
+        .filter(|(_, target, what)| target.starts_with("agent/") && what != "absent on this host")
         .map(|(_, target, what)| (target.as_str(), what.as_str()))
         .collect();
     assert_eq!(

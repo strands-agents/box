@@ -283,10 +283,12 @@ exception: the load binds it to the folder of each file before the merge, so a `
   ([Tool storage](#tool-storage)).
 - `cache` exists only in a tool table. It is `<workspace>/.cache/<name>` for a tool of the agent,
   and `<storage>/mcp-cache/<name>` for an MCP launcher ([Launcher packs](#launcher-packs)).
-- The `macos.*` names run `xcode-select` once per run, and only when a kept entry names one
-  ([The developer folder](#the-developer-folder)).
+- The `macos.*` names run `xcode-select` once per run, and only when a kept entry names one or reads a
+  [git setting](#git-settings) ([The developer folder](#the-developer-folder)).
 - `workspace.dashed` puts one `-` for each UTF-16 unit of each character other than an ASCII letter
   or digit (`lang::dashed`), so it matches Claude Code's project folder name.
+- `workspace.id` is 16 hex digits of a hash of the path. Two paths can have one dashed name, such as
+  `/work/api` and `/work-api`, and a long one is no file name.
 
 ### Path steps
 
@@ -337,7 +339,8 @@ hold other inputs. `description`, `type`, `pattern`, `from`, `key`, `program`, a
 `program` and `search` drive the [program search](#program-search), and `pattern` and `values` are
 the [bounds](#bounds).
 
-`from` is the only host source of a declaration. `key` narrows it to one item of a
+`from` is the only host source of a declaration: a variable, or one of two
+[git settings](#git-settings). `key` narrows a variable to one item of a
 comma-separated `key=value` list (`lang::list_value`), so a pack reads a value that a host puts in
 such a list, as OpenTelemetry does in its header and resource variables. A pack reads no host file, except the folders and
 `#!` lines that a program search reads
@@ -352,7 +355,7 @@ profile ([starters.md](starters.md#answer)).
 order of an input's sources. A TOML
 `true`, `false`, or integer in `[options]` becomes its text. An `[options]` entry that no pack
 declares, or that fails its declaration, stops the load. A `default` has its placeholders filled
-in before it is used, and an unset or empty `from` variable falls through to the next source, as
+in before it is used, and an unset or empty `from` value falls through to the next source, as
 does a list that holds no value for `key`. [Inputs](../../cli/packs-reference.md#inputs) says which
 lists and values stop the run.
 
@@ -382,6 +385,26 @@ value, and its source (`your profile`, the `from` source, `search`, or `default`
   credential: a plugin's `[env]` entry that its `[protect] env` names, or a `pass-secret-env` entry of a
   profile's source ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
 - An input whose default names itself, directly or not, stops the run.
+
+### Git settings
+
+`from = "git:user.name"` and `from = "git:user.email"` read who the operator is, for a commit.
+`Resolver::git_setting` runs `/usr/bin/git -C <workspace> config --global --includes --get <setting>`
+outside the box.
+
+- git finds its own file, follows each include, and tests each `includeIf` for the project. `box`
+  parses none of them.
+- `--global` leaves out the repository's file and what it includes. A box can write that file, and the
+  git in the box reads it anyway, over the file that the pack gives it.
+- If `git config` fails, or takes more than 10 seconds, the input has its `default`.
+- The program is fixed, like `/usr/bin/xcode-select`. A box with a write grant on a folder of the
+  operator's `PATH` could plant another `git` there, for `box profile show` or the next run.
+- `GIT_SOURCES` lists the two settings. Many others can hold a login or name a program.
+
+`@box/git` puts the two values in a file of its own [storage](#tool-storage), which `GIT_CONFIG_GLOBAL`
+names. The file is a TOML copy with two [`set`](#keep-and-set) values, because git reads a TOML table of
+strings in double quotes as its own format. `storage_edit::toml_value` writes each string that way, on
+one line, with its quotes, backslashes, and line ends escaped. So no value can add a setting.
 
 ### Program search
 
@@ -951,7 +974,8 @@ and only Apple's tools report which folder that is. A pack names it as
 `${{ macos.developer_dir }}`:
 
 - `box` runs the fixed program `/usr/bin/xcode-select -p`, with no arguments from a pack, in `/`,
-  for at most 10 seconds and 64 KB of output, once per run, and only when a kept entry names it.
+  for at most 10 seconds and 64 KB of output, once per run, and only when a kept entry names it or reads
+  a [git setting](#git-settings).
   `tool::locate` also asks for the folder, for a `git` table that names it, and shares that one
   answer.
 - The name is valid only in a value that `when = "macos"` governs: the entry's own `when`, or the
@@ -1789,7 +1813,7 @@ records nothing. A file that an earlier box could write still stops the run, wit
 | A pack opens a service on the operator's loopback | `box` refuses no host name. `@box/open` forbids `net:connect` to a loopback address after DNS, whatever name resolves to it. `@box/scoped` and `@box/locked` reach a loopback host only when a profile or pack names it, and `box profile show` lists such a route as "no credential" ([decisions.md](decisions.md#a-pack-adds-no-policy)). |
 | A pack lets a tool bypass the gateway | Only a profile writes `[tool.<name>.network]`, which holds only `contain_egress`, and `box` passes it to Box Core as written. The load refuses `[network]` and `[tool.<name>.network]` in every pack ([decisions.md](decisions.md#only-a-profile-turns-off-a-tools-network-containment)). Box Core records `egress:native` each time the tool runs. |
 | Two packs disagree on an input | The value must satisfy each declaration, and a different default or source stops the run. |
-| A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
+| A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The two host commands that `box` runs for a pack are fixed: `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder), and `/usr/bin/git config`, for two [git settings](#git-settings). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
 | A box plants a tool for a later run | A tool is skipped when its program, a helper, or a full path in a `#!` line of them lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
 | A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |

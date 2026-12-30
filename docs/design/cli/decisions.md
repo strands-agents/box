@@ -782,7 +782,14 @@ The `homebrew` layout reads a bounded receipt below a keg's physical root. A rec
 kegs in the same prefix's `Cellar`, and `box` refuses a receipt or a `pyvenv.cfg` that a run can
 write. These values select kegs; they never become commands, environment variables, or routes.
 
-**Rejected.** A host script that computes an input, or running the agent to ask it: it would
+The operator's git `user.name` and `user.email` are the one exception: an input reads them on each run
+([git settings](profile-language.md#git-settings)). A commit under another name is no use to the
+operator, and the two values decide nothing that the box allows.
+
+**Rejected.** The git values in `GIT_AUTHOR_*`: they win over the `user.name` of each repository, one
+that the agent makes for a test included. A copy of `~/.gitconfig` that keeps the two values: `box`
+would need its own parser of git's format, its includes, and their conditions. A host script that
+computes an input, or running the agent to ask it: it would
 follow any agent configuration, but it can read any file, reach the network, and read the
 credentials of `box`. A file source on an input: the profile would follow the agent's settings on
 each run, but it would then change under the operator.

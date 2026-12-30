@@ -523,7 +523,12 @@ fn toml_set(
 /// A `set` value as a `toml_edit` value.
 fn toml_value(value: &toml::Value) -> toml_edit::Value {
     match value {
-        toml::Value::String(text) => text.as_str().into(),
+        // JSON's quotes, for a TOML string on one line that git reads too (`@box/git`)
+        toml::Value::String(text) => Value::from(text.as_str())
+            .to_string()
+            .replace('\u{7f}', "\\u007f")
+            .parse()
+            .expect("a TOML string"),
         toml::Value::Integer(number) => (*number).into(),
         toml::Value::Float(number) => (*number).into(),
         toml::Value::Boolean(flag) => (*flag).into(),
@@ -559,6 +564,18 @@ mod tests {
     }
 
     const TRUST: &[&str] = &["projects", "/Users/me/my.app", "trust_level"];
+
+    /// git reads the copy that `@box/git` makes, and knows no other string of TOML.
+    #[test]
+    fn a_toml_set_writes_each_string_in_double_quotes_on_one_line() {
+        for text in ["Ada \"Ace\" \\", "'''\n[core]\n", "\r\u{1b}\u{7f}"] {
+            let written = toml_value(&text.into()).to_string();
+            let quoted = written.starts_with('"') && !written.starts_with("\"\"\"");
+            assert!(quoted && !written.contains('\n'), "{written}");
+            let read: toml_edit::Value = written.parse().expect("TOML");
+            assert_eq!(read.as_str(), Some(text));
+        }
+    }
 
     #[test]
     fn a_json_set_adds_a_missing_level_and_keeps_the_order_of_the_rest() {
