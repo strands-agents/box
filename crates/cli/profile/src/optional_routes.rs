@@ -74,7 +74,8 @@ pub(crate) fn place_of(reference: &str) -> &str {
 pub struct OptionalRoutes {
     /// Each one that the host or the profile names a key for, as its name and what names the key.
     named: Vec<(String, String)>,
-    /// Each one in the box, as its name and what names its key, such as `GROQ_API_KEY`.
+    /// Each one in the box, as its name and what names its key, such as `GROQ_API_KEY`. A route with a key
+    /// saved in the agent is here too when it is not optional.
     pub kept: Vec<(String, String)>,
     /// How many have no key here.
     pub left_out: usize,
@@ -108,6 +109,11 @@ impl OptionalRoutes {
         for (name, route) in routes.iter() {
             if !self.named.iter().any(|(named, _)| named == name) {
                 taken.add(route, true);
+                // a run says so, because the saved key takes the place of the variable that the profile names
+                let reference = route.as_table().and_then(secret).unwrap_or_default();
+                if reference.starts_with(&format!("{SCHEME}://")) {
+                    self.kept.push((name.clone(), SAVED.to_string()));
+                }
             }
         }
         // a saved login comes before a variable, as in the agent

@@ -48,7 +48,7 @@ box: optional routes: groq (GROQ_API_KEY), openrouter (saved login); 328 more wi
 ```
 
 The agent in the box gets a placeholder, as for a variable. A saved key wins over a variable for the
-same provider. A key that you save while a box runs comes in with the next run.
+same provider, also for a provider that the profile always needs, and the line names it. A key that you save while a box runs comes in with the next run.
 
 `box` only reads the agent's database, with `/usr/bin/sqlite3`, version 3.31 or later. macOS has that
 program. On Linux, install its package: `sqlite3` on Debian and Ubuntu, `sqlite` on Amazon Linux, Fedora,

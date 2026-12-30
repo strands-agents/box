@@ -2707,11 +2707,21 @@ fn a_saved_key_stops_no_run_over_a_variable_that_two_routes_share() {
         assert!(printed.contains(said), "{said}: {printed}");
     }
     save("openai");
+    let packs = "packs = [\"@box/saved\", \"@box/openai\"]\n";
+    scene.profile("saved", packs, PROBE_POLICY);
+    let (_, printed) = saved.show("saved", &scene.workspace());
+    let said = "optional openai (saved login) ";
+    assert!(
+        printed.contains(said),
+        "a route that is not optional: {printed}"
+    );
     scene.profile(
         "saved",
-        "packs = [\"@box/saved\", \"@box/openai\"]\n[egress.mine]\n\
+        &format!(
+            "{packs}[egress.mine]\n\
          destinations = [\"mine.example\"]\n\
-         secret = { ref = \"env://OPENAI_API_KEY\", phantom_prefix = \"sk-\" }\n",
+         secret = {{ ref = \"env://OPENAI_API_KEY\", phantom_prefix = \"sk-\" }}\n"
+        ),
         PROBE_POLICY,
     );
     let (shown, printed) = saved.show("saved", &scene.workspace());
