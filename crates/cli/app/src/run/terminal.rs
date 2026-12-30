@@ -757,14 +757,9 @@ fn relay(
                 revents: 0,
             },
         ];
-        // The time for an answer runs once the terminal has the question and `box` reads
-        if let Some(asked) = &mut terminal.output_state.asked {
-            if !output.is_empty() || view.is_some() || fds[1].fd == -1 {
-                *asked = Instant::now();
-            } else if asked.elapsed() >= answers::WAIT {
-                terminal.output_state.asked = None;
-            }
-        }
+        terminal
+            .output_state
+            .wait_for_answer(output.is_empty() && view.is_none(), fds[1].fd != -1);
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, 30) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -860,6 +855,7 @@ fn relay(
                 Err(e) => return Err(e.into()),
             }
         }
+        terminal.output_state.answered |= input.answered;
         input.flush_escape(&mut forwarded_input);
         pending_input.push(&forwarded_input, start);
         forwarded_input.clear();
@@ -1108,7 +1104,7 @@ impl Terminal {
 
     /// Give the terminal back to the shell, without the answers that it still owes the agent.
     fn hand_back(&mut self) -> io::Result<()> {
-        if self.output_state.asked.take().is_some() {
+        if self.output_state.take_owed() {
             // A terminal that does not answer keeps nobody waiting
             let _ = answers::read_owed(self);
         }
@@ -1719,10 +1715,18 @@ mod tests {
     }
 
     /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
-    /// user types after it.
+    /// user types after it, also when a terminal that answered before is slow.
     #[test]
     fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
+        late_answer(b"", Duration::ZERO);
+        late_answer(b"\x1b[?62c", answers::WAIT + Duration::from_millis(300));
+    }
+
+    /// End a run whose terminal sent `before` earlier and sends the last answers `late`.
+    fn late_answer(before: &[u8], late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.type_keys(before);
+        assert_eq!(session.agent_input(before.len()), before);
         session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
         session.wait(|screen| screen.cursor_position() == (0, 6));
         let mut shell = session._host_lifetime.try_clone().unwrap();
@@ -1744,6 +1748,7 @@ mod tests {
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
         }
         answers.extend(b"typed");
+        std::thread::sleep(late);
         session.host.write_all(&answers).unwrap();
         session.relay.take().unwrap().join().unwrap().unwrap();
         let mut bytes = [0; 64];

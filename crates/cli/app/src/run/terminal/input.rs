@@ -23,6 +23,8 @@ pub(super) struct Input {
     paste_forwarded: bool,
     /// Whether the terminal is inside an answer to the agent that is a string, such as its colors.
     answer: bool,
+    /// Whether the terminal has sent an answer, in a form that no key has.
+    pub(super) answered: bool,
     escape_at: Option<Instant>,
     pub(super) controls: Option<(u16, Heading)>,
     pub(super) files: Vec<(Rect, String)>,
@@ -63,6 +65,7 @@ impl Input {
             paste: false,
             paste_forwarded: false,
             answer: false,
+            answered: false,
             escape_at: None,
             controls: None,
             files: Vec::new(),
@@ -92,6 +95,7 @@ impl Input {
             }
             if self.answer {
                 let end = matches!((&self.pending[..], byte), (b"", 0x07) | (b"\x1b", b'\\'));
+                self.answered |= end;
                 if end || (self.pending.is_empty() && byte >= 0x20) {
                     agent.append(&mut self.pending);
                     agent.push(byte);
@@ -141,6 +145,7 @@ impl Input {
     }
 
     fn key(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
+        self.answered |= matches!(bytes, [0x1b, b'[', b'?' | b'>', ..]);
         if let Some(click) = Click::parse(bytes) {
             if self.open {
                 self.click(click);

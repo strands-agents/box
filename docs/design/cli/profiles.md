@@ -289,8 +289,13 @@ shell would take it for typed text. When the agent asked anything in the last se
 terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer. A
 terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
 the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
-nothing more, and what the user typed is for the shell. A terminal that doesn't answer holds the shell up for a
-second (`answers::WAIT`).
+nothing more, and what the user typed is for the shell.
+
+A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
+this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. What
+comes later than that lands at the prompt: the answer to the agent, and up to four short ones to `box`.
+So does an answer that takes more than a second when the run ends meanwhile, because the question no
+longer counts then.
 
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
