@@ -841,6 +841,7 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
+        input.expects_answer = terminal.output_state.owes(answers::SLOW_WAIT);
         let start = input.between_units();
         if fds[1].revents != 0 {
             match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
@@ -881,6 +882,8 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     let over_alternate = terminal.output_state.alternate().is_some();
     let synchronized = terminal.output_state.synchronized();
     terminal.output_state.cut(output);
+    // A question that waits in `output` reaches the host before the view does
+    terminal.output_state.wait_for_answer(true, true);
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
@@ -1634,14 +1637,21 @@ mod tests {
             session
         }
 
+        /// Read what the terminal shows, and answer where the cursor is, as a terminal does.
         fn read_host(&mut self) {
             let mut bytes = [0; 8192];
             loop {
                 match self.host.read(&mut bytes) {
                     Ok(0) => return,
                     Ok(n) => {
-                        self.output.extend_from_slice(&bytes[..n]);
-                        self.screen.process(&bytes[..n]);
+                        for byte in &bytes[..n] {
+                            self.output.push(*byte);
+                            self.screen.process(&[*byte]);
+                            if self.output.ends_with(b"\x1b[6n") {
+                                let (row, column) = self.screen.screen().cursor_position();
+                                write!(self.host, "\x1b[{};{}R", row + 1, column + 1).unwrap();
+                            }
+                        }
                     }
                     Err(error)
                         if matches!(
@@ -2061,6 +2071,23 @@ mod tests {
         assert!(pending.is_empty());
         pending.push(b"a key", true);
         assert_eq!(pending.bytes, b"a key");
+    }
+
+    /// **The open view gives the agent only an answer that it asked for**, and not keys that look like one.
+    #[test]
+    fn a_string_reaches_the_agent_through_the_open_view_only_after_a_question() {
+        for question in [b"".as_slice(), b"\x1b]11;?\x07"] {
+            let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            session.child.write_all(&[question, b"."].concat()).unwrap();
+            session.wait(|screen| screen.contents().contains("AGENT."));
+            session.type_keys(b"\x1d");
+            session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+            session.type_keys(b"\x1bPjq\x1b\\\x1dx");
+            let expected = [b"\x1bPjq\x1b\\".as_slice(), b"x"];
+            let expected = expected[usize::from(question.is_empty())..].concat();
+            assert_eq!(session.agent_input(expected.len()), expected);
+            session.finish();
+        }
     }
 
     #[test]

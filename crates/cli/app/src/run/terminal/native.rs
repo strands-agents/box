@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
@@ -198,16 +198,21 @@ impl OutputState {
     /// Follow how long the host has had for an answer, given whether all output is `written` to it and
     /// `box` is `reading` it.
     pub(super) fn wait_for_answer(&mut self, written: bool, reading: bool) {
-        if written && std::mem::take(&mut self.asked) || !reading && self.owed.is_some() {
+        if written && std::mem::take(&mut self.asked) || !reading && self.owes(answers::WAIT) {
             self.owed = Some(Instant::now());
-        } else if self.owed.is_some_and(|at| at.elapsed() >= answers::WAIT) {
-            self.owed = None;
         }
     }
 
-    /// Whether the host can still answer the agent, which the caller then reads.
+    /// Whether the host got the agent's last question less than `wait` ago.
+    pub(super) fn owes(&self, wait: Duration) -> bool {
+        self.owed.is_some_and(|at| at.elapsed() < wait)
+    }
+
+    /// Whether the host can still answer the agent soon, which the caller then reads.
     pub(super) fn take_owed(&mut self) -> bool {
-        std::mem::take(&mut self.asked) | self.owed.take().is_some()
+        let owes = self.owes(answers::WAIT);
+        self.owed = None;
+        std::mem::take(&mut self.asked) || owes
     }
 
     /// Whether no terminal answers the control sequence that ends with `action`.
@@ -500,8 +505,10 @@ mod tests {
             let mut state = OutputState::default();
             state.process(b"\x1b[c");
             state.wait_for_answer(true, true);
-            state.owed = state.owed.map(|at| at - answers::WAIT);
-            state.wait_for_answer(false, reading);
+            for _ in 0..2 {
+                state.owed = state.owed.map(|at| at - answers::WAIT / 2);
+                state.wait_for_answer(false, reading);
+            }
             assert_eq!(state.take_owed(), owed);
         }
     }

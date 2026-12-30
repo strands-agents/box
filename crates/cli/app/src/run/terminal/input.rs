@@ -3,8 +3,12 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 
 use super::super::banner::Heading;
+use super::answers;
 use super::mouse::Click;
 use crate::key_bindings::{Key, KeyBindings};
+
+/// How long the bytes of one key may be apart.
+const ESCAPE_WAIT: Duration = Duration::from_millis(50);
 
 pub(super) struct Input {
     /// Whether the activity view is open, so keys and the mouse belong to `box`.
@@ -21,8 +25,12 @@ pub(super) struct Input {
     paste: bool,
     /// Whether the paste in progress reaches the agent, which it does when the view was closed.
     paste_forwarded: bool,
-    /// Whether the terminal is inside an answer to the agent that is a string, such as its colors.
+    /// Whether the terminal is inside a string, the form of some answers, such as its colors.
     answer: bool,
+    /// Whether the agent asked for that string, so it gets it also while the view is open.
+    asked: bool,
+    /// Whether the terminal can still answer a question of the agent.
+    pub(super) expects_answer: bool,
     /// Whether the terminal has sent an answer, in a form that no key has.
     pub(super) answered: bool,
     escape_at: Option<Instant>,
@@ -65,6 +73,8 @@ impl Input {
             paste: false,
             paste_forwarded: false,
             answer: false,
+            asked: false,
+            expects_answer: false,
             answered: false,
             escape_at: None,
             controls: None,
@@ -83,29 +93,30 @@ impl Input {
                 self.pasted(byte, agent);
                 continue;
             }
-            // Alt with a key sends the same two bytes, so it is a key when no text follows within the
-            // escape wait. A key typed or sent right after it reads as an answer, which the agent gets.
+            // Alt with a key sends the same two bytes, and so do Escape and that key, typed fast.
             if matches!(self.pending[..], [0x1b, b']' | b'P' | b'X' | b'^' | b'_']) {
-                let start = std::mem::take(&mut self.pending);
                 self.answer = byte >= 0x20;
-                if self.answer {
-                    agent.extend(start);
-                } else {
-                    self.key(&start, agent);
+                self.asked = self.expects_answer;
+                if !self.answer {
+                    let key = std::mem::take(&mut self.pending);
+                    self.key(&key, agent);
                 }
             }
             if self.answer {
                 let end = matches!((&self.pending[..], byte), (b"", 0x07) | (b"\x1b", b'\\'));
                 self.answered |= end;
-                if end || (self.pending.is_empty() && byte >= 0x20) {
-                    agent.append(&mut self.pending);
-                    agent.push(byte);
+                if end || (byte != 0x1b && self.pending != b"\x1b") {
+                    self.pending.push(byte);
+                    if self.asked || !self.open {
+                        agent.extend(&self.pending);
+                    }
+                    self.pending.clear();
                     self.answer = !end;
+                    self.escape_at = Some(Instant::now());
                     continue;
                 }
-                // Any other control byte is a key, so an answer without an end takes none from the user.
-                self.answer = self.pending.is_empty() && byte == 0x1b;
-                // An ESC that came long before this byte was a key too.
+                // Any byte but a backslash after an ESC is a key, and the ESC is one if it came long before.
+                self.answer = self.pending.is_empty();
                 self.flush_escape(agent);
             }
             if self.pending.is_empty() && byte != 0x1b {
@@ -134,15 +145,17 @@ impl Input {
         !self.paste && !self.answer
     }
 
+    /// Take a string or a sequence that stopped without an end for keys from here on.
     pub(super) fn flush_escape(&mut self, agent: &mut Vec<u8>) {
-        // An ESC in an answer waits for its backslash, however slow the terminal is.
-        if !self.paste
-            && !self.answer
-            && !self.pending.is_empty()
-            && self
-                .escape_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_millis(50))
-        {
+        let quiet = |limit| self.escape_at.is_some_and(|at| at.elapsed() >= limit);
+        // The user can type the start of a string, but a slow terminal can stop inside one it was asked for
+        let limit = if self.asked {
+            answers::WAIT
+        } else {
+            ESCAPE_WAIT
+        };
+        self.answer &= !quiet(limit);
+        if !self.paste && !self.answer && !self.pending.is_empty() && quiet(ESCAPE_WAIT) {
             let pending = std::mem::take(&mut self.pending);
             self.escape_at = None;
             self.key(&pending, agent);
@@ -477,34 +490,58 @@ mod tests {
         assert!(agent.is_empty());
     }
 
-    /// **What the terminal answers is never a key**: a string of each kind, however long and slow it is.
+    /// Let `wait` pass since the last byte.
+    fn wait(input: &mut Input, wait: Duration, agent: &mut Vec<u8>) {
+        input.escape_at = input.escape_at.map(|at| at - wait);
+        input.flush_escape(agent);
+    }
+
+    /// **What the terminal answers is never a key**: a string of each kind, however long and slow it is, and
+    /// with a key of `box` in it.
     #[test]
     fn an_answer_of_the_terminal_goes_to_the_agent_and_not_to_the_view() {
         for kind in [b"\x1b]", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_"] {
             for end in [b"\x07".as_slice(), b"\x1b\\"] {
-                let answer = [kind.as_slice(), "1$rq✳".as_bytes(), &[b'q'; 300], end].concat();
+                let answer = [kind, "1$rq✳\x1d".as_bytes(), &[b'q'; 300], end].concat();
                 let mut input = open();
+                input.expects_answer = true;
                 let mut agent = Vec::new();
                 input.route(&answer[..3], &mut agent);
-                input.escape_at = Some(Instant::now() - Duration::from_millis(100));
-                input.flush_escape(&mut agent);
-                assert!(!input.between_units());
                 for byte in &answer[3..] {
+                    wait(&mut input, Duration::from_millis(500), &mut agent);
+                    assert!(!input.between_units());
                     input.route(&[*byte], &mut agent);
-                    input.escape_at = Some(Instant::now() - Duration::from_millis(100));
-                    input.flush_escape(&mut agent);
                 }
                 assert_eq!(agent, answer);
                 assert!(input.answered && !input.toggle_view, "{kind:?} {end:?}");
                 input.route(b"q", &mut agent);
                 assert!(input.toggle_view, "a key after the answer");
             }
-            for key in [b"\x1d".as_slice(), b"\x1b"] {
+        }
+    }
+
+    /// **Escape and a capital P typed fast don't take the user's next keys**: the agent asked for no string, or
+    /// the string stopped.
+    #[test]
+    fn keys_that_look_like_an_answer_do_not_take_the_next_ones() {
+        for (expected, pause) in [(false, ESCAPE_WAIT), (true, answers::WAIT)] {
+            for keys in [b"\x1bPj".as_slice(), b"\x1bPj\x1b"] {
                 let mut input = open();
-                input.route(&[kind.as_slice(), b"no end", key].concat(), &mut Vec::new());
-                input.escape_at = Some(Instant::now() - Duration::from_millis(100));
-                input.route(b"x", &mut Vec::new());
-                assert!(input.toggle_view, "a key inside an answer without an end");
+                input.expects_answer = expected;
+                let mut agent = Vec::new();
+                input.route(keys, &mut agent);
+                assert_eq!(agent.is_empty(), !expected);
+                agent.clear();
+                assert!(!input.toggle_view);
+                wait(&mut input, pause, &mut agent);
+                assert_eq!(
+                    input.toggle_view,
+                    keys.ends_with(b"\x1b"),
+                    "Escape closes the view"
+                );
+                input.route(b"\x1d", &mut agent);
+                assert_ne!(input.toggle_view, keys.ends_with(b"\x1b"));
+                assert!(agent.is_empty());
             }
         }
     }

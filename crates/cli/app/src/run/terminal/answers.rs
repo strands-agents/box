@@ -13,7 +13,7 @@ use super::{Terminal, write_until};
 /// How long a terminal may take to answer.
 pub(super) const WAIT: Duration = Duration::from_secs(1);
 /// The same for a terminal that has answered in this run, so the answer comes, over a slow line too.
-const SLOW_WAIT: Duration = Duration::from_secs(5);
+pub(super) const SLOW_WAIT: Duration = Duration::from_secs(5);
 
 /// Read the input up to the answer to a question of `box`, which the terminal sends after each answer
 /// that it owes the agent, and leave what the user types after that to the shell.

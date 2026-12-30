@@ -276,8 +276,11 @@ bytes of the view as part of an open one. An agent that doesn't finish a sequenc
 update within 250 ms (`SEQUENCE_WAIT`) can't keep the view closed: `box` ends the sequence on the
 terminal and drops its rest, which would show as text.
 
-A string that the terminal sends as an answer, such as a color or its name, goes to the agent as a
-whole, also while the view is open. It is never a key of `box`, whatever letters it holds.
+Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
+`box`, up to its end or to a second in which no byte comes. The agent gets it, also while the view is open
+when the agent asked for anything in the last five seconds. The Escape key and a capital P typed fast send
+the start of a string too. Without a question of the agent, 50 ms without a byte end such a string, and
+the open view keeps it from the agent.
 
 `box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
 left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
