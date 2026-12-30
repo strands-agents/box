@@ -1743,7 +1743,8 @@ no box from it. One that `box` cannot read stops the run.
 `shared::used_files` names what the run uses, files only: the program of the agent, of each tool, of
 each stdio MCP server, and of each secret source, with its `#!` interpreters, each existing file in
 their arguments and in those after `--`, each existing file that is the value of one of their
-variables, the source of each copy into storage, and each script of an imported hook. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
+variables, the source of each copy into storage, and each script of an imported hook. A relative name is
+looked up in the folder that the agent starts in. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
 and a box that can write a file can change how it looks. It does not count against earlier boxes of the
 same profile when the run's own box can write it (`Used::own`): the profile accepts that its box
 changes its own arguments, such as a database, or the source of a server that the agent works on. A

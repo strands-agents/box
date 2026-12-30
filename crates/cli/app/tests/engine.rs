@@ -1542,6 +1542,65 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     assert_eq!(stdout(&run()), "released v1\n");
 }
 
+/// **A script that the agent names from a folder of its project is the one in that folder**, so the run
+/// asks about that one.
+#[test]
+fn a_run_in_a_folder_of_the_project_asks_about_a_script_that_it_names_from_there() {
+    let scene = Scene::new();
+    let folder = scene.workspace().join("packages/web");
+    std::fs::create_dir_all(&folder).expect("a folder of the project");
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    let writes = "echo 'echo released' > packages/web/release.sh";
+    succeeded(&scene.probe(&scene.workspace(), writes));
+
+    let flags = ["--project", "../.."];
+    let command = || scene.command_with(&folder, "release", &flags, &["release.sh"]);
+    let run = || command().output().expect("box runs");
+    let file = "~/project/packages/web/release.sh";
+    let question = format!("a box of `probe` could write \"{file}\", which `release` uses");
+    stopped_to_ask(&run(), &question);
+    let screen = answered(command(), "release", || (), "2\r", 0);
+    assert!(screen.contains("released"), "{screen}");
+    assert_eq!(stdout(&run()), "released\n");
+}
+
+/// **The rules of a profile file where the agent starts stop the run after a box of all of the project**,
+/// which is denied only its own two `.box` folders.
+#[test]
+fn a_policy_file_in_a_folder_of_the_project_stops_the_run_after_a_box_that_could_write_it() {
+    for (from, stops) in [("web", false), ("api", true)] {
+        let scene = Scene::new();
+        let packages = scene.workspace().join("packages");
+        std::fs::create_dir_all(packages.join("api")).expect("a folder of the project");
+        std::fs::create_dir_all(packages.join("web/.box")).expect("a .box folder");
+        let profile = format!("policies = [\"rules.dw\"]\n{PRINTS}[profile]\nname = \"cloned\"\n");
+        std::fs::write(packages.join("web/.box/profile.toml"), profile).expect("a profile");
+        let rules = packages.join("web/.box/rules.dw");
+        std::fs::write(&rules, "// ours\n").expect("a policy");
+
+        let run = |folder: &str, profile: &str, flags: &[&str], args: &[&str]| {
+            let flags = [&["--project", "../.."], flags].concat();
+            let mut command = scene.command_with(&packages.join(folder), profile, &flags, args);
+            command.output().expect("box runs")
+        };
+        let plant = "echo '// planted' > ../web/.box/rules.dw; true";
+        succeeded(&run(from, "probe", &[], &["-c", plant]));
+        let planted = std::fs::read_to_string(&rules).expect("the policy");
+        assert_eq!(planted.contains("planted"), stops, "from {from}");
+
+        let output = run("web", ".box/profile.toml", &["--no-ask"], &[]);
+        if stops {
+            let file = "~/project/packages/web/.box/rules.dw";
+            let question = format!("a box of `probe` could write \"{file}\", which `cloned` uses");
+            stopped_to_ask(&output, &question);
+        } else {
+            succeeded(&output);
+            assert_eq!(stdout(&output), "ran\n");
+        }
+    }
+}
+
 /// **A run works in the project that it asked about**, and not in one that another box puts at its path
 /// while the question waits.
 #[test]

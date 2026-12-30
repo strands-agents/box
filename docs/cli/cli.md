@@ -162,7 +162,7 @@ The agent starts in the folder you're in when that is part of the project, and i
 It also starts in the project when the project is outside your home folder, and the run says so.
 
 When you haven't answered and nobody can, `box` gives the agent only the folder and prints the flag
-that gives it the rest. `box` doesn't ask when you run a profile file, or when the repository holds
+that gives it the rest. `box` doesn't ask this when you run a profile file, or when the repository holds
 your home folder, `~/.strands/box`, or a profile file that you ran before. In a linked worktree, git's
 own files are outside the project, so the agent also needs a grant on them.
 

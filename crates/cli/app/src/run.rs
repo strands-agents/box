@@ -509,7 +509,8 @@ pub(crate) fn compile_run(
         let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
         let mut started = resolved.clone();
         started.agent.command.extend_from_slice(&shared.arguments);
-        let used = used_files(started, workspace, &host.home, &host.search_path, &own);
+        let start = settings.start.unwrap_or(workspace);
+        let used = used_files(started, start, &host.home, &host.search_path, &own);
         let policies = source.profile.policy_files()?.into_iter();
         let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))
             .chain(policies.map(|file| (file, source.policy)))

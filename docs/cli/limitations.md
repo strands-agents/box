@@ -616,8 +616,8 @@ doesn't ask about:
   `box` compares the profile names, so a profile file that you run by its path counts as the same
   profile as an earlier one with its name.
 - A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
-- A file that an argument names in another way than by its full path or from the project: from the
-  folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
+- A file that an argument names in another way than by its full path or from the folder where the agent
+  starts: from the folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
   in `awk -fprog.awk`.
 - A link that leads to the profile file you name. `box` checks the file itself.
 - A path in the `args` of an MCP server that `box` imports from your agent's settings.

@@ -84,10 +84,10 @@ impl From<PathBuf> for Used<'_> {
 
 /// Each program that a run of `profile` starts, with its `#!` interpreters, each file that it copies,
 /// each script of an imported hook, and each file that a command names as an argument or a process as
-/// the value of a variable, where the run's box has the grants `own`.
+/// the value of a variable, where the run's processes start in `start` and its box has the grants `own`.
 pub fn used_files(
     mut profile: Resolved,
-    workspace: &Path,
+    start: &Path,
     home: &Path,
     search_path: &OsStr,
     own: &[Grants],
@@ -105,7 +105,7 @@ pub fn used_files(
             .command
             .first()
             .and_then(|name| match name.contains('/') {
-                true => Some(workspace.join(expand_home(home, Path::new(name)))),
+                true => Some(start.join(expand_home(home, Path::new(name)))),
                 false => candidates(folders.clone(), name).find(|path| is_executable_file(path)),
             });
         if let Some(program) = program {
@@ -119,7 +119,7 @@ pub fn used_files(
         }
         reach.arguments.extend(reach.command.into_iter().skip(1));
         reach.arguments.append(&mut reach.variables);
-        for file in argument_files(&reach.arguments, workspace, home) {
+        for file in argument_files(&reach.arguments, start, home) {
             let places = places(&file);
             let own = own.iter().any(|grants| grants.cover(&places));
             used.push(Used { own, ..file.into() });
