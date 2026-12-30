@@ -1059,6 +1059,7 @@ mod tests {
                     ],
                     shipped: None,
                     protected: Vec::new(),
+                    cloned: None,
                 },
             }
         }
