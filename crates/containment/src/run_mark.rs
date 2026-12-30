@@ -483,7 +483,8 @@ mod ending {
 
             static ENDING: AtomicI32 = AtomicI32::new(0);
             unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
-                if pid == ENDING.load(SeqCst) {
+                // once, because another program can have the PID after that
+                if ENDING.compare_exchange(pid, 0, SeqCst, SeqCst).is_ok() {
                     // SAFETY: the process is a child of this test, and no status is asked for.
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
@@ -496,13 +497,14 @@ mod ending {
                 .arg("20")
                 .spawn()
                 .expect("sleep starts");
-            ENDING.store(ending.id() as i32, SeqCst);
+            let pid = ending.id() as libc::pid_t;
+            ENDING.store(pid, SeqCst);
             let mut seen = Seen::default();
             answered_by(check)
                 .each(&mut seen, |_| {})
                 .expect("an answer");
             let _ = ending.wait(); // the check reaped it
-            assert!(!seen.others.contains(&ENDING.load(SeqCst)));
+            assert!(!seen.others.contains(&pid));
         }
 
         /// **The kill reaches the program that was asked about and no other**: with the version from before
