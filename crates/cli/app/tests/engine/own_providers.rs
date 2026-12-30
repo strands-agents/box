@@ -750,6 +750,8 @@ fn an_address_gets_one_key() {
         "two-other": two("https://two.example/v1", "X-Other"),
         "l": at("bearer-api", "https://gateway.example", "{env:TEAM}"),
         "m": at("bearer-api", "https://route.example/v2/", "{env:KEY}"),
+        "n": at("header-api", "https://route.example/v2/below", "{env:TEAM}"),
+        "o": at("header-api", "https://moved.example/v2", "{env:TEAM}"),
         "named": at("bearer-api", "https://named.example", "{env:KEY}"),
         "settings": {"limit": 1},
     }));
@@ -758,6 +760,8 @@ fn an_address_gets_one_key() {
          secret = { ref = \"env://KEY\", phantom_prefix = \"sk-\" }\n\
          [egress.query]\ndestinations = [\"query.example\"]\n\
          secret = { ref = \"env://KEY\", placement = \"query_param\", param = \"key\", phantom_prefix = \"sk-\" }\n\
+         [egress.moved]\ndestinations = [\"moved.example/v1\"]\n\
+         [[egress.moved.backends]]\nurl = \"https://backend.example\"\nauth = \"env://KEY2\"\n\
          [egress.own-named]\ndestinations = [\"mine.example\"]\nsecret.ref = \"env://KEY2\"\n\
          [mcp.docs]\ntype = \"http\"\ndestinations = [\"server.example/mcp\"]\n",
     );
@@ -785,6 +789,8 @@ fn an_address_gets_one_key() {
             out("two-other", taken),
             out("l", taken),
             "your provider m (KEY) at route.example".to_string(),
+            out("n", taken),
+            out("o", taken),
             out("named", taken),
         ]
     );
