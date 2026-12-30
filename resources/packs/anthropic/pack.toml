@@ -4,11 +4,9 @@ name = "@box/anthropic"
 version = 1
 kind = "support"
 
-# A profile whose agent finds its provider by key, as OpenCode does, sets this: then a box whose
-# host lacks ANTHROPIC_API_KEY starts with no route here, as the agent on the host starts with no such
-# provider, instead of stopping (B0104).
+# For an agent that finds its providers by key, as OpenCode does.
 [inputs.anthropic.optional]
-description = "Leave this provider out of a box whose host lacks its key, instead of stopping the box."
+description = "Start the box without this provider when its key isn't set, instead of stopping."
 type = "bool"
 default = false
 

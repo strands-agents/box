@@ -826,7 +826,7 @@ No pack or starter source reads whether a key is set: only `box`'s route check d
 leaves out an [optional route](profile-language.md#optional-routes) whose key the environment of
 `box run` lacks, so an agent that finds each provider by its key, such as OpenCode, gets each
 provider of its profile whose key the operator holds. The check reads only the route's own
-variable and the ones that its `key-variables` names, and its only output is whether the route
+variable, or for `aws://` the ones that name AWS credentials, and its only output is whether the route
 stays: it writes no value into the profile, the report, or the box.
 
 **Rejected.** Detect a provider by whether its key is set through a starter source: a source is

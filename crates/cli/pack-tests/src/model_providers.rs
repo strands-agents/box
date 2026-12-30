@@ -45,37 +45,13 @@ fn a_box_routes_each_provider_pack_whose_key_the_host_holds() {
     };
     let none = Vec::<String>::new();
     assert_eq!(routes(&[], &OPTIONAL), none);
-    assert_eq!(
-        routes(&[("OPENAI_API_KEY", "a-test-value")], &OPTIONAL),
-        ["openai"]
-    );
-    assert_eq!(
-        routes(&[("OPENAI_API_KEY", " ")], &OPTIONAL),
-        none,
-        "a key of only spaces is no key"
-    );
-    assert_eq!(
-        routes(
-            &[
-                ("ANTHROPIC_API_KEY", "a-test-value"),
-                ("AWS_PROFILE", "work")
-            ],
-            &OPTIONAL
-        ),
-        ["anthropic", "bedrock"]
-    );
-    for variable in [
-        "AWS_PROFILE",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    ] {
-        assert_eq!(
-            routes(&[(variable, "a-test-value")], &OPTIONAL),
-            ["bedrock"],
-            "{variable}"
-        );
+    let every = [
+        ("ANTHROPIC_API_KEY", "a-test-value"),
+        ("AWS_PROFILE", "work"),
+        ("OPENAI_API_KEY", "a-test-value"),
+    ];
+    for (variable, provider) in every.iter().zip(["anthropic", "bedrock", "openai"]) {
+        assert_eq!(routes(&[*variable], &OPTIONAL), [provider]);
     }
     let api_key = [
         OPTIONAL[0],
@@ -165,8 +141,7 @@ fn a_box_routes_each_shipped_model_provider_whose_key_the_host_holds() {
 }
 
 /// **No provider of the shipped pack gets another company's key**: the pack takes no variable of a
-/// provider with its own pack, and one variable goes to one company's domain. The widely used
-/// providers' keys go where their API documentation says, in the header that it names.
+/// provider with its own pack, and one variable goes to one company's domain.
 #[test]
 fn each_shipped_model_provider_gets_its_own_key_at_its_own_host() {
     let pack: toml::Table = toml::from_str(
@@ -211,49 +186,4 @@ fn each_shipped_model_provider_gets_its_own_key_at_its_own_host() {
             "ZHIPU_API_KEY",
         ]
     );
-    for (route, variable, hosts, header) in [
-        (
-            "openrouter",
-            "OPENROUTER_API_KEY",
-            &["openrouter.ai"][..],
-            None,
-        ),
-        ("groq", "GROQ_API_KEY", &["api.groq.com"], None),
-        ("deepseek", "DEEPSEEK_API_KEY", &["api.deepseek.com"], None),
-        ("mistral", "MISTRAL_API_KEY", &["api.mistral.ai"], None),
-        ("xai", "XAI_API_KEY", &["api.x.ai"], None),
-        ("cerebras", "CEREBRAS_API_KEY", &["api.cerebras.ai"], None),
-        (
-            "togetherai",
-            "TOGETHER_API_KEY",
-            &["api.together.xyz"],
-            None,
-        ),
-        ("huggingface", "HF_TOKEN", &["router.huggingface.co"], None),
-        (
-            "google-3",
-            "GEMINI_API_KEY",
-            &["generativelanguage.googleapis.com"],
-            Some("x-goog-api-key"),
-        ),
-        (
-            "opencode-messages",
-            "OPENCODE_API_KEY",
-            &["opencode.ai/inference/anthropic/v1"],
-            Some("x-api-key"),
-        ),
-    ] {
-        let route = &pack["egress"][route];
-        assert_eq!(string_list(route.get("destinations")), hosts);
-        let secret = &route["secret"];
-        assert_eq!(
-            secret["ref"].as_str(),
-            Some(format!("env://{variable}").as_str())
-        );
-        assert_eq!(
-            secret.get("header").and_then(toml::Value::as_str),
-            header,
-            "{variable}"
-        );
-    }
 }

@@ -260,9 +260,9 @@ Options
   mcp      fetch declared from ~/.claude.json
 ```
 
-A profile with [optional routes](profiles-reference.md#routes-and-other-hosts) also gets an `optional`
-line: each route in the box, and how many have no key here. A second one names each route that stays
-out because another route or an MCP server has its host.
+With [optional routes](profiles-reference.md#routes-and-other-hosts), an `optional` line lists the ones
+in the box and counts the ones with no key. A second line names each one that another route or an MCP
+server keeps out.
 
 A line that starts with `!` is a note: the run goes on without what it names, and the note says
 why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
@@ -300,7 +300,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |
 | `limits_ignored` | The text after `ignored` on the line for the `[limits] workload.*` caps that this platform leaves out, such as `[limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. It's `null` on Linux, or when the profile sets no cap. |
 | `open_routes` | `route` and `destinations` (a list of its hosts) of each `route` line. |
-| `optional_routes` | `kept`, the `route` and `key` (the variable or the reference its key comes from) of each [optional route](profiles-reference.md#routes-and-other-hosts) in the box, `left_out`, how many have no key in this shell, and `gave_way`, the `route` and `key` of each one that stays out only because another route or an MCP server has its host or its variable (not one whose key that route takes to the same place). |
+| `optional_routes` | `kept`, the `route` and `key` (the variable or the reference its key comes from) of each [optional route](profiles-reference.md#routes-and-other-hosts) in the box, `left_out`, how many have no key in this shell, and `gave_way`, the `route` and `key` of each one that another route or an MCP server keeps out. |
 | `copies` | `source`, `target`, and `action` (such as `will copy`) of each `copy` line. |
 | `links` | `link` and `action` of each `link` line. |
 | `parts` | `what` (`keeps`, `drops`, `missing`, `sets`, or `fills`), `target`, and `names` (a list with each name as a list of keys, as in a `keep` entry, such as `[["env", "GITHUB_TOKEN"], ["model"]]`). |

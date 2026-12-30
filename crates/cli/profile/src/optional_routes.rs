@@ -1,67 +1,37 @@
 //! The `optional` routes of a profile: which ones have a key, and which one gets a shared host.
 
-use std::collections::BTreeMap;
-
+use crate::compile::{authority, is_open_route, strings_in};
 use crate::lang::unwrapped;
-use crate::mcp::is_variable;
 
 /// A route's key that leaves the route out of the box when nobody names its secret.
 pub const OPTIONAL: &str = "optional";
 
-/// An optional route's key that names the variables of which the host sets one, for an agent that
-/// offers a provider by a variable that is not the route's secret. They do not count for a secret
-/// that names its key itself, such as `aws://work`.
-pub(crate) const KEY_VARIABLES: &str = "key-variables";
-
-/// Take `key-variables` out of the route `name`, or say why `box` refuses it.
-pub fn take_key_variables(name: &str, route: &mut toml::Table) -> Result<Vec<String>, String> {
-    let Some(names) = route.remove(KEY_VARIABLES) else {
-        return Ok(Vec::new());
-    };
-    if !route.contains_key(OPTIONAL) {
-        return Err(format!(
-            "`[egress.{name}] {KEY_VARIABLES}` needs `{OPTIONAL}`, because it says when the route is \
-             in the box"
-        ));
-    }
-    names
-        .as_array()
-        .filter(|names| !names.is_empty())
-        .and_then(|names| {
-            let names = names.iter();
-            names
-                .map(|name| name.as_str().map(str::to_string))
-                .collect()
-        })
-        .ok_or_else(|| {
-            format!(
-                "`[egress.{name}] {KEY_VARIABLES}` is a list of variable names, such as \
-                 [\"AWS_PROFILE\"]"
-            )
-        })
-}
+/// The variables of which one names the credentials of `aws://`. A profile in the AWS files alone does
+/// not count, as for an agent that offers a provider by its variables.
+const AWS_VARIABLES: [&str; 5] = [
+    "AWS_PROFILE",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+];
 
 /// What names the key of `route`, as a run prints it, such as `GROQ_API_KEY`, or `None` when nothing
-/// does. The host names it when it sets the `env://` variable, and one of the `key_variables` when
-/// there are any. Each reference but `aws://`, which takes the first credentials that it finds, names
-/// the key itself.
+/// does. The host names it for `env://` and `aws://`, when it sets the variable. Each other reference,
+/// such as `aws://work`, names the key itself.
 ///
 /// Such a route is as any other: a key that Box Core cannot read stops the box, so that the agent
 /// does not go on with another provider.
-pub fn named_by(
+pub(crate) fn named_by(
     route: &toml::Table,
-    key_variables: &[String],
     variable: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     // Box Core takes a value of only spaces as unset
-    let set = |name: &&str| variable(name).is_some_and(|value| !value.trim().is_empty());
-    let key_variable = key_variables.iter().map(String::as_str).find(set);
-    let by_host = key_variables.is_empty() || key_variable.is_some();
+    let is_set = |name: &&str| variable(name).is_some_and(|value| !value.trim().is_empty());
     let place = match secret(route).unwrap_or_default() {
-        "" => by_host.then_some(""),
-        "aws://" => by_host.then(|| key_variable.unwrap_or("aws://")),
+        "aws://" => AWS_VARIABLES.into_iter().find(is_set),
         reference => match reference.strip_prefix("env://") {
-            Some(variable) => Some(variable).filter(|variable| by_host && set(variable)),
+            Some(variable) => Some(variable).filter(is_set),
             None => Some(reference),
         },
     };
@@ -104,31 +74,32 @@ impl OptionalRoutes {
         }
     }
 
-    /// Keep each optional route of `routes` that shares nothing with what comes before it, and
-    /// record which ones stay: the routes that are not optional, then the MCP `servers`.
+    /// Keep each optional route of `routes` that no other entry has a destination of, because Box Core
+    /// sends a destination one key and stops at a second one. A route that is not optional and an MCP
+    /// server of `servers` take their whole host, and an optional route before it what it names.
     pub(crate) fn keep_apart(&mut self, routes: &mut toml::Table, servers: &toml::Table) {
-        let mut taken = Taken::default();
-        for (_, server) in servers {
-            taken.add(server);
-        }
-        for (name, route) in routes.iter() {
-            if !self.named.iter().any(|(named, _)| named == name) {
-                taken.add(route);
-            }
-        }
+        let is_named = |name: &str| self.named.iter().any(|(named, _)| named == name);
+        let others = routes.iter().filter(|(name, _)| !is_named(name));
+        // a route with no credential becomes a policy rule, which takes no key
+        let others = others.filter(|(_, route)| !is_open_route(route));
+        let mut taken: Vec<Taken> = others
+            .chain(servers)
+            .flat_map(|(_, entry)| taken_by(entry, true))
+            .collect();
         for (name, place) in std::mem::take(&mut self.named) {
-            let Some(route) = routes.get(&name) else {
-                continue;
-            };
-            if !taken.shares(route) {
-                taken.add(route);
+            let own: Vec<Taken> = taken_by(&routes[&name], false).collect();
+            let is_taken = |one: &Taken| taken.iter().any(|held| held.shares(one));
+            // the same key goes to the same place by another route, so nothing is missing
+            let is_served = |one: &Taken| taken.iter().any(|held| held.serves(one));
+            if !own.iter().any(is_taken) {
+                taken.extend(own);
                 self.kept.push((name, place));
-            } else {
-                if !taken.serves(route) {
-                    self.gave_way.push((name.clone(), place));
-                }
-                routes.remove(&name);
+                continue;
             }
+            if !own.iter().all(is_served) {
+                self.gave_way.push((name.clone(), place));
+            }
+            routes.remove(&name);
         }
     }
 
@@ -145,25 +116,22 @@ impl OptionalRoutes {
         };
         if !self.gave_way.is_empty() {
             lines.push(format!(
-                "not in the box: {}, because another route or an MCP server has its host or its \
-                 variable",
+                "not in the box: {}, because another route or an MCP server has its host",
                 list(&self.gave_way)
             ));
         }
         lines
     }
 
-    /// What to do about a key that Box Core could not read, when a variable brought one in.
+    /// What to do when Box Core found no AWS credentials, though a variable brought in a route that
+    /// signs with them: the reason of the AWS SDK names no variable.
     pub fn way_out(&self) -> Option<String> {
-        let mut by_variable = self.kept.clone();
-        by_variable.retain(|(_, place)| is_variable(place));
-        (!by_variable.is_empty()).then(|| {
-            format!(
-                "in the box because the variable is set here: {}. Sign in again or correct the key, or \
-                 unset the variable to start without it",
-                list(&by_variable)
-            )
-        })
+        let by_aws = |(_, place): &&(String, String)| AWS_VARIABLES.contains(&place.as_str());
+        let (name, variable) = self.kept.iter().find(by_aws)?;
+        Some(format!(
+            "{name} is in the box because {variable} is set here. Sign in again, or unset {variable} \
+             to start without it"
+        ))
     }
 }
 
@@ -172,147 +140,44 @@ fn list(routes: &[(String, String)]) -> String {
     routes.iter().map(shown).collect::<Vec<_>>().join(", ")
 }
 
-/// What the routes and servers before one hold. Box Core sends a destination one credential, gives
-/// a variable one stand-in, and stops at a second one.
-#[derive(Default)]
+/// A destination that a route or an MCP server takes.
 struct Taken {
-    /// Each destination, whether its entry takes the whole host, and its entry's `secret.ref`.
-    destinations: Vec<(String, bool, Option<String>)>,
-    /// Each variable that holds a stand-in, with what decides the stand-in.
-    variables: BTreeMap<String, StandIn>,
+    destination: String,
+    host: String,
+    whole_host: bool,
+    /// The `secret.ref` of its key.
+    key: Option<String>,
 }
 
-/// The secret's reference and the start of its stand-in.
-type StandIn = (Option<String>, Option<String>);
+/// Each destination of `entry`, which takes its whole host or not.
+fn taken_by(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Taken> {
+    let key = entry.as_table().and_then(secret).map(str::to_string);
+    let destinations = strings_in(entry.get("destinations")).into_iter();
+    destinations.map(move |destination| {
+        let host = authority(destination).0.trim_end_matches('.');
+        Taken {
+            destination: destination.to_string(),
+            host: host.to_ascii_lowercase(),
+            whole_host: whole_host || host.len() == destination.len(),
+            key: key.clone(),
+        }
+    })
+}
 
 impl Taken {
-    fn add(&mut self, entry: &toml::Value) {
-        // a route with no credential becomes a policy rule, so it takes nothing in Box Core
-        if crate::compile::is_open_route(entry) {
-            return;
-        }
-        let secret = entry.as_table().and_then(secret).map(str::to_string);
-        self.destinations
-            .extend(destinations(entry).map(|(one, whole)| (one, whole, secret.clone())));
-        self.variables.extend(stand_ins(entry));
-    }
-
-    fn shares(&self, entry: &toml::Value) -> bool {
-        destinations(entry).any(|(one, whole)| {
-            self.destinations
-                .iter()
-                .any(|(other, held, _)| overlap(&one, other, whole || *held))
-        }) || stand_ins(entry).any(|(variable, own)| {
-            self.variables
-                .get(&variable)
-                .is_some_and(|held| *held != own)
-        })
-    }
-
-    /// Whether the key of `entry` already goes to all that each of its destinations names.
-    fn serves(&self, entry: &toml::Value) -> bool {
-        let own = entry.as_table().and_then(secret);
-        own.is_some()
-            && destinations(entry).all(|(one, _)| {
-                self.destinations
-                    .iter()
-                    .any(|(other, _, secret)| secret.as_deref() == own && holds(other, &one))
-            })
-    }
-}
-
-/// Each destination of `entry`, and whether Box Core matches it by its host alone, as it does for
-/// an MCP server and a re-route.
-fn destinations(entry: &toml::Value) -> impl Iterator<Item = (String, bool)> {
-    let is = |key: &str, value: &str| entry.get(key).and_then(toml::Value::as_str) == Some(value);
-    let whole = is("type", "http") || is("protocol", "mcp") || entry.get("backends").is_some();
-    strings(entry.get("destinations")).map(move |one| (one, whole))
-}
-
-/// Whether one request can go to both destinations, as Box Core compares their hosts, ports, and
-/// paths; with `whole_host`, their hosts alone.
-fn overlap(one: &str, other: &str, whole_host: bool) -> bool {
-    let (host, port, path) = parts(one);
-    let (other_host, other_port, other_path) = parts(other);
-    let covers = |wide: &str, narrow: &str| {
-        wide == "*"
-            || wide
-                .strip_prefix('*')
-                .is_some_and(|end| narrow.ends_with(end))
-    };
-    let same_host = host == other_host || covers(&host, &other_host) || covers(&other_host, &host);
-    let same_port = port == other_port
-        || (port.is_none() && web(&other_port))
-        || (other_port.is_none() && web(&port));
-    let same_path = match (path.strip_prefix('*'), other_path.strip_prefix('*')) {
-        (None, None) => takes(&path, &other_path) || takes(&other_path, &path),
-        (Some(end), Some(other_end)) => end.ends_with(other_end) || other_end.ends_with(end),
-        _ => true,
-    };
-    same_host && (whole_host || (same_port && same_path))
-}
-
-/// Whether the path `prefix` takes each path that starts with `path`: it ends where a part of
-/// `path` ends, so `v1` takes `v1/chat` and not `v1beta`.
-fn takes(prefix: &str, path: &str) -> bool {
-    path.strip_prefix(prefix).is_some_and(|rest| {
-        prefix.is_empty() || prefix.ends_with('/') || rest.is_empty() || rest.starts_with('/')
-    })
-}
-
-/// Whether `port` is one that a destination with no port names.
-fn web(port: &Option<String>) -> bool {
-    matches!(port.as_deref(), None | Some("443" | "80"))
-}
-
-/// The host, the port, and the path of a destination.
-fn parts(destination: &str) -> (String, Option<String>, String) {
-    let (host, port) = crate::compile::authority(destination);
-    let path = destination.split_once('/').map_or("", |(_, path)| path);
-    let port = port.map(str::to_string);
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (host, port, path.to_string())
-}
-
-/// Whether `wide` names each request that `narrow` names. A pattern in `wide` counts for nothing,
-/// so a run says more than it must.
-fn holds(wide: &str, narrow: &str) -> bool {
-    let ((host, port, path), narrow) = (parts(wide), parts(narrow));
-    let same_port = port == narrow.1 || (port.is_none() && web(&narrow.1));
-    host == narrow.0 && same_port && takes(&path, &narrow.2)
-}
-
-/// Each variable that holds the stand-in of a secret of `entry`.
-fn stand_ins(entry: &toml::Value) -> impl Iterator<Item = (String, StandIn)> {
-    let several = entry.get("credential").and_then(toml::Value::as_table);
-    let secrets = entry
-        .get("secret")
-        .into_iter()
-        .chain(several.into_iter().flat_map(toml::Table::values));
-    secrets.flat_map(|secret| {
-        let text = |key: &str| {
-            secret
-                .get(key)
-                .and_then(toml::Value::as_str)
-                .map(str::to_string)
+    /// Whether one request can go to both.
+    fn shares(&self, other: &Self) -> bool {
+        // `*.example.com` names each host under it
+        let names = |wide: &Self, one: &Self| match wide.host.strip_prefix('*') {
+            Some(end) => one.host.ends_with(end),
+            None => one.host == wide.host,
         };
-        let reference = text("ref");
-        let own = reference
-            .as_deref()
-            .and_then(|reference| reference.strip_prefix("env://"))
-            .map(str::to_string);
-        let stand_in = (reference, text("phantom_prefix"));
-        strings(secret.get("env"))
-            .chain(own)
-            .map(move |variable| (variable, stand_in.clone()))
-            .collect::<Vec<_>>()
-    })
-}
+        self.destination == other.destination
+            || ((self.whole_host || other.whole_host) && (names(self, other) || names(other, self)))
+    }
 
-/// The strings of `value`, which is one string or a list of them.
-fn strings(value: Option<&toml::Value>) -> impl Iterator<Item = String> {
-    let one = value.and_then(toml::Value::as_str).into_iter();
-    let list = value.and_then(toml::Value::as_array).into_iter().flatten();
-    one.chain(list.filter_map(toml::Value::as_str))
-        .map(str::to_string)
+    /// Whether the key of `other` goes to all that `other` names.
+    fn serves(&self, other: &Self) -> bool {
+        self.key == other.key && [&other.destination, &other.host].contains(&&self.destination)
+    }
 }
