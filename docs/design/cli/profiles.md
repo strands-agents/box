@@ -295,10 +295,16 @@ the same answer. What the user typed before it goes as well. Without a question 
 nothing more, and what the user typed is for the shell.
 
 `box` stops the questions whose answer is text that the agent chose, because at the prompt that text could
-be a command. It writes CAN, which makes a terminal drop the sequence, in place of the byte that completes
-one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of xterm's
-font (`OSC 50 ; ?`). It also writes a space for U+0080 to U+009F, which xterm takes for the start of such a
-sequence. The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
+be a command. It writes CAN, which makes a terminal drop the sequence, in place of the character that
+completes one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of
+xterm's font (`OSC 50 ; ?`). It stops text for the user's function keys (DECUDK) in the same way.
+
+A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
+(`OutputState::process`). It gets only whole characters of UTF-8. It gets no control character inside a
+sequence, because some terminals skip one there and others end the sequence. A sequence that `box` can't
+read ends with CAN too: a number that is too large, more than 256 characters, a letter that is not ASCII.
+The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences that turn them on are stopped.
+The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
 can still spell a path: the clipboard, where the terminal lets a program read it
 ([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
 
