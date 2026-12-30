@@ -6388,6 +6388,8 @@ mod on_the_host {
         let left = run.join("tool-tmp/git");
         std::fs::create_dir_all(left.join("sub")).expect("a folder from the earlier run");
         std::fs::write(left.join("sub/left.txt"), "an earlier run").expect("a file");
+        let open = run.join("tool-tmp/node");
+        std::fs::write(open.join("left.txt"), "an earlier run").expect("a file");
         let outside = host.home().join("kept");
         std::fs::create_dir_all(&outside).expect("a folder outside the run");
         std::fs::write(outside.join("kept.txt"), "not box's").expect("a file");
@@ -6399,11 +6401,10 @@ mod on_the_host {
             .prepare("claude", &host.project(), Some(&name))
             .expect("the same run again");
         assert_eq!(run_directory(&again), run);
-        assert_eq!(
-            std::fs::read_dir(&left).expect("list").count(),
-            0,
-            "git's folder starts empty"
-        );
+        for folder in [&left, &open] {
+            let kept = std::fs::read_dir(folder).expect("list").count();
+            assert_eq!(kept, 0, "{} starts empty", folder.display());
+        }
         assert!(
             outside.join("kept.txt").is_file(),
             "nothing is removed through a link"
