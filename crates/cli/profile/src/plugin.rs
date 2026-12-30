@@ -48,7 +48,6 @@ pub(crate) const HEADER_KEYS: &[&str] = &[
     "scheme",
     "entry",
     "subject",
-    "output",
     "labels",
     "min_confidence",
     "max_body_bytes",
@@ -59,7 +58,6 @@ pub(crate) const HEADER_KEYS: &[&str] = &[
 const ENRICHMENT_HEADER_KEYS: &[&str] = &[
     "entry",
     "subject",
-    "output",
     "labels",
     "min_confidence",
     "max_body_bytes",
@@ -344,7 +342,7 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
 }
 
 /// Refuse the `[plugin]` header of an enrichment plugin that names a `scheme`, or whose `entry`,
-/// `subject`, `max_body_bytes`, `skip_hosts`, `output`, `labels`, or `min_confidence` is not of
+/// `subject`, `max_body_bytes`, `skip_hosts`, `labels`, or `min_confidence` is not of
 /// the form that the translation writes as Box Core's `[enrichment.<entry>]` table, which Box Core
 /// then checks as it checks its own: the form of the entry and of each label and host, the count
 /// of labels, the subjects named together, and the bounds of a body.
@@ -420,15 +418,6 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
                  never asked about, such as [\"model.example.com\"]"
             ),
             &[HEADER, "skip_hosts"],
-        ));
-    }
-    if header.get("output").and_then(toml::Value::as_str) != Some("labels") {
-        return Err(Refusal::at(
-            format!(
-                "`[{HEADER}]` of a plugin of kind {ENRICHMENT:?} needs `output = \"labels\"`: the \
-                 program answers with labels from `labels`"
-            ),
-            &[HEADER, "output"],
         ));
     }
     if !header.contains_key("labels") || !strings("labels") {
@@ -1976,7 +1965,7 @@ mod tests {
             (
                 format!("{header}engine = \">=0.1.0\"\n{op}"),
                 "`[plugin]` holds the unknown key `engine`; `[plugin]` holds `name`, `version`, \
-                 `kind`, `scheme`, `entry`, `subject`, `output`, `labels`, `min_confidence`, \
+                 `kind`, `scheme`, `entry`, `subject`, `labels`, `min_confidence`, \
                  `max_body_bytes`, `skip_hosts`",
             ),
             (
@@ -2510,7 +2499,7 @@ mod tests {
     }
 
     /// The header of an enrichment plugin with the entry `dns`.
-    const DNS_HEADER: &str = "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n\
+    const DNS_HEADER: &str = "entry = \"dns\"\nsubject = \"host\"\n\
                               labels = [\"malware\", \"dga\"]\n";
 
     /// The body of an enrichment plugin whose program is the input `blocklist.path`.
@@ -2596,7 +2585,7 @@ mod tests {
         let shelf = Shelf::new();
         shelf.enrichment(
             "classifier",
-            "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\n\
+            "entry = \"pii\"\nsubject = \"body\"\n\
              labels = [\"secret\", \"government_id\"]\nmax_body_bytes = 16777216\n",
             BLOCKLIST_BODY,
         );
@@ -2621,7 +2610,7 @@ mod tests {
         let shelf = Shelf::new();
         let header = |subject: &str| {
             format!(
-                "entry = \"pii\"\nsubject = {subject}\noutput = \"labels\"\n\
+                "entry = \"pii\"\nsubject = {subject}\n\
                  labels = [\"secret\"]\nmax_body_bytes = 4096\n"
             )
         };
@@ -2662,7 +2651,7 @@ mod tests {
         let shelf = Shelf::new();
         let header = |subject: &str, hosts: &str| {
             format!(
-                "entry = \"pii\"\nsubject = {subject}\noutput = \"labels\"\n\
+                "entry = \"pii\"\nsubject = {subject}\n\
                  labels = [\"secret\"]\nskip_hosts = {hosts}\n"
             )
         };
@@ -2752,7 +2741,7 @@ mod tests {
             shelf.enrichment("blocklist", header, body);
             shelf.refusal("plugins = [\"@box/blocklist\"]")
         };
-        let labels = "subject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n";
+        let labels = "subject = \"host\"\nlabels = [\"malware\"]\n";
         for (header, wanted) in [
             (labels.to_string(), "needs `entry`"),
             (
@@ -2760,42 +2749,35 @@ mod tests {
                 "`[plugin] entry` is a string",
             ),
             (
-                "entry = \"dns\"\noutput = \"labels\"\nlabels = [\"malware\"]\n".to_string(),
+                "entry = \"dns\"\nlabels = [\"malware\"]\n".to_string(),
                 "needs `subject`: \"host\"",
             ),
             (
-                "entry = \"pii\"\nsubject = \"file\"\noutput = \"labels\"\nlabels = [\"x\"]\n"
-                    .to_string(),
+                "entry = \"pii\"\nsubject = \"file\"\nlabels = [\"x\"]\n".to_string(),
                 "needs `subject`: \"host\"",
             ),
             (
-                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                "entry = \"pii\"\nsubject = \"body\"\nlabels = [\"x\"]\n\
                  max_body_bytes = \"64k\"\n"
                     .to_string(),
                 "`[plugin] max_body_bytes` is a whole number of bytes",
             ),
             (
-                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                "entry = \"pii\"\nsubject = \"body\"\nlabels = [\"x\"]\n\
                  max_body_bytes = -1\n"
                     .to_string(),
                 "`[plugin] max_body_bytes` is a whole number of bytes",
             ),
             (
-                "entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n".to_string(),
-                "needs `output = \"labels\"`",
-            ),
-            (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\n".to_string(),
+                "entry = \"dns\"\nsubject = \"host\"\n".to_string(),
                 "`[plugin] labels` is a list of the labels",
             ),
             (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = \"dga\"\n"
-                    .to_string(),
+                "entry = \"dns\"\nsubject = \"host\"\nlabels = \"dga\"\n".to_string(),
                 "`[plugin] labels` is a list of the labels",
             ),
             (
-                "entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [1]\n"
-                    .to_string(),
+                "entry = \"dns\"\nsubject = \"host\"\nlabels = [1]\n".to_string(),
                 "`[plugin] labels` is a list of the labels",
             ),
             (

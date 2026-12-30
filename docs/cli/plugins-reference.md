@@ -125,7 +125,6 @@ version        = 1
 kind           = "enrichment"
 entry          = "threat"
 subject        = "host"
-output         = "labels"
 labels         = ["malware", "phishing"]
 min_confidence = "MEDIUM"
 
@@ -149,7 +148,6 @@ An enrichment plugin's `[plugin]` holds these keys, and no `scheme`:
 | `subject` | `"host"`: Box asks about the DNS name of each host the agent connects to. `"body"`: Box asks about the body of each HTTP request the agent sends, before your policy decides the request; the helper gets the body alone, never its host, method, path, or headers, and a rule reads the answer on `http:request`. `"response"`: Box asks about the body of each HTTP response, before the agent receives it, but only when a temporal rule reads the entry's answer from `http:request::response` history. `["body", "response"]`: both. |
 | `max_body_bytes` | Only with a `subject` of `"body"` or `"response"`: the largest body Box sends the helper, a whole number of bytes from 1 to 16777216 (16 MiB), `65536` unless you set it. A larger body reads unanswered. |
 | `skip_hosts` | Only with a `subject` of `"body"` or `"response"`: a list of distinct host names, such as your model's endpoint, whose request and response bodies Box never asks the helper about nor holds. |
-| `output` | `"labels"`. |
 | `labels` | The labels the helper may give a host or a body, from one to eight, each lowercase and named once, and none of them `answered`. A rule reads each one as `true` or `false`, such as `context.input.enrichment.<entry>.malware`, and a rule on a label the plugin doesn't list stops the run. |
 | `min_confidence` | The least confidence of a label that reaches your policy: `"HIGH"`, `"MEDIUM"`, or `"LOW"`, the default. |
 

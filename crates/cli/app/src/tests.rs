@@ -3124,7 +3124,7 @@ fn blocklist_plugin(host: &FakeHost) -> PathBuf {
             .home()
             .join(".strands/box/plugins/blocklist/plugin.toml"),
         "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
@@ -3143,7 +3143,7 @@ fn with_names_a_starter_and_a_collection_plugin() {
             .home()
             .join(".strands/box/external/team/plugins/blocklist/plugin.toml"),
         "[plugin]\nname = \"@team/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
@@ -3281,7 +3281,7 @@ fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugi
         .write(false)
         .expect("a write");
     let header = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-                  entry = \"dns\"\noutput = \"labels\"\n";
+                  entry = \"dns\"\n";
     let body = "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
                 [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n";
     let preview = |values: &str| {
@@ -3309,7 +3309,7 @@ fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugi
         other => panic!("a label that Box Core refuses, not {other:?}"),
     }
     let renamed = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-                   entry = \"Dns\"\noutput = \"labels\"\nsubject = \"host\"\n\
+                   entry = \"Dns\"\nsubject = \"host\"\n\
                    labels = [\"malware\"]\n";
     crate::test_support::write(
         &host

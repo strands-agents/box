@@ -999,7 +999,7 @@ fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
         &scene,
         "blocklist",
         "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
@@ -1047,7 +1047,7 @@ fn an_enrichment_helper_under_a_write_grant_is_refused() {
         &scene,
         "blocklist",
         "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
-         entry = \"dns\"\nsubject = \"host\"\noutput = \"labels\"\nlabels = [\"malware\"]\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
