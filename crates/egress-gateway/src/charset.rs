@@ -3,7 +3,7 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan compares a body's bytes with a value's UTF-8 bytes, so it reads a body only in a charset that writes each ASCII character as its one ASCII byte, with nothing between two of them | [`reads_as_ascii`] lists those charsets by name, and every other name is one the scan does not read |
-//! | Clients differ in which spellings of the `charset` parameter they accept, so a name is taken from every parameter a client could read as one | [`named_in`] takes the value of every parameter whose name holds `charset`, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
+//! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, and [`reads_as_ascii`] matches a whole name, so a value with anything added to a listed name is not read |
 //! | A body that starts with a UTF-16 or UTF-32 byte-order mark is in one of those charsets whatever its `Content-Type` says | [`starts_with_wide_mark`] |
 
 /// The charsets that write each ASCII character as its one ASCII byte, by the names servers send.
@@ -45,25 +45,28 @@ fn in_ascii_byte_family(charset: &str) -> bool {
         .strip_suffix("-i")
         .or_else(|| part.strip_suffix("-e"))
         .unwrap_or(part);
-    part.bytes().all(|byte| byte.is_ascii_digit()) && matches!(part.parse::<u8>(), Ok(1..=16))
+    let number = part.bytes().all(|byte| byte.is_ascii_digit()) && !part.starts_with('0');
+    number && matches!(part.parse::<u8>(), Ok(1..=16))
 }
 
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
-/// quotes or spaces around it, and none for a `charset` parameter with no value.
+/// quotes or spaces around it, and none where `charset` has no value after it.
 pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
-    // A `;` inside a quoted value also splits here, which can only find one more name to check.
-    // The first part is read too, for a value that holds no media type.
-    content_type.split(';').filter_map(|parameter| {
-        let (name, value) = parameter.split_once('=')?;
-        let value = value.trim().trim_matches('"').trim();
-        (holds_charset(name) && !value.is_empty()).then_some(value)
-    })
-}
-
-/// Whether a parameter name holds `charset` in any letter case, whatever stands around it, such
-/// as the `*0` of a continued parameter or a quote.
-fn holds_charset(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("charset")
+    const NAME: &[u8] = b"charset";
+    // Every `charset` in the value is read, in any letter case and whatever stands before it,
+    // not only one that is a whole parameter name: that can only find one more name to check.
+    content_type
+        .as_bytes()
+        .windows(NAME.len())
+        .enumerate()
+        .filter(|(_, window)| window.eq_ignore_ascii_case(NAME))
+        .filter_map(move |(at, _)| {
+            let rest = &content_type[at + NAME.len()..];
+            let rest = rest.split(';').next().unwrap_or(rest);
+            let (_, value) = rest.split_once('=')?;
+            let value = value.trim().trim_matches('"').trim();
+            (!value.is_empty()).then_some(value)
+        })
 }
 
 /// Whether a scan of plain bytes reads a body in `charset`, a whole name in any letter case.
@@ -135,6 +138,21 @@ mod tests {
             ("text/plain; charset2=utf-16", &["utf-16"]),
             ("text/plain; char=utf-16", &[]),
             ("text/plain; boundary=charset", &[]),
+            ("text/plain; boundary=charset; x=utf-16", &[]),
+            // A `charset` that is not the start of a parameter.
+            ("text/plain; x=charset=utf-16", &["utf-16"]),
+            ("text/plain; x=1 charset=utf-16", &["utf-16"]),
+            ("text/plain; x=1,charset=utf-16", &["utf-16"]),
+            ("a=b charset=utf-16", &["utf-16"]),
+            ("text/plain; x=1 CharSet=utf-16", &["utf-16"]),
+            (
+                "text/plain; charset=utf-8, text/plain; charset=utf-16",
+                &["utf-8, text/plain", "utf-16"],
+            ),
+            (
+                "text/plain; charset=charset=utf-16",
+                &["charset=utf-16", "utf-16"],
+            ),
         ] {
             assert_eq!(
                 named_in(content_type).collect::<Vec<_>>(),
@@ -195,6 +213,9 @@ mod tests {
             "iso-8859-",
             "iso-8859-0",
             "iso-8859-17",
+            "iso-8859-01",
+            "iso-8859-016",
+            "iso-8859-00001",
             "iso-8859-+1",
             "iso-8859-1x",
             "iso-8859-i",
