@@ -811,7 +811,7 @@ pub(crate) fn stand_ins(egress: &toml::Table, mcp: &toml::Table) -> BTreeMap<Str
 
 /// Each credential of a route or a remote server in `entry`, with the key that names it:
 /// `secret`, then `credential.<id>` for each entry of its credential table.
-fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
+pub(crate) fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
     entry
         .get("secret")
         .map(|secret| ("secret".to_string(), secret))
@@ -2100,7 +2100,7 @@ fn query_keys(url: &str, syntax: Option<&Syntax>) -> Result<(String, Vec<Key>), 
 }
 
 /// Whether `name` is a variable name: a letter or `_`, then letters, digits, and `_`.
-pub(crate) fn is_variable(name: &str) -> bool {
+fn is_variable(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()

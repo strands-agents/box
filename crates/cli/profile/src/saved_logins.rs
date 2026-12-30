@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::error::Error;
 use crate::host::{Host, canonicalize, expand_home, is_executable_file, resolved, tilde};
 use crate::lang::{Layer, Refusal, VENDORED, lies_under, unwrapped};
-use crate::optional_routes::{KEY_VARIABLES, OPTIONAL, share_a_variable};
+use crate::optional_routes::{OPTIONAL, share_a_variable};
 use crate::plugin::{PROTOCOL, SECRET_SOURCE};
 use crate::profile::Resolved;
 
@@ -244,7 +244,7 @@ impl SavedLogins {
                 let takes = self.providers.contains(login) && !changed.contains(name);
                 let variable = variable(written).filter(|_| takes)?;
                 let mut route = written.as_table()?.clone();
-                for key in [OPTIONAL, KEY_VARIABLES, LOGIN, "when"] {
+                for key in [OPTIONAL, LOGIN, "when"] {
                     route.remove(key);
                 }
                 let secret = route.get_mut("secret")?.as_table_mut()?;

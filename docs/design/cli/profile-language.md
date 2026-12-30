@@ -1049,56 +1049,36 @@ the requests with a `403` and the `x-strands-box-egress: refused` header.
 ## Optional routes
 
 A route that sets `optional` to `true`, or to a placeholder for a `bool` input, stays out of the
-box when nobody names its key. A key that the host or the profile names must work: Box Core stops
-the run and says why (B0104), because an agent with several providers would otherwise go on with
-another one, which can cost money or send the work elsewhere. The run then also names each variable that
-brought a route in (`OptionalRoutes::way_out`), because the AWS SDK's reason names none. OpenCode offers each provider whose
-key it finds, so a profile with the provider packs and `optional` on gets the providers that OpenCode
-on the host offers, except that Bedrock takes only the key of its one sign-in, and a box with no key
-gets no provider route.
+box when nobody names its key. An agent that finds each provider by its key, such as OpenCode, then
+gets the providers in the box that it offers on the host. A key that the host or the profile names
+must work: Box Core stops the run (B0104), because the agent would otherwise go on with another
+provider, which can cost money or send the work elsewhere. When the AWS SDK finds no credentials, its
+reason names no variable, so the run names the one that brought the route in.
 
 `box` decides, in `optional_routes::named_by`, and Box Core gets no `optional`:
 
-- `env://<NAME>`: the host names the key when the variable holds more than whitespace, because Box
-  Core takes a value of only whitespace as unset.
-- `aws://`: the host names the key when it sets one of the route's `key-variables`. Without
-  `key-variables`, the route stays.
-- Any other `secret.ref`, such as `op://...` or `aws://<profile>`: the reference names the key. Box
-  Core reads a named AWS profile on each request, so that one fails there and not at the start.
-- `credential.<id>`: the route stays.
+- `env://<NAME>`: the variable holds more than whitespace. Box Core takes one of only whitespace as
+  unset.
+- `aws://`: the host sets one of the five variables that name AWS credentials (`AWS_VARIABLES`). A
+  profile in the AWS files alone does not count, and OpenCode does not offer Bedrock for one.
+- Any other `secret.ref`, such as `op://...` or `aws://<profile>`, names the key itself, so the route
+  stays, as a route with `credential.<id>` does.
 
-The generated permits name each route's hosts, so a route that `box` leaves out brings no permit,
-and a pack with hundreds of providers adds only the routes with a key to `box.toml` and to the
-policy.
+A route that stays out brings no permit, so a pack with hundreds of providers adds only the routes
+with a key to `box.toml` and to the policy. `box` reads only whether a value is set
+([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)). `reference::Credentials`
+comes from the merged profile, so no input or `env` entry can copy the variable of a route that a run
+leaves out.
 
-`key-variables` holds an agent's own rule for a source that is no variable. `@box/bedrock` lists the
-five variables that OpenCode checks before it offers Bedrock. A profile in the AWS files does not
-count there, because OpenCode reads those files only for the profile names of its sign-in form. `box`
-reads only whether a value is set
-([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
+Box Core refuses two routes for one destination, and an agent can take the key of one host from two
+variables. So `OptionalRoutes::keep_apart` takes an optional route out when a declared MCP server or a
+route that is not optional has its host, or when an optional route before it in name order has its
+destination. The run says so, unless the same key goes to the same place by the other route. Where it
+takes out less than Box Core refuses, the box does not start.
 
-Box Core refuses two routes for one destination, and one agent can take the key of one host from two
-variables. So `OptionalRoutes::keep_apart` takes out an optional route that one request could share
-with a declared MCP server, with a route that is not optional, or with an optional route before it
-in name order, and one that would put a second stand-in in a variable. A route with no credential
-takes nothing, because it becomes a policy rule. When the host names the key of a route that gives
-way, and that key does not already go to the same host by another route, the run says so. It
-compares hosts, ports, and paths as Box Core does (`DestinationPattern::overlaps`), and an MCP
-server's host as a whole. When it takes out less than Box Core refuses, the box does not start; it
-never sends a key to another host.
-
-`reference::Credentials` comes from the merged profile, before resolution, so no input or `env`
-entry can copy the variable of a route that a run leaves out. `@box/bedrock`, `@box/anthropic`,
-and `@box/openai` declare `<provider>.optional`, false by default, so a Claude Code or Codex profile
-still stops without its key. Each route of `@box/model-providers` is optional.
-
-`scripts/model_providers.py` writes and checks the routes of `@box/model-providers`. It gives OpenCode a
-made-up key for each provider of its catalog, and records the host, the path, and the header that
-each key goes to, behind a proxy that dials nothing. The routes ship with the release and change
-only with a reviewed diff. Its `check` compares each route with the list of providers in OpenCode's own
-repository: the variable, the host, the path, and the header, and names each host that is in another
-domain than the provider's documentation, for a person to look at. `box` never reads a host from the catalog that OpenCode downloads,
-because the catalog's owner could then send a key to any host.
+`scripts/model_providers.py` writes the routes of `@box/model-providers` from the list of providers in
+OpenCode's repository. They change only with a reviewed diff, and `box` never reads a host from the
+list that OpenCode downloads, because that list's owner could then send a key to any host.
 
 ## Saved logins
 
@@ -1141,7 +1121,8 @@ What keeps a saved key where the operator put it:
 Neither a database that `box` cannot read nor a grant that reaches it stops the run: `compile_run`
 compiles once more without the saved logins and says why. So does any other refusal that only the saved
 logins cause, such as a saved key and another route's key for one variable. In `keep_apart`, an optional
-route with a saved key comes before one with a variable. A compile during the run keeps the logins that
+route with a saved key comes before one with a variable, and takes out one that puts another key in its
+variable. A compile during the run keeps the logins that
 the run started with, because a new login on the host would otherwise turn a policy edit into a change
 that needs a restart.
 

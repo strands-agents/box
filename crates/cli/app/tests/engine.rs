@@ -2819,7 +2819,7 @@ fn a_key_that_the_host_names_and_that_fails_stops_the_run() {
     let stopped = run(&[("AWS_PROFILE", "work")]);
     assert!(!stopped.status.success(), "{}", stderr(&stopped));
     assert_eq!(stdout(&stopped), "", "the agent started");
-    let way_out = "box: in the box because the variable is set here: bedrock (AWS_PROFILE). ";
+    let way_out = "box: bedrock is in the box because AWS_PROFILE is set here. ";
     for part in ["B0104", way_out, "credential_process"] {
         assert!(
             stderr(&stopped).contains(part),

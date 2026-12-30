@@ -12,7 +12,7 @@ use crate::reference::Sources;
 use crate::shared::Used;
 use crate::starter;
 use crate::tool::{Found, Tools};
-use strands_box_cli_profile::optional_routes::{OPTIONAL, named_by, take_key_variables};
+use strands_box_cli_profile::optional_routes::OPTIONAL;
 
 /// What `box profile create` writes into a new profile.
 #[derive(Debug, Clone)]
@@ -463,17 +463,11 @@ impl Settings {
                 _ => None,
             })
             .unwrap_or_default();
-        egress.retain(|name, route| {
-            let holds =
-                |key: &str| input_condition(route.get(key)?, &profile.table, &merged.declarations);
-            let named = |mut route: toml::Table| {
-                take_key_variables(name, &mut route).is_ok_and(|own| {
-                    named_by(&route, &own, |name| self.host.variable(name)).is_some()
-                })
-            };
-            // A run leaves out an optional route with no key here, so no step asks for one
-            holds("when") != Some(false)
-                && (holds(OPTIONAL) != Some(true) || route.as_table().cloned().is_some_and(named))
+        egress.retain(|_, route| {
+            let fails =
+                |key| input_condition_fails(route, key, &profile.table, &merged.declarations);
+            // a run starts without the key of an optional route, so no step asks for it
+            !fails("when") && (route.get(OPTIONAL).is_none() || fails(OPTIONAL))
         });
         Ok(Draft {
             profile,
@@ -505,42 +499,53 @@ fn editing_starter(profile: &Profile, lookup: &Lookup) -> Result<String, Error> 
     ))
 }
 
-/// Whether `condition`, a route's `when` or `optional`, holds for the profile's `[options]`, or else
-/// for the literal `default` of an input that reads nothing from the host: `true` or `false`,
-/// `{ variable = "inputs.<name>", equals = ... }`, or `"${{ inputs.<name> }}"` for a `bool`. `None`
-/// for any other condition, which only a run decides.
-pub(crate) fn input_condition(
-    condition: &toml::Value,
+/// Whether `route` has a `key`, its `when` or `optional`, on an input that the profile's `[options]`,
+/// or else the literal `default` of an input that reads nothing from the host, does not meet:
+/// `{ variable = "inputs.<name>", equals = ... }`, or `"${{ inputs.<name> }}"` for a `bool`. Any
+/// other condition holds.
+pub(crate) fn input_condition_fails(
+    route: &toml::Value,
+    key: &str,
     profile: &toml::Table,
-    declarations: &BTreeMap<String, lang::Declaration>,
-) -> Option<bool> {
-    let (variable, equals) = match condition {
-        toml::Value::Boolean(holds) => return Some(*holds),
-        toml::Value::Table(condition) => (
-            condition.get("variable")?.as_str()?,
-            condition.get("equals")?.as_str()?,
-        ),
-        toml::Value::String(text) => {
-            let variable = text.trim().strip_prefix("${{")?.strip_suffix("}}")?;
-            (variable.trim(), "true")
-        }
-        _ => return None,
+    declarations: &std::collections::BTreeMap<String, lang::Declaration>,
+) -> bool {
+    let (variable, equals) = match route.get(key) {
+        Some(toml::Value::Table(condition)) => match (
+            condition.get("variable").and_then(toml::Value::as_str),
+            condition.get("equals").and_then(toml::Value::as_str),
+        ) {
+            (Some(variable), Some(equals)) => (variable, equals),
+            _ => return false,
+        },
+        Some(toml::Value::String(text)) => match text
+            .trim()
+            .strip_prefix("${{")
+            .and_then(|rest| rest.strip_suffix("}}"))
+        {
+            Some(variable) => (variable.trim(), "true"),
+            None => return false,
+        },
+        _ => return false,
     };
-    let name = variable.strip_prefix("inputs.")?;
-    let mut options = BTreeMap::new();
-    if let Some(section) = profile.get("options") {
-        lang::collect_values(section, &mut Vec::new(), &mut options).ok()?;
+    let Some(name) = variable.strip_prefix("inputs.") else {
+        return false;
+    };
+    let mut options = std::collections::BTreeMap::new();
+    if let Some(section) = profile.get("options")
+        && lang::collect_values(section, &mut Vec::new(), &mut options).is_err()
+    {
+        return false;
     }
     if let Some(value) = options.get(name) {
-        return Some(value == equals);
+        return value != equals;
     }
-    let declaration = declarations
-        .get(name)
-        .filter(|declaration| !declaration.reads_host())?;
-    let default = declaration
-        .default_value()
-        .filter(|value| !value.contains("${{"))?;
-    Some(default == equals)
+    let Some(declaration) = declarations.get(name) else {
+        return false;
+    };
+    !declaration.reads_host()
+        && declaration
+            .default_value()
+            .is_some_and(|value| !value.contains("${{") && value != equals)
 }
 
 fn update_options(old: &mut dyn toml_edit::TableLike, new: &dyn toml_edit::TableLike) {
@@ -584,8 +589,7 @@ pub(crate) struct Draft {
     /// The policy starter the profile starts from, and the `policy.dw` copied from it.
     pub(crate) policy: Option<(PolicyStarter, String)>,
     pub(crate) agent: String,
-    /// The merged `[egress]` table without each route that a run leaves out, as far as the profile and
-    /// the host's variables say so, with its placeholders as written.
+    /// The merged `[egress]` table without its optional routes, with its placeholders as written.
     pub(crate) egress: toml::Table,
 }
 
