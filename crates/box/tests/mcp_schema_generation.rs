@@ -637,10 +637,17 @@ fn generate_schema_ends_a_program_that_left_its_servers_process_group() {
         assert_eq!(output.status.success(), answers, "{stderr}");
         // one for each start, because Box starts a server that stops at the first request again
         let left = std::fs::read_to_string(working.join("left.pids")).expect("a program started");
+        // an ended program still answers signal 0 until launchd collects it
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for pid in left.lines().map(|pid| pid.parse().expect("a process ID")) {
             // SAFETY: signal 0 only asks whether the process exists.
-            let outlived = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!outlived, "{pid} outlived the command: {stderr}");
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{pid} outlived the command: {stderr}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         assert!(stderr.contains("note[B1009]"), "{stderr}");
     }
