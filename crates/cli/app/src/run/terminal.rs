@@ -2152,18 +2152,25 @@ mod tests {
         assert_eq!(pending.bytes, b"a key");
     }
 
-    /// **The open view gives the agent only an answer that it asked for**, and not keys that look like one.
+    /// **The open view gives the agent only an answer that it asked for**, and not keys that look like one. The
+    /// last question ends where the view opens.
     #[test]
     fn a_string_reaches_the_agent_through_the_open_view_only_after_a_question() {
-        for question in [b"".as_slice(), b"\x1b]11;?\x07"] {
+        for (before, after, asked) in [
+            (b".".as_slice(), b"".as_slice(), false),
+            (b"\x1b]11;?\x07.", b"", true),
+            (b".\x1b]11;", b"?\x07", true),
+        ] {
             let mut session = Session::start(drawing("ACTIVITY VIEW"));
-            session.child.write_all(&[question, b"."].concat()).unwrap();
-            session.wait(|screen| screen.contents().contains("AGENT."));
+            session.child.write_all(before).unwrap();
+            session.wait_for(before);
             session.type_keys(b"\x1d");
+            std::thread::sleep(Duration::from_millis(50));
+            session.child.write_all(after).unwrap();
             session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
             session.type_keys(b"\x1bPjq\x1b\\\x1dx");
             let expected = [b"\x1bPjq\x1b\\".as_slice(), b"x"];
-            let expected = expected[usize::from(question.is_empty())..].concat();
+            let expected = expected[usize::from(!asked)..].concat();
             assert_eq!(session.agent_input(expected.len()), expected);
             session.finish();
         }
