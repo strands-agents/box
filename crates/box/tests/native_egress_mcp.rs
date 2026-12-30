@@ -328,9 +328,11 @@ fn helper_table(service: &std::path::Path) -> String {
 
 /// **Native egress reaches nothing under an enrichment helper's `reads`.** A helper's local
 /// service listens on a Unix socket in a folder its `[enrichment.<name>]` table lists in `reads`,
-/// beside a file it reads. No grant reaches that folder, and a `contain_egress = false` server's
+/// beside a file it reads. No grant reaches that folder, so a `contain_egress = false` server's
 /// tool can neither connect to that socket, read that file, nor create a file there, while the
-/// test process itself reaches both: the tool's sandbox keeps the folder out on each platform.
+/// test process itself reaches both. The sandbox's default deny keeps the folder out; the refusal
+/// of a grant that reaches it is pinned by
+/// `a_native_egress_grant_over_an_enrichment_helpers_reads_is_refused`.
 #[test]
 fn a_native_egress_mcp_server_cannot_reach_an_enrichment_helpers_reads() {
     if !fixture::namespace_launcher_is_usable() {
