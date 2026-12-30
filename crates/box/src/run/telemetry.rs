@@ -318,6 +318,7 @@ impl EffectiveDecision {
 
     /// One check of a native filesystem operation the kernel refused overall: the gate's refusal,
     /// naming in `would_deny` the rule of a check log-only mode let through.
+    #[cfg(any(test, feature = "native-filesystem-policy"))]
     pub(crate) fn refused_check(
         action: impl Into<String>,
         resource: impl Into<String>,
