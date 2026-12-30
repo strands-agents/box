@@ -27,6 +27,20 @@ fn reads(method: &str) -> bool {
         .any(|read| read.eq_ignore_ascii_case(method))
 }
 
+/// The methods whose reply repeats the request it answers, headers included: `TRACE`, and the
+/// `TRACK` that some servers answer the same way.
+const ECHO_METHODS: [&str; 2] = ["TRACE", "TRACK"];
+
+/// Whether `method` is one of [`ECHO_METHODS`], in any letter case.
+fn echoes(method: &str) -> bool {
+    ECHO_METHODS
+        .iter()
+        .any(|echo| echo.eq_ignore_ascii_case(method))
+}
+
+/// Why a signer refuses a request whose method is one of [`ECHO_METHODS`].
+const ECHO_REFUSAL: &str = "a TRACE or TRACK request is not signed: the reply to one repeats the request, signature included";
+
 /// The edits that remove every [`RANGE_FIELDS`] entry from a `GET` or `HEAD`, the request half of
 /// the whole-response rule in the [module table](super).
 pub(super) fn whole_response_edits() -> impl Iterator<Item = Mutation> {
@@ -184,6 +198,10 @@ impl CredentialCapability {
         // route still works. The signature is made over the headers as they arrive here, so the
         // fields are not removed after it. See `whole_response_edits` for the rule.
         let signs = self.store.signs(&outbound.destination);
+        // The reply to such a request repeats it, and the signature would come back with it.
+        if signs && echoes(outbound.method) {
+            return Err(ECHO_REFUSAL.to_string());
+        }
         let range_fields_removed = !signs && reads(outbound.method);
         let attachment = match mode {
             RequestMode::Unpaired => self

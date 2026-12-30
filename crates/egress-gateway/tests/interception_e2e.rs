@@ -857,6 +857,215 @@ fn a_backend_echo_of_its_signing_credentials_is_redacted() {
 }
 
 // ============================================================================================
+// NEGATIVE: a TRACE request is not signed; its reply would repeat the signature
+// ============================================================================================
+
+/// `TRACE` and `TRACK`, each as a client can write it.
+const ECHO_METHOD_SPELLINGS: [&str; 6] = ["TRACE", "trace", "Trace", "TRACK", "track", "tRACK"];
+
+/// The reply to a request that a signed route does not sign.
+const NOT_SIGNED_REPLY: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 25\r\n\r\nblocked by egress control";
+
+/// The reason the gateway records, and the library returns, for such a request.
+const NOT_SIGNED_REASON: &str = "credential denied: a TRACE or TRACK request is not signed: the reply to one repeats the request, signature included";
+
+/// Assert that the newest decision record refuses `method` on `host` and says why.
+fn assert_refused_as_not_signed(host: &str, method: &str) {
+    let all = records();
+    let record = all.last().expect("the refusal is recorded");
+    assert_eq!(
+        (
+            record.host.as_str(),
+            record.method.as_str(),
+            record.decision
+        ),
+        (host, method, AuditDecision::Deny),
+        "{record:?}"
+    );
+    assert_eq!(record.reason, NOT_SIGNED_REASON);
+}
+
+/// A `TRACE` or `TRACK` request to a signed route, in any letter case, gets the 403 and reaches no
+/// server. A `GET` to the same route, and a method that only starts with `TRACE`, is signed as
+/// before.
+#[test]
+fn a_trace_request_on_a_signed_route_is_refused_and_reaches_no_server() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "execute-api.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let controls = signed_controls(&format!("{host}:{port}"));
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    for method in ECHO_METHOD_SPELLINGS {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(method, "/prod/items", &[], b"");
+
+        assert_eq!(client.read_response(), NOT_SIGNED_REPLY, "{method}");
+        assert_eq!(upstream.request_count(), 0, "{method} reached the server");
+        assert_refused_as_not_signed(host, method);
+    }
+
+    for method in ["GET", "TRACER"] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(method, "/prod/items", &[], b"");
+        assert_eq!(client.read_status(), 200, "{method}");
+        let seen = upstream.last_request();
+        assert!(
+            seen.raw.starts_with(&format!("{method} /prod/items ")),
+            "{:?}",
+            seen.raw.lines().next()
+        );
+        let authorization = seen.header("authorization");
+        assert!(
+            authorization
+                .as_deref()
+                .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")),
+            "a {method} on the route is signed: {authorization:?}"
+        );
+    }
+}
+
+/// A `TRACE` or `TRACK` request to a destination whose backend `auth` is `aws://`, in any letter
+/// case, gets the 403 and reaches no backend, and a `GET` to it is signed as before.
+#[test]
+fn a_trace_request_to_a_backend_signed_with_aws_is_refused_and_reaches_no_backend() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    for method in ECHO_METHOD_SPELLINGS {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+        client.send_request(method, "/zen", &[], b"");
+
+        assert_eq!(client.read_response(), NOT_SIGNED_REPLY, "{method}");
+        assert_eq!(upstream.request_count(), 0, "{method} reached the backend");
+        assert_refused_as_not_signed(original, method);
+    }
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/zen", &[], b"");
+    assert_eq!(client.read_status(), 200);
+    let authorization = upstream.last_request().header("authorization");
+    assert!(
+        authorization
+            .as_deref()
+            .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/")),
+        "a GET to the backend is signed: {authorization:?}"
+    );
+}
+
+/// A `TRACE` request to a route that attaches a header credential and signs nothing is sent on.
+#[test]
+fn a_trace_request_on_a_route_that_does_not_sign_is_sent() {
+    let host = "api.stripe.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "sk_live_REALSECRET");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "TRACE",
+        "/v1/charges",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request();
+    assert!(seen.raw.starts_with("TRACE /v1/charges "), "{:?}", seen.raw);
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer sk_live_REALSECRET")
+    );
+}
+
+/// The library's request edit refuses a `TRACE` or `TRACK` request on a signed route with the same
+/// reason, before the vault is asked to sign: the route's host is one the vault can't sign for,
+/// and any other method gets the vault's own refusal.
+#[test]
+fn a_trace_request_through_the_library_request_edit_is_refused_on_a_signed_route() {
+    use egress_gateway::{HeaderMap, InterceptedRequest, Target};
+
+    let host = "signed.example.test";
+    let set = signed_controls(&format!("{host}:443"));
+    let request = |method: &str| InterceptedRequest {
+        method: method.into(),
+        target: Target::new(host, 443),
+        headers: HeaderMap::new(),
+        body: Vec::new(),
+        advisory_note: None,
+    };
+
+    for method in ECHO_METHOD_SPELLINGS {
+        assert_eq!(
+            set.apply_to_request(&mut request(method)).unwrap_err(),
+            NOT_SIGNED_REASON,
+            "{method}"
+        );
+    }
+    for method in ["GET", "TRACER", "TRAC", "RETRACE"] {
+        let reason = set.apply_to_request(&mut request(method)).unwrap_err();
+        assert!(
+            reason.contains("cannot derive an AWS service/region from host"),
+            "{method}: {reason}"
+        );
+    }
+}
+
+// ============================================================================================
 // NEGATIVE: a re-route does not open a Host pivot; the binding check runs before the rewrite
 // ============================================================================================
 
