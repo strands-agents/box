@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal, Write};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::detect::{self, Detect, Line, Reading, Source};
@@ -6,6 +6,10 @@ use crate::error::Error;
 use crate::files::io_error;
 use crate::host::Host;
 use crate::lang::{self, Declaration, Lookup, VENDORED};
+use crate::prompt::{self, Entry, Paragraph, Start, Terminal};
+
+/// The inputs that packs declare, by name.
+type Declarations = BTreeMap<String, Declaration>;
 
 /// The file that holds the settings of `box` itself.
 pub(crate) const CONFIG_FILE: &str = "config.toml";
@@ -16,6 +20,48 @@ pub(crate) const STARTERS: &str = "starters";
 
 /// The file that holds a starter.
 pub(crate) const STARTER_FILE: &str = "starter.toml";
+
+/// The regions that serve Amazon Bedrock (bedrock-runtime), from AWS's "Regional availability by
+/// endpoints" page, checked 2026-11-25. The region prompt offers them in this order: the pack's
+/// default and the other large US regions first, then the busiest outside the US, then the rest
+/// by geography. Any other region that passes the input's pattern still works.
+const BEDROCK_REGIONS: &[&str] = &[
+    "us-west-2",
+    "us-east-1",
+    "us-east-2",
+    "eu-central-1",
+    "eu-west-1",
+    "ap-northeast-1",
+    "us-west-1",
+    "ca-central-1",
+    "ca-west-1",
+    "mx-central-1",
+    "eu-central-2",
+    "eu-north-1",
+    "eu-south-1",
+    "eu-south-2",
+    "eu-west-2",
+    "eu-west-3",
+    "ap-east-2",
+    "ap-northeast-2",
+    "ap-northeast-3",
+    "ap-south-1",
+    "ap-south-2",
+    "ap-southeast-1",
+    "ap-southeast-2",
+    "ap-southeast-3",
+    "ap-southeast-4",
+    "ap-southeast-5",
+    "ap-southeast-6",
+    "ap-southeast-7",
+    "il-central-1",
+    "me-central-1",
+    "me-south-1",
+    "af-south-1",
+    "sa-east-1",
+    "us-gov-east-1",
+    "us-gov-west-1",
+];
 
 /// The last segment of a pack or starter name.
 pub(crate) fn short_name(pack: &str) -> &str {
@@ -482,15 +528,54 @@ impl Choice {
     fn is_none(&self) -> bool {
         self.packs.is_empty()
     }
+
+    /// Whether the choice gives the input `name` a value.
+    fn sets(&self, name: &str) -> bool {
+        self.options.iter().any(|(option, _)| option == name)
+    }
+
+    /// Whether the pack `pack` is one of the choice's, or stands for one.
+    fn lists(&self, lookup: &Lookup, pack: &str) -> bool {
+        self.packs
+            .iter()
+            .any(|listed| stands_for(lookup, pack, listed))
+    }
 }
 
 impl Question {
     fn none_choice(&self) -> Option<usize> {
         self.choices.iter().position(Choice::is_none)
     }
+
+    /// Whether `answers`, one for each question of `starter`, meet the question's `when`.
+    fn applies(&self, starter: &Starter, answers: &[Option<usize>]) -> bool {
+        self.when.as_ref().is_none_or(|(target, equals)| {
+            starter
+                .questions
+                .iter()
+                .zip(answers)
+                .any(|(question, answer)| {
+                    question.id == *target
+                        && answer.is_some_and(|choice| question.choices[choice].id == *equals)
+                })
+        })
+    }
 }
 
 impl Starter {
+    /// Each choice of each question.
+    fn choices(&self) -> impl Iterator<Item = &Choice> {
+        self.questions.iter().flat_map(|question| &question.choices)
+    }
+
+    /// The choice that `answers` picks for each question that has one.
+    fn chosen<'a>(&'a self, answers: &'a [Option<usize>]) -> impl Iterator<Item = &'a Choice> {
+        self.questions
+            .iter()
+            .zip(answers)
+            .filter_map(|(question, answer)| Some(&question.choices[(*answer)?]))
+    }
+
     /// The starter `name`, from its `starter.toml`.
     pub(crate) fn load(name: &str, lookup: &Lookup) -> Result<Self, String> {
         let folder = starter_folder(lookup, name).ok_or_else(|| {
@@ -543,7 +628,7 @@ impl Starter {
                 "`[starter] name` is {written:?}, and the folder holds {name}"
             ));
         }
-        let label = required_string(starter, "label", "[starter]")?;
+        let label = prompt::plain(&required_string(starter, "label", "[starter]")?);
         let policy = match starter.get("policy") {
             None => None,
             Some(toml::Value::String(name)) => {
@@ -810,271 +895,6 @@ fn options(value: Option<&toml::Value>, owner: &str) -> Result<Vec<(String, Stri
         .collect()
 }
 
-/// The terminal the create step asks on.
-pub struct Terminal<'a> {
-    /// What the operator types.
-    pub(crate) input: &'a mut dyn BufRead,
-    /// Where the questions go.
-    pub(crate) output: &'a mut dyn Write,
-    pub(crate) choice_controls: bool,
-    pub(crate) choice_color: bool,
-    pub(crate) can_go_back: bool,
-    pub(crate) content: Option<String>,
-    pub(crate) session: Option<crate::prompt::Session>,
-}
-
-impl<'a> Terminal<'a> {
-    /// A line-based prompt for the supplied input and output.
-    pub fn new(input: &'a mut dyn BufRead, output: &'a mut dyn Write) -> Self {
-        Self {
-            input,
-            output,
-            choice_controls: false,
-            choice_color: false,
-            can_go_back: false,
-            content: None,
-            session: None,
-        }
-    }
-
-    /// This prompt has a parent menu.
-    pub fn with_back(mut self) -> Self {
-        self.can_go_back = true;
-        self
-    }
-
-    /// Keep the content above the choices, with scrolling on a capable terminal.
-    pub fn with_content(mut self, content: String) -> Self {
-        if self.choice_controls {
-            self.content = Some(content);
-        } else {
-            let _ = write!(self.output, "{content}");
-        }
-        self
-    }
-
-    pub(crate) fn question(&mut self, text: &str) {
-        if let Some(session) = &mut self.session {
-            session.details = format!("{text}\n\n");
-            session.feedback.clear();
-            return;
-        }
-        if self.choice_controls {
-            let title = if self.choice_color {
-                format!(
-                    "\x1b[1;{}mbox:\x1b[0m \x1b[1m{text}\x1b[0m",
-                    crate::Report::ACCENT
-                )
-            } else {
-                format!("box: {text}")
-            };
-            self.detail(&format!("\n  {title}\n\n"));
-        } else {
-            let _ = writeln!(self.output, "{text}");
-        }
-    }
-
-    pub(crate) fn stage(&mut self, name: &str, stage: usize) {
-        if let Some(session) = &mut self.session {
-            session.name = name.to_string();
-            session.stage = stage;
-            session.section();
-        }
-    }
-
-    pub(crate) fn detail(&mut self, text: &str) {
-        if let Some(session) = &mut self.session {
-            session.details.push_str(text);
-        } else if let Some(content) = &mut self.content {
-            content.push_str(text);
-        } else {
-            let _ = write!(self.output, "{text}");
-        }
-    }
-
-    pub(crate) fn feedback(&mut self, text: &str) {
-        if let Some(session) = &mut self.session {
-            session.feedback = text.to_string();
-        } else if let Some(content) = &mut self.content {
-            content.insert_str(0, text);
-        } else {
-            let _ = write!(self.output, "{text}");
-        }
-    }
-
-    pub(crate) fn accept(&mut self, value: String) {
-        if let Some(session) = &mut self.session {
-            session.accept(value);
-        }
-    }
-
-    /// Ask for a destructive action, with Keep selected by default.
-    pub fn confirm(&mut self, question: &str) -> Result<(), Error> {
-        if !self.choice_controls {
-            if self.can_go_back {
-                let _ = write!(self.output, "{question} [y/N] (back to return) ");
-                return match read_line(self)?
-                    .map(|line| line.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("y" | "yes") => Ok(()),
-                    _ => Err(Error::Kept),
-                };
-            }
-            return crate::run::confirm(question, true, &mut self.input, &mut self.output);
-        }
-        self.question(question);
-        match crate::prompt::described(
-            self,
-            &["Keep", "Remove"],
-            &["Cancel without changes.", "Delete the items listed above."],
-            Some(0),
-        )?
-        .map(|answer| answer.to_ascii_lowercase())
-        .as_deref()
-        {
-            Some("2" | "y" | "yes") => Ok(()),
-            _ => Err(Error::Kept),
-        }
-    }
-
-    /// Ask the operator to pick one of `choices`, the first by default. Cancel stops with
-    /// [`Error::StarterAborted`].
-    pub(crate) fn pick(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
-        self.question(question);
-        self.pick_choice(question, choices)
-    }
-
-    /// Introduce an interactive command and its help.
-    pub fn intro(&mut self, title: &str, help: &str) {
-        self.question(title);
-        let tip = crate::Report::new(false, false)
-            .wrap(&format!("Tip: Run {help} for all commands and options."), 2);
-        if self.choice_controls && self.choice_color {
-            self.detail(&format!("  \x1b[2m{tip}\x1b[0m\n\n"));
-        } else {
-            self.detail(&format!("  {tip}\n\n"));
-        }
-    }
-
-    /// Pick a command or profile, with a help tip.
-    pub fn menu(&mut self, title: &str, help: &str, choices: &[&str]) -> Result<usize, Error> {
-        self.intro(title, help);
-        self.pick_choice(title, choices)
-    }
-
-    /// Pick one of `choices` without a heading.
-    pub fn pick_choice(&mut self, question: &str, choices: &[&str]) -> Result<usize, Error> {
-        self.pick_described(question, choices, &[], 0)
-    }
-
-    /// Pick a choice with details, starting at the previously selected row.
-    pub fn pick_described(
-        &mut self,
-        question: &str,
-        choices: &[&str],
-        descriptions: &[&str],
-        selected: usize,
-    ) -> Result<usize, Error> {
-        if !self.choice_controls {
-            for (number, choice) in choices.iter().enumerate() {
-                let _ = writeln!(self.output, "  {}. {choice}", number + 1);
-                if let Some(description) = descriptions.get(number) {
-                    let _ = writeln!(self.output, "     {description}");
-                }
-            }
-        }
-        loop {
-            let line = if self.choice_controls {
-                crate::prompt::act(self, choices, descriptions, selected)?
-            } else {
-                let _ = write!(
-                    self.output,
-                    "{}> [{}] ",
-                    if self.can_go_back {
-                        "Type back to return. "
-                    } else {
-                        ""
-                    },
-                    selected + 1,
-                );
-                read_line(self)?
-            };
-            let Some(line) = line else {
-                return Err(Error::StarterAborted {
-                    question: question.to_string(),
-                });
-            };
-            let picked = match line.parse::<usize>() {
-                _ if line.is_empty() => selected + 1,
-                Ok(number) if (1..=choices.len()).contains(&number) => number,
-                _ => {
-                    self.feedback(&format!("Type a number from 1 to {}.\n", choices.len()));
-                    continue;
-                }
-            };
-            self.accept(picked.to_string());
-            return Ok(picked - 1);
-        }
-    }
-
-    /// Ask the operator for one line of text. Cancel stops with [`Error::StarterAborted`].
-    pub(crate) fn line(&mut self, question: &str) -> Result<String, Error> {
-        self.question(question);
-        let line = if self.choice_controls {
-            crate::prompt::text(self)?
-        } else {
-            let _ = write!(self.output, "> ");
-            read_line(self)?
-        };
-        let line = line.ok_or_else(|| Error::StarterAborted {
-            question: question.to_string(),
-        })?;
-        self.accept(line.clone());
-        Ok(line)
-    }
-
-    pub(crate) fn profile_name(
-        &mut self,
-        question: &str,
-        names: &[&str],
-        descriptions: &[&str],
-    ) -> Result<String, Error> {
-        if !self.choice_controls {
-            let answer = self.line(question)?;
-            return Ok(if names.contains(&answer.as_str()) {
-                format!("\0{answer}")
-            } else {
-                answer
-            });
-        }
-        self.question(question);
-        let answer = crate::prompt::profile_name(self, names, descriptions)?.ok_or_else(|| {
-            Error::StarterAborted {
-                question: question.to_string(),
-            }
-        })?;
-        self.accept(answer.clone());
-        Ok(answer)
-    }
-
-    /// Prompts on standard input and standard error, with keys on a capable terminal.
-    pub fn stdio(input: &'a mut std::io::StdinLock<'_>, output: &'a mut std::io::Stderr) -> Self {
-        let choice_controls = input.is_terminal()
-            && output.is_terminal()
-            && std::env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty());
-        Self {
-            input,
-            output,
-            choice_controls,
-            choice_color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
-            can_go_back: false,
-            content: None,
-            session: None,
-        }
-    }
-}
-
 /// What a starter, the flags, and the operator's answers give a new profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answered {
@@ -1099,6 +919,18 @@ pub(crate) struct Request<'a> {
     pub(crate) host: &'a Host,
     /// The current directory, which a source never reads.
     pub(crate) workspace: &'a Path,
+}
+
+impl Request<'_> {
+    /// A question is refused when the profile exists and nothing says to replace it.
+    fn refuse_existing(&self) -> Result<(), Error> {
+        if self.exists {
+            return Err(Error::Exists {
+                path: self.path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The starter that a request selects: a `--with` entry that names a starter, else the profile
@@ -1147,17 +979,29 @@ fn profile_error(request: &Request<'_>, reason: String) -> Error {
     }
 }
 
-/// Answer `starter` from the flags, then from the terminal.
+/// What a guided setup keeps while the operator goes back and forth over its questions.
+#[derive(Default)]
+pub(crate) struct Kept {
+    /// The saved profile that the operator picked, as it was when the setup read it.
+    pub(crate) editing: Option<crate::Profile>,
+    /// What the sources of the starter with this name gave.
+    readings: Option<(String, Vec<Reading>)>,
+    /// Ask for each detected value too.
+    pub(crate) review: bool,
+}
+
+/// Answer `starter` from the flags and the host, then from the terminal: for a new profile, or for
+/// an edit of `saved`.
 pub(crate) fn answer(
     starter: &Starter,
     request: &Request<'_>,
-    mut terminal: Option<&mut Terminal<'_>>,
+    terminal: Option<&mut Terminal<'_>>,
     saved: Option<&crate::Profile>,
+    kept: &mut Kept,
 ) -> Result<Answered, Error> {
-    let command = format!("box profile create {}", request.name);
-    let saved_declarations = match saved {
-        Some(profile) => Some(lang::merge(&profile.layers(None, request.lookup)?)?.declarations),
-        None => None,
+    let known = match saved {
+        Some(profile) => lang::merge(&profile.layers(None, request.lookup)?)?.declarations,
+        None => Declarations::new(),
     };
     for (index, (name, _)) in request.options.iter().enumerate() {
         if request.options[..index]
@@ -1180,140 +1024,120 @@ pub(crate) fn answer(
             extras.push(pack);
         }
     }
-    let stands_for = |pack: &str, listed: &str| stands_for(request.lookup, pack, listed);
-    let mut answers: Vec<Option<usize>> = vec![None; starter.questions.len()];
-    let inferred = if saved.is_some() {
-        lang::imported(request.lookup, &extras).map_err(|reason| profile_error(request, reason))?
-    } else {
-        extras.clone()
+    let answers = match saved {
+        Some(_) => {
+            let imported = lang::imported(request.lookup, &extras)
+                .map_err(|reason| profile_error(request, reason))?;
+            answers_of(starter, &imported, request)?
+        }
+        None => answers_of(starter, &extras, request)?,
     };
-    for pack in &inferred {
+    let readings = match &kept.readings {
+        Some((name, readings)) if *name == starter.name => readings.clone(),
+        _ => {
+            let readings = read_sources(starter, &extras, request, saved)?;
+            kept.readings = Some((starter.name.clone(), readings.clone()));
+            readings
+        }
+    };
+    let pass = Pass {
+        starter,
+        request,
+        terminal,
+        extras,
+        known,
+        readings,
+        review: kept.review,
+        lines: Vec::new(),
+    };
+    match saved {
+        Some(saved) => pass.edit(saved, answers),
+        None => pass.create(answers),
+    }
+}
+
+/// The choice that each question of `starter` has when a profile imports `packs`.
+fn answers_of(
+    starter: &Starter,
+    packs: &[String],
+    request: &Request<'_>,
+) -> Result<Vec<Option<usize>>, Error> {
+    let mut answers: Vec<Option<usize>> = vec![None; starter.questions.len()];
+    for pack in packs {
         let matches: Vec<(usize, usize)> = starter
             .questions
             .iter()
             .enumerate()
-            .filter_map(|(question, item)| {
-                item.choices
+            .filter_map(|(index, question)| {
+                let choice = question
+                    .choices
                     .iter()
-                    .position(|choice| choice.packs.iter().any(|listed| stands_for(pack, listed)))
-                    .map(|choice| (question, choice))
+                    .position(|choice| choice.lists(request.lookup, pack))?;
+                Some((index, choice))
             })
             .collect();
         match matches.as_slice() {
             [] => {}
-            [(question, choice)] => match answers[*question] {
+            [(index, choice)] => match answers[*index] {
                 Some(earlier) if earlier != *choice => {
-                    let item = &starter.questions[*question];
+                    let question = &starter.questions[*index];
                     return Err(profile_error(
                         request,
                         format!(
                             "`--with` answers {:?} twice, with {:?} and {:?}",
-                            item.prompt, item.choices[earlier].id, item.choices[*choice].id
+                            question.prompt,
+                            question.choices[earlier].id,
+                            question.choices[*choice].id
                         ),
                     ));
                 }
-                _ => answers[*question] = Some(*choice),
+                _ => answers[*index] = Some(*choice),
             },
             several => {
+                let prompts: Vec<String> = several
+                    .iter()
+                    .map(|(index, _)| format!("{:?}", starter.questions[*index].prompt))
+                    .collect();
                 return Err(profile_error(
                     request,
                     format!(
                         "`--with {}` answers more than one question: {}",
                         request.lookup.spelling(pack),
-                        several
-                            .iter()
-                            .map(|(question, _)| format!(
-                                "{:?}",
-                                starter.questions[*question].prompt
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        prompts.join(", ")
                     ),
                 ));
             }
         }
     }
-    let saved_answers = answers.clone();
-    let refuse_inherited_change = |index: usize, answer| {
-        if saved_answers[index] != answer
-            && let Some(previous) = saved_answers[index]
-        {
-            for root in &extras {
-                let inherited = lang::imported(request.lookup, std::slice::from_ref(root))
-                    .map_err(|reason| profile_error(request, reason))?;
-                for pack in &starter.questions[index].choices[previous].packs {
-                    if !stands_for(root, pack)
-                        && inherited.iter().any(|name| stands_for(name, pack))
-                    {
-                        return Err(profile_error(
-                            request,
-                            format!(
-                                "{pack} comes from a custom pack; change that pack before changing this answer"
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-    let mut saved_values = std::collections::BTreeMap::new();
-    if let Some(values) = saved.and_then(|profile| profile.table.get("options")) {
-        lang::collect_values(values, &mut Vec::new(), &mut saved_values)
-            .map_err(|reason| profile_error(request, reason))?;
-    }
-    let readings = match terminal
-        .as_ref()
-        .and_then(|terminal| terminal.session.as_ref())
-        .and_then(|session| session.readings.as_ref())
-        .filter(|(name, _)| *name == starter.name)
-        .map(|(_, readings)| readings.clone())
-    {
-        Some(readings) => readings,
-        None => {
-            let readings = read_sources(starter, &extras, request, saved)?;
-            if let Some(session) = terminal
-                .as_mut()
-                .and_then(|terminal| terminal.session.as_mut())
-            {
-                session.readings = Some((starter.name.clone(), readings.clone()));
-            }
-            readings
-        }
-    };
-    let reviewing = terminal
-        .as_ref()
-        .and_then(|terminal| terminal.session.as_ref())
-        .is_some_and(|session| session.reviewing);
-    let mut lines: Vec<(usize, Line)> = Vec::new();
-    let mut asked = false;
-    let refuse = |asked: &mut bool| -> Result<(), Error> {
-        if !*asked && request.exists {
-            return Err(Error::Exists {
-                path: request.path.to_path_buf(),
-            });
-        }
-        *asked = true;
-        Ok(())
-    };
-    for index in 0..starter.questions.len() {
-        let question = &starter.questions[index];
-        if let Some((target, equals)) = &question.when {
-            let holds = starter
-                .questions
-                .iter()
-                .position(|earlier| earlier.id == *target)
-                .and_then(|earlier| answers[earlier].map(|choice| (earlier, choice)))
-                .is_some_and(|(earlier, choice)| {
-                    starter.questions[earlier].choices[choice].id == *equals
-                });
-            if !holds {
-                if saved.is_some() {
-                    refuse_inherited_change(index, None)?;
-                    answers[index] = None;
-                    continue;
-                }
-                if let Some(choice) = answers[index] {
+    Ok(answers)
+}
+
+/// One pass over the questions and the inputs of a starter.
+struct Pass<'a, 't> {
+    starter: &'a Starter,
+    request: &'a Request<'a>,
+    terminal: Option<&'a mut Terminal<'t>>,
+    /// The packs that `--with` or the saved profile names.
+    extras: Vec<String>,
+    /// The inputs that the saved profile has.
+    known: Declarations,
+    /// What each source of the starter gave.
+    readings: Vec<Reading>,
+    review: bool,
+    /// Each line of the `Detected` block, with its source.
+    lines: Vec<(usize, Line)>,
+}
+
+impl<'t> Pass<'_, 't> {
+    /// A new profile: ask what the flags and the host leave open.
+    fn create(mut self, mut answers: Vec<Option<usize>>) -> Result<Answered, Error> {
+        let (starter, request) = (self.starter, self.request);
+        for (index, question) in starter.questions.iter().enumerate() {
+            match (question.applies(starter, &answers), answers[index]) {
+                (true, None) => answers[index] = Some(self.answer(question)?),
+                (true, Some(_)) | (false, None) => {}
+                (false, Some(choice)) => {
+                    let (target, equals) = question.when.clone().unwrap_or_default();
                     return Err(profile_error(
                         request,
                         format!(
@@ -1324,202 +1148,378 @@ pub(crate) fn answer(
                         ),
                     ));
                 }
-                continue;
             }
         }
-        if saved.is_some() {
-            if let Some(terminal) = terminal.as_deref_mut() {
-                let preset = answers[index].or_else(|| question.none_choice());
-                answers[index] = Some(ask_question(question, terminal, preset)?);
-                refuse_inherited_change(index, answers[index])?;
-            }
-            continue;
-        }
-        if answers[index].is_some() {
-            continue;
-        }
-        // A detected choice is only the default: at a terminal the question still lists every
-        // choice, so an answer that detection cannot see, such as an API key, stays in view.
-        if let Some(choice) = detect_choice(starter, question, &readings, &mut lines) {
-            answers[index] = Some(choice);
-            if let Some(terminal) = terminal.as_deref_mut() {
-                refuse(&mut asked)?;
-                let detected = choice;
-                let choice = ask_question(question, terminal, Some(detected))?;
-                answers[index] = Some(choice);
-                if reviewing {
-                    if let Some((_, line)) = lines.last_mut() {
-                        line.answer = Some(question.choices[choice].label.clone());
-                    }
-                } else if choice != detected {
-                    // The operator's answer did not come from the settings, so no line says it did.
-                    lines.pop();
-                }
-            }
-            continue;
-        }
-        if question.choices.len() == 1 {
-            answers[index] = Some(0);
-            continue;
-        }
-        if let Some(terminal) = terminal.as_deref_mut() {
-            refuse(&mut asked)?;
-            answers[index] = Some(ask_question(question, terminal, question.default)?);
-            continue;
-        }
-        if let Some(choice) = question.default.or_else(|| question.none_choice()) {
-            answers[index] = Some(choice);
-            continue;
-        }
-        let rows: Vec<(String, String)> = question
-            .choices
-            .iter()
-            .map(|choice| {
-                (
-                    format!("--with {}", request.lookup.spelling(&choice.packs[0])),
-                    choice.label.clone(),
-                )
-            })
-            .collect();
-        return Err(Error::StarterUnanswered {
-            command,
-            question: question.prompt.clone(),
-            flags: columns(&rows),
-        });
-    }
-    let mut changed_options = Vec::new();
-    for (index, question) in starter.questions.iter().enumerate() {
-        if saved.is_none() || saved_answers[index] == answers[index] {
-            continue;
-        }
-        for choice in saved_answers[index].into_iter().chain(answers[index]) {
-            changed_options.extend(
-                question.choices[choice]
-                    .options
-                    .iter()
-                    .map(|(name, _)| name),
-            );
-        }
-    }
-    let mut packs = if saved.is_some() {
-        Vec::new()
-    } else {
-        starter.packs.clone()
-    };
-    let mut options = if saved.is_some() {
-        saved_values
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
-    } else {
-        starter.options.clone()
-    };
-    options.retain(|(name, _)| !changed_options.contains(&name));
-    for (index, question) in starter.questions.iter().enumerate() {
-        let Some(choice) = answers[index] else {
-            continue;
-        };
-        let choice = &question.choices[choice];
-        if saved.is_none() || saved_answers[index] != answers[index] {
+        let mut packs = starter.packs.clone();
+        let mut options = starter.options.clone();
+        for choice in starter.chosen(&answers) {
             for listed in &choice.packs {
-                let pack = in_place(request.lookup, &extras, listed);
-                if !packs.contains(pack) {
-                    packs.push(pack.clone());
-                }
+                let pack = in_place(request.lookup, &self.extras, listed);
+                add(&mut packs, pack.clone());
             }
-        }
-        for (name, value) in &choice.options {
-            if saved.is_none() || changed_options.contains(&name) {
+            for (name, value) in &choice.options {
                 set(&mut options, name, value);
             }
         }
+        for pack in &self.extras {
+            add(&mut packs, pack.clone());
+        }
+        let layers = layers(&packs, request, None)?;
+        let declarations = lang::merge(&layers)?.declarations;
+        self.detect_inputs(&layers, &declarations, &mut options)?;
+        for name in open_inputs(starter, &declarations) {
+            if value_of(&options, name).is_none() {
+                self.fill(name, &declarations[name], &mut options)?;
+            }
+        }
+        Ok(self.finish(packs, options, &layers))
     }
-    for pack in extras {
-        if saved.is_some()
-            && starter
-                .questions
+
+    /// A saved profile: ask each question again with its answer chosen, and keep what the operator
+    /// does not change.
+    fn edit(
+        mut self,
+        saved: &crate::Profile,
+        before: Vec<Option<usize>>,
+    ) -> Result<Answered, Error> {
+        let (starter, request) = (self.starter, self.request);
+        let mut answers = before.clone();
+        for (index, question) in starter.questions.iter().enumerate() {
+            if !question.applies(starter, &answers) {
+                answers[index] = None;
+            } else if let Some(terminal) = self.terminal()? {
+                let preset = before[index].or_else(|| question.none_choice());
+                answers[index] = Some(ask_question(question, terminal, preset)?);
+            }
+            if let Some(choice) = before[index].filter(|_| answers[index] != before[index]) {
+                self.refuse_inherited(&question.choices[choice])?;
+            }
+        }
+        let mut values = BTreeMap::new();
+        if let Some(options) = saved.table.get("options") {
+            lang::collect_values(options, &mut Vec::new(), &mut values)
+                .map_err(|reason| profile_error(request, reason))?;
+        }
+        let packs = self.edited_packs(saved, &before, &answers)?;
+        let layers = layers(&packs, request, Some(saved))?;
+        let declarations = lang::merge(&layers)?.declarations;
+        let mut options = edited_options(starter, &values, &before, &answers);
+        options.retain(|(name, _)| declarations.contains_key(name));
+
+        self.detect_inputs(&layers, &declarations, &mut options)?;
+        let mut names = open_inputs(starter, &declarations);
+        for name in values.keys() {
+            let asked = declarations
+                .get(name)
+                .is_some_and(|declaration| !declaration.reads_host());
+            if asked && !starter.choices().any(|choice| choice.sets(name)) {
+                add(&mut names, name.as_str());
+            }
+        }
+        for name in names {
+            if self.terminal.is_some() || value_of(&options, name).is_none() {
+                self.fill(name, &declarations[name], &mut options)?;
+            }
+        }
+        Ok(self.finish(packs, options, &layers))
+    }
+
+    /// The packs of `saved` with those of each changed question replaced, in the saved order.
+    fn edited_packs(
+        &self,
+        saved: &crate::Profile,
+        before: &[Option<usize>],
+        answers: &[Option<usize>],
+    ) -> Result<Vec<String>, Error> {
+        let (starter, lookup) = (self.starter, self.request.lookup);
+        let mut packs = Vec::new();
+        let mut replaced: Vec<&Choice> = Vec::new();
+        for (index, question) in starter.questions.iter().enumerate() {
+            if answers[index] == before[index] {
+                continue;
+            }
+            replaced.extend(&question.choices);
+            for listed in answers[index]
                 .iter()
-                .enumerate()
-                .any(|(index, question)| {
-                    saved_answers[index] != answers[index]
-                        && question.choices.iter().any(|choice| {
-                            choice.packs.iter().any(|listed| stands_for(&pack, listed))
-                        })
-                })
-        {
-            continue;
+                .flat_map(|choice| &question.choices[*choice].packs)
+            {
+                let pack = in_place(lookup, &self.extras, listed);
+                add(&mut packs, pack.clone());
+            }
         }
-        if !packs.contains(&pack) {
-            packs.push(pack);
+        for pack in &self.extras {
+            if !replaced.iter().any(|choice| choice.lists(lookup, pack)) {
+                add(&mut packs, pack.clone());
+            }
         }
-    }
-    if let Some(saved) = saved {
         let mut ordered = saved.packs();
         ordered.retain(|pack| packs.contains(pack));
-        let inherited = lang::imported(request.lookup, &ordered)
-            .map_err(|reason| profile_error(request, reason))?;
-        for pack in packs {
-            if !inherited.contains(&pack) && !ordered.contains(&pack) {
-                ordered.push(pack);
-            }
-        }
-        packs = ordered;
+        let inherited = lang::imported(lookup, &ordered)
+            .map_err(|reason| profile_error(self.request, reason))?;
+        packs.retain(|pack| !inherited.contains(pack) && !ordered.contains(pack));
+        ordered.extend(packs);
+        Ok(ordered)
     }
-    let flagged: Vec<&str> = request
-        .options
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let selected = layers(&packs, request, saved)?;
-    let declarations = lang::merge(&selected)?.declarations;
-    let applies = |source: &Source| {
-        source.pack.as_ref().is_none_or(|pack| {
-            selected
+
+    /// The terminal to ask on, after a check that no profile is in the way.
+    fn terminal(&mut self) -> Result<Option<&mut Terminal<'t>>, Error> {
+        if self.terminal.is_some() {
+            self.request.refuse_existing()?;
+        }
+        Ok(self.terminal.as_deref_mut())
+    }
+
+    /// The choice of a new profile for `question`, which no flag answers. A detected choice is only
+    /// the default at a terminal, so an answer that detection cannot see, such as an API key, stays
+    /// in view.
+    fn answer(&mut self, question: &Question) -> Result<usize, Error> {
+        let detected = self.detect_choice(question);
+        let preset = detected.map(|(choice, _)| choice);
+        let choice = if preset.is_none() && question.choices.len() == 1 {
+            0
+        } else if let Some(terminal) = self.terminal()? {
+            ask_question(question, terminal, preset.or(question.default))?
+        } else if let Some(choice) = preset
+            .or(question.default)
+            .or_else(|| question.none_choice())
+        {
+            choice
+        } else {
+            let rows: Vec<(String, String)> = question
+                .choices
                 .iter()
-                .any(|layer| layer.shared && stands_for(&layer.name, pack))
-        })
-    };
-    if saved.is_some() {
-        options.retain(|(name, _)| declarations.contains_key(name));
-    }
-    let has_value = |name: &str, options: &[(String, String)]| {
-        flagged.contains(&name) || options.iter().any(|(known, _)| known == name)
-    };
-    for (index, source) in starter.sources.iter().enumerate() {
-        let Some(name) = &source.input else {
-            continue;
+                .map(|choice| {
+                    let pack = self.request.lookup.spelling(&choice.packs[0]);
+                    (format!("--with {pack}"), choice.label.clone())
+                })
+                .collect();
+            return Err(self.unanswered(&question.prompt, &rows));
         };
-        let Some(declaration) = declarations.get(name) else {
-            continue;
-        };
-        if !applies(source)
-            || has_value(name, &options)
-            || saved_declarations
-                .as_ref()
-                .is_some_and(|declarations| declarations.contains_key(name))
+        // A choice that the operator changed does not come from the host's settings.
+        if let Some((_, source)) =
+            detected.filter(|(detected, _)| self.review || *detected == choice)
         {
-            continue;
+            let (_, place) = self.readings[source].value.clone().unwrap_or_default();
+            self.report(source, Some(question.choices[choice].label.clone()), place);
         }
-        if let Some(mut value) = detect_input(source, name, declaration, &readings[index])
-            .map_err(|reason| profile_error(request, reason))?
-            .and_then(|(value, line)| {
-                lines.push((index, line));
-                value
-            })
-        {
-            if reviewing && let Some(terminal) = terminal.as_deref_mut() {
-                refuse(&mut asked)?;
-                if let Some(answer) = ask_input(name, declaration, terminal, Some(&value))? {
-                    value = answer;
-                }
-                if let Some((_, line)) = lines.last_mut() {
+        Ok(choice)
+    }
+
+    /// Ask for the input `name`, else take its default where that is allowed.
+    fn fill(
+        &mut self,
+        name: &str,
+        declaration: &Declaration,
+        options: &mut Vec<(String, String)>,
+    ) -> Result<(), Error> {
+        if value_of(self.request.options, name).is_some() {
+            return Ok(());
+        }
+        let value = if let Some(terminal) = self.terminal()? {
+            let preset = value_of(options, name).map(str::to_string);
+            ask_input(name, declaration, terminal, preset.as_deref())?
+        } else if let Some(default) = declaration.default_value() {
+            (!declaration.warnings().is_empty()).then(|| default.to_string())
+        } else if declaration.reads_host() {
+            None
+        } else {
+            let description = declaration.description().unwrap_or_default();
+            let mut rows: Vec<(String, String)> = declaration
+                .allowed()
+                .iter()
+                .map(|value| (format!("--option {name}={value}"), String::new()))
+                .collect();
+            if rows.is_empty() {
+                rows.push((format!("--option {name}=<value>"), description.to_string()));
+            }
+            return Err(self.unanswered(declaration.description().unwrap_or(name), &rows));
+        };
+        if let Some(value) = value {
+            set(options, name, &value);
+        }
+        Ok(())
+    }
+
+    fn unanswered(&self, question: &str, rows: &[(String, String)]) -> Error {
+        Error::StarterUnanswered {
+            command: format!("box profile create {}", self.request.name),
+            question: question.to_string(),
+            flags: columns(rows),
+        }
+    }
+
+    /// Fill each of `declarations` that is new, has no value, and has one from a source.
+    fn detect_inputs(
+        &mut self,
+        layers: &[lang::Layer],
+        declarations: &Declarations,
+        options: &mut Vec<(String, String)>,
+    ) -> Result<(), Error> {
+        for (index, source) in self.starter.sources.iter().enumerate() {
+            let Some(name) = &source.input else {
+                continue;
+            };
+            let Some(declaration) = declarations.get(name) else {
+                continue;
+            };
+            if !applies(source, layers, self.request.lookup)
+                || self.known.contains_key(name)
+                || value_of(options, name).is_some()
+                || value_of(self.request.options, name).is_some()
+            {
+                continue;
+            }
+            let Some((value, mut line)) =
+                detect_input(source, name, declaration, &self.readings[index])
+                    .map_err(|reason| profile_error(self.request, reason))?
+            else {
+                continue;
+            };
+            if let Some(mut value) = value {
+                if self.review
+                    && let Some(terminal) = self.terminal()?
+                {
+                    if let Some(answer) = ask_input(name, declaration, terminal, Some(&value))? {
+                        value = answer;
+                    }
                     line.answer = Some(value.clone());
                 }
+                set(options, name, &value);
             }
-            set(&mut options, name, &value);
+            self.lines.push((index, line));
+        }
+        Ok(())
+    }
+
+    /// The one choice of `question` whose `detect` holds, with its source, if exactly one holds. A
+    /// source that gives a value which picks no choice, or more than one, adds a line that names
+    /// only its place.
+    fn detect_choice(&mut self, question: &Question) -> Option<(usize, usize)> {
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        let mut read: Vec<usize> = Vec::new();
+        for (index, choice) in question.choices.iter().enumerate() {
+            let Some(detect) = &choice.detect else {
+                continue;
+            };
+            let sources = &self.starter.sources;
+            let Some(source) = sources.iter().position(|source| source.id == detect.source) else {
+                continue;
+            };
+            let Some((value, _)) = &self.readings[source].value else {
+                continue;
+            };
+            if !read.contains(&source) {
+                read.push(source);
+            }
+            if detect.equals.contains(value) {
+                held.push((index, source));
+            }
+        }
+        if let [detected] = held.as_slice() {
+            return Some(*detected);
+        }
+        let why = match held.len() {
+            0 => "matches no choice",
+            _ => "matches more than one choice",
+        };
+        for source in read {
+            let (_, place) = self.readings[source].value.clone().unwrap_or_default();
+            self.report(source, None, format!("{place} {why}"));
+        }
+        None
+    }
+
+    fn report(&mut self, source: usize, answer: Option<String>, text: String) {
+        let label = self.starter.sources[source].label.clone();
+        let line = Line {
+            label,
+            answer,
+            text,
+        };
+        self.lines.push((source, line));
+    }
+
+    /// Refuse to take `choice` away when a custom pack of the profile brings its packs.
+    fn refuse_inherited(&self, choice: &Choice) -> Result<(), Error> {
+        let lookup = self.request.lookup;
+        for root in &self.extras {
+            let inherited = lang::imported(lookup, std::slice::from_ref(root))
+                .map_err(|reason| profile_error(self.request, reason))?;
+            for pack in &choice.packs {
+                if !stands_for(lookup, root, pack)
+                    && inherited.iter().any(|name| stands_for(lookup, name, pack))
+                {
+                    return Err(profile_error(
+                        self.request,
+                        format!(
+                            "{pack} comes from a custom pack; change that pack before changing \
+                             this answer"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        packs: Vec<String>,
+        mut options: Vec<(String, String)>,
+        layers: &[lang::Layer],
+    ) -> Answered {
+        for (name, value) in self.request.options {
+            set(&mut options, name, value);
+        }
+        for (index, source) in self.starter.sources.iter().enumerate() {
+            if applies(source, layers, self.request.lookup) {
+                for reason in std::mem::take(&mut self.readings[index].skipped) {
+                    self.report(index, None, reason);
+                }
+            }
+        }
+        self.lines.sort_by_key(|(source, _)| *source);
+        Answered {
+            packs,
+            options,
+            policy: self.starter.policy.clone(),
+            detected: self.lines.into_iter().map(|(_, line)| line).collect(),
         }
     }
-    let mut wanted: Vec<&str> = declarations
+}
+
+/// The saved `values` with those of each changed question replaced.
+fn edited_options(
+    starter: &Starter,
+    values: &BTreeMap<String, String>,
+    before: &[Option<usize>],
+    answers: &[Option<usize>],
+) -> Vec<(String, String)> {
+    let mut changed: Vec<&Choice> = Vec::new();
+    for (index, question) in starter.questions.iter().enumerate() {
+        if answers[index] != before[index] {
+            let choices = before[index].into_iter().chain(answers[index]);
+            changed.extend(choices.map(|choice| &question.choices[choice]));
+        }
+    }
+    let reset = |name: &str| changed.iter().any(|choice| choice.sets(name));
+    let mut options: Vec<(String, String)> = values
+        .iter()
+        .filter(|(name, _)| !reset(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    for (name, value) in starter.chosen(answers).flat_map(|choice| &choice.options) {
+        if reset(name) {
+            set(&mut options, name, value);
+        }
+    }
+    options
+}
+
+/// The inputs that a profile of `starter` sets: each one that nothing gives a value, each one that
+/// `ask` names, and each one with a warning.
+fn open_inputs<'a>(starter: &'a Starter, declarations: &'a Declarations) -> Vec<&'a str> {
+    let mut names: Vec<&str> = declarations
         .iter()
         .filter(|(_, declaration)| {
             declaration.default_value().is_none() && !declaration.reads_host()
@@ -1530,107 +1530,24 @@ pub(crate) fn answer(
         if declarations
             .get(name)
             .is_some_and(|declaration| !declaration.reads_host())
-            && !wanted.contains(&name.as_str())
         {
-            wanted.push(name);
+            add(&mut names, name.as_str());
         }
     }
-    for (name, declaration) in &declarations {
-        if !declaration.warnings().is_empty() && !wanted.contains(&name.as_str()) {
-            wanted.push(name);
+    for (name, declaration) in declarations {
+        if !declaration.warnings().is_empty() {
+            add(&mut names, name.as_str());
         }
     }
-    for name in saved_values.keys() {
-        if declarations
-            .get(name)
-            .is_some_and(|declaration| !declaration.reads_host())
-            && !wanted.contains(&name.as_str())
-            && !starter
-                .questions
-                .iter()
-                .flat_map(|question| &question.choices)
-                .any(|choice| choice.options.iter().any(|(option, _)| option == name))
-        {
-            wanted.push(name);
-        }
-    }
-    for name in wanted {
-        if saved.is_some()
-            && !flagged.contains(&name)
-            && let Some(terminal) = terminal.as_deref_mut()
-        {
-            let preset = options
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone());
-            if let Some(value) = ask_input(name, &declarations[name], terminal, preset.as_deref())?
-            {
-                set(&mut options, name, &value);
-            }
-            continue;
-        }
-        if has_value(name, &options) {
-            continue;
-        }
-        let declaration = &declarations[name];
-        if let Some(terminal) = terminal.as_deref_mut() {
-            refuse(&mut asked)?;
-            if let Some(value) = ask_input(name, declaration, terminal, None)? {
-                set(&mut options, name, &value);
-            }
-            continue;
-        }
-        if let Some(default) = declaration.default_value() {
-            if !declaration.warnings().is_empty() {
-                set(&mut options, name, default);
-            }
-            continue;
-        }
-        if declaration.reads_host() {
-            continue;
-        }
-        let allowed = declaration.allowed();
-        let rows: Vec<(String, String)> = if allowed.is_empty() {
-            vec![(
-                format!("--option {name}=<value>"),
-                declaration.description().unwrap_or_default().to_string(),
-            )]
-        } else {
-            allowed
-                .iter()
-                .map(|value| (format!("--option {name}={value}"), String::new()))
-                .collect()
-        };
-        return Err(Error::StarterUnanswered {
-            command,
-            question: declaration.description().unwrap_or(name).to_string(),
-            flags: columns(&rows),
-        });
-    }
-    for (name, value) in request.options {
-        set(&mut options, name, value);
-    }
-    for (index, reading) in readings.iter().enumerate() {
-        if !applies(&starter.sources[index]) {
-            continue;
-        }
-        for reason in &reading.skipped {
-            lines.push((
-                index,
-                Line {
-                    label: starter.sources[index].label.clone(),
-                    answer: None,
-                    text: reason.clone(),
-                },
-            ));
-        }
-    }
-    lines.sort_by_key(|(index, _)| *index);
-    Ok(Answered {
-        packs,
-        options,
-        policy: starter.policy.clone(),
-        detected: lines.into_iter().map(|(_, line)| line).collect(),
+    names
+}
+
+/// Whether one of `layers` is the pack that `source` is for.
+fn applies(source: &Source, layers: &[lang::Layer], lookup: &Lookup) -> bool {
+    source.pack.as_ref().is_none_or(|pack| {
+        layers
+            .iter()
+            .any(|layer| layer.shared && stands_for(lookup, &layer.name, pack))
     })
 }
 
@@ -1660,9 +1577,7 @@ fn read_sources(
     }
     let mut candidates = saved.map_or_else(|| starter.packs.clone(), crate::Profile::packs);
     for pack in starter
-        .questions
-        .iter()
-        .flat_map(|question| &question.choices)
+        .choices()
         .flat_map(|choice| &choice.packs)
         .map(|listed| in_place(request.lookup, extras, listed))
         .chain(extras)
@@ -1705,69 +1620,6 @@ fn read_sources(
         .iter()
         .map(|source| detect::read(source, request.host, &refusals))
         .collect())
-}
-
-/// The one choice of `question` whose `detect` holds, if exactly one holds. A source that gives a
-/// value which picks no choice, or more than one, adds a line that names only its place.
-fn detect_choice(
-    starter: &Starter,
-    question: &Question,
-    readings: &[Reading],
-    lines: &mut Vec<(usize, Line)>,
-) -> Option<usize> {
-    let source_of = |id: &str| starter.sources.iter().position(|source| source.id == id);
-    let mut held: Vec<(usize, usize)> = Vec::new();
-    let mut read: Vec<usize> = Vec::new();
-    for (index, choice) in question.choices.iter().enumerate() {
-        let Some(detect) = &choice.detect else {
-            continue;
-        };
-        let Some(source) = source_of(&detect.source) else {
-            continue;
-        };
-        let Some((value, _)) = &readings[source].value else {
-            continue;
-        };
-        if !read.contains(&source) {
-            read.push(source);
-        }
-        if detect.equals.contains(value) {
-            held.push((index, source));
-        }
-    }
-    if let [(choice, source)] = held.as_slice() {
-        let place = readings[*source]
-            .value
-            .as_ref()
-            .map(|(_, place)| place.clone())
-            .unwrap_or_default();
-        lines.push((
-            *source,
-            Line {
-                label: starter.sources[*source].label.clone(),
-                answer: Some(question.choices[*choice].label.clone()),
-                text: place,
-            },
-        ));
-        return Some(*choice);
-    }
-    let why = match held.len() {
-        0 => "matches no choice",
-        _ => "matches more than one choice",
-    };
-    for source in read {
-        if let Some((_, place)) = &readings[source].value {
-            lines.push((
-                source,
-                Line {
-                    label: starter.sources[source].label.clone(),
-                    answer: None,
-                    text: format!("{place} {why}"),
-                },
-            ));
-        }
-    }
-    None
 }
 
 /// The value `source` gives the input `name`, with its report line, or why the step stops. A
@@ -1844,11 +1696,7 @@ pub(crate) fn answer_warnings(
         }
         match terminal.as_deref_mut() {
             Some(terminal) => {
-                if options.is_empty() && request.exists {
-                    return Err(Error::Exists {
-                        path: request.path.to_path_buf(),
-                    });
-                }
+                request.refuse_existing()?;
                 if let Some(value) = ask_input(name, declaration, terminal, None)? {
                     set(&mut options, name, &value);
                 }
@@ -1868,6 +1716,18 @@ fn set(options: &mut Vec<(String, String)>, name: &str, value: &str) {
     match options.iter_mut().find(|(known, _)| known == name) {
         Some((_, old)) => *old = value.to_string(),
         None => options.push((name.to_string(), value.to_string())),
+    }
+}
+
+fn value_of<'a>(options: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let (_, value) = options.iter().find(|(known, _)| known == name)?;
+    Some(value)
+}
+
+/// Add `item` to `list`, once.
+fn add<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
     }
 }
 
@@ -1911,101 +1771,30 @@ pub(crate) fn columns(rows: &[(String, String)]) -> String {
         .join("\n")
 }
 
-/// One line from the operator, or `None` for Esc or Back.
-fn read_line(terminal: &mut Terminal<'_>) -> Result<Option<String>, Error> {
-    let _ = terminal.output.flush();
-    let mut line = String::new();
-    let read = terminal
-        .input
-        .read_line(&mut line)
-        .map_err(|source| io_error("read", Path::new("stdin"), source))?;
-    if read == 0 || line.contains(['\x03', '\x04']) {
-        return Err(Error::Interrupted);
-    }
-    let line = line.trim();
-    Ok((line != "\x1b" && !(terminal.can_go_back && line == "back")).then(|| line.to_string()))
-}
-
-/// Ask `question` until the operator picks a choice. The none choice is listed first. Enter
-/// answers `preset`, else the none choice.
+/// Ask `question`, with its none choice first; Enter answers `preset`, else the none choice.
 fn ask_question(
     question: &Question,
     terminal: &mut Terminal<'_>,
     preset: Option<usize>,
 ) -> Result<usize, Error> {
     let none = question.none_choice();
-    let order: Vec<usize> = none
-        .into_iter()
-        .chain((0..question.choices.len()).filter(|index| Some(*index) != none))
-        .collect();
-    let default = preset
-        .or(none)
-        .and_then(|choice| order.iter().position(|index| *index == choice));
-    terminal.question(&question.prompt);
-    if !terminal.choice_controls {
-        for (number, index) in order.iter().enumerate() {
-            let _ = writeln!(
-                terminal.output,
-                "  {}. {}",
-                number + 1,
-                question.choices[*index].label
-            );
-        }
-    }
-    let labels: Vec<&str> = order
+    let mut order: Vec<usize> = (0..question.choices.len()).collect();
+    order.sort_by_key(|index| Some(*index) != none);
+    let start = order
         .iter()
-        .map(|index| question.choices[*index].label.as_str())
+        .position(|index| Some(*index) == preset.or(none))
+        .map_or(Start::Unset, Start::Default);
+    let entries = order
+        .iter()
+        .map(|index| Entry::new(&question.choices[*index].label))
         .collect();
-    let number = loop {
-        let line = if terminal.choice_controls {
-            crate::prompt::choose(terminal, &labels, default)?
-        } else {
-            match default {
-                Some(default) => write!(terminal.output, "> [{}] ", default + 1),
-                None => write!(terminal.output, "> "),
-            }
-            .ok();
-            read_line(terminal)?
-        };
-        let Some(line) = line else {
-            return Err(Error::StarterAborted {
-                question: question.prompt.clone(),
-            });
-        };
-        if line.is_empty()
-            && let Some(default) = default
-        {
-            break default + 1;
-        }
-        match line.parse::<usize>() {
-            Ok(number) if (1..=order.len()).contains(&number) => break number,
-            _ => {
-                terminal.feedback(&format!("Type a number from 1 to {}.\n", order.len()));
-            }
-        }
-    };
-    terminal.accept(number.to_string());
-    Ok(order[number - 1])
+    let picked = terminal.choose(prompt::Question::new(&question.prompt), entries, start)?;
+    Ok(order[picked])
 }
 
-/// The values that the prompt for the input `name` lists: Bedrock's regions for `bedrock.region`,
-/// with a saved or detected `default` that is not one of them first, so Enter keeps it.
-fn suggestions<'a>(name: &str, allowed: &[String], default: Option<&'a str>) -> Vec<&'a str> {
-    if name != "bedrock.region" || !allowed.is_empty() {
-        return Vec::new();
-    }
-    let regions = crate::prompt::BEDROCK_REGIONS;
-    let mut listed: Vec<&'a str> = default
-        .filter(|default| !regions.contains(default))
-        .into_iter()
-        .collect();
-    listed.extend(regions.iter().copied());
-    listed
-}
-
-/// Ask for the input `name` until the answer is valid. Enter keeps the default, and returns
-/// `None`, so the profile does not repeat what a pack says. An input with a `warning` returns
-/// each answer, the default included, so the profile records it.
+/// Ask for the input `name`. Enter keeps the default, and returns `None`, so the profile does not
+/// repeat what a pack says. An input with a `warning` returns each answer, the default included, so
+/// the profile records it.
 fn ask_input(
     name: &str,
     declaration: &Declaration,
@@ -2013,126 +1802,60 @@ fn ask_input(
     preset: Option<&str>,
 ) -> Result<Option<String>, Error> {
     let default = preset.or(declaration.default_value());
-    let record = !declaration.warnings().is_empty();
-    let kept = |value: &str| record.then(|| value.to_string());
-    let allowed = declaration.allowed();
     let boolean = declaration.kind == "bool";
-    let label = |value: &str| match (boolean, value) {
-        (true, "true") => "Yes".to_string(),
-        (true, "false") => "No".to_string(),
-        _ => value.to_string(),
-    };
     let description = declaration.description().unwrap_or_default();
-    let heading = if description.is_empty() {
-        name.to_string()
-    } else if boolean {
-        description.trim_end_matches('.').to_string()
+    let title = match description.trim_end_matches('.') {
+        "" => name.to_string(),
+        description if boolean => description.to_string(),
+        description => format!("{description} ({name})"),
+    };
+    let warnings = declaration.warnings();
+    let question = prompt::Question::new(&title).with(
+        warnings
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(Paragraph::warning),
+    );
+    let check = |value: &str| {
+        if value.is_empty() {
+            return Err(format!("{name} has no default; type a value."));
+        }
+        lang::check_value(name, declaration, value)
+    };
+    let mut allowed = declaration.allowed();
+    allowed.retain(|value| check(value).is_ok());
+    let value = if allowed.is_empty() {
+        terminal.text(question, suggestions(name, default), default, &check)?
     } else {
-        format!("{} ({name})", description.trim_end_matches('.'))
+        let entries = allowed
+            .iter()
+            .map(|value| match (boolean, value.as_str()) {
+                (true, "true") => Entry::new("Yes").words(&["yes", "y", "true"]),
+                (true, _) => Entry::new("No").words(&["no", "n", "false"]),
+                (false, value) => Entry::new(value),
+            })
+            .collect();
+        let start = allowed
+            .iter()
+            .position(|value| Some(value.as_str()) == default)
+            .map_or(Start::Unset, Start::Default);
+        allowed.swap_remove(terminal.choose(question, entries, start)?)
     };
-    terminal.question(&heading);
-    if record && !terminal.choice_controls {
-        let _ = writeln!(terminal.output);
+    Ok((!warnings.is_empty() || Some(value.as_str()) != default).then_some(value))
+}
+
+/// The values that the prompt for the input `name` lists: Bedrock's regions for `bedrock.region`,
+/// with a saved or detected `default` that is not one of them first, so Enter keeps it.
+fn suggestions(name: &str, default: Option<&str>) -> Vec<String> {
+    if name != "bedrock.region" {
+        return Vec::new();
     }
-    for warning in declaration.warnings() {
-        for line in warning.lines() {
-            let marker = if terminal.choice_controls
-                && terminal.choice_color
-                && terminal.session.is_none()
-            {
-                "\x1b[33m!\x1b[0m"
-            } else {
-                "!"
-            };
-            terminal.detail(&format!("  {marker} {line}\n"));
-        }
-    }
-    if record {
-        terminal.detail("\n");
-    }
-    if !terminal.choice_controls {
-        for (number, value) in allowed.iter().enumerate() {
-            let _ = writeln!(terminal.output, "  {}. {}", number + 1, label(value));
-        }
-    }
-    let labels: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    let suggestions = suggestions(name, &allowed, default);
-    if terminal.choice_controls
-        && allowed.is_empty()
-        && let Some(default) = default
-        && !suggestions.contains(&default)
-    {
-        terminal.detail(&format!("  Default: {}\n\n", label(default)));
-    }
-    let answer = loop {
-        let line = if terminal.choice_controls && !allowed.is_empty() {
-            let selected =
-                default.and_then(|default| allowed.iter().position(|value| value == default));
-            if boolean {
-                crate::prompt::choose(terminal, &["Yes", "No"], selected)?
-            } else {
-                crate::prompt::choose(terminal, &labels, selected)?
-            }
-        } else if terminal.choice_controls && !suggestions.is_empty() {
-            let selected =
-                default.and_then(|default| suggestions.iter().position(|value| *value == default));
-            crate::prompt::suggest(terminal, &suggestions, selected)?
-        } else if terminal.choice_controls {
-            crate::prompt::text(terminal)?
-        } else {
-            match default {
-                Some(default) => {
-                    let _ = write!(terminal.output, "> [{}] ", label(default));
-                }
-                None => {
-                    let _ = write!(terminal.output, "> ");
-                }
-            }
-            read_line(terminal)?
-        };
-        let Some(line) = line else {
-            return Err(Error::StarterAborted {
-                question: heading.clone(),
-            });
-        };
-        if line.is_empty() {
-            if let Some(default) = default {
-                break kept(default);
-            }
-            terminal.feedback(&format!("{name} has no default; type a value.\n"));
-            continue;
-        }
-        let line = if boolean {
-            match line.to_ascii_lowercase().as_str() {
-                "yes" | "y" => "true".to_string(),
-                "no" | "n" => "false".to_string(),
-                _ => line,
-            }
-        } else {
-            line
-        };
-        let value = match line.parse::<usize>() {
-            Ok(number) if !allowed.is_empty() && (1..=allowed.len()).contains(&number) => {
-                allowed[number - 1].clone()
-            }
-            _ => line,
-        };
-        match lang::check_value(name, declaration, &value) {
-            Ok(()) if Some(value.as_str()) == default => break kept(&value),
-            Ok(()) => break Some(value),
-            Err(reason) => {
-                terminal.feedback(&format!("{reason}\n"));
-            }
-        }
-    };
-    let value = answer.as_deref().or(default).unwrap_or_default();
-    let saved = allowed
-        .iter()
-        .position(|allowed| allowed == value)
-        .map(|index| (index + 1).to_string())
-        .unwrap_or_else(|| answer.clone().unwrap_or_default());
-    terminal.accept(saved);
-    Ok(answer)
+    default
+        .filter(|default| !BEDROCK_REGIONS.contains(default))
+        .into_iter()
+        .chain(BEDROCK_REGIONS.iter().copied())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

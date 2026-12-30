@@ -5988,12 +5988,10 @@ mod on_the_host {
             "{}",
             created.summary(false)
         );
+        let page = crate::test_support::saved_page(&created);
         assert!(
-            created
-                .guided_summary(false)
-                .contains("Claude Code is not on this host. Install it before running."),
-            "{}",
-            created.guided_summary(false)
+            page.contains("Claude Code is not on this host. Install it before running."),
+            "{page}"
         );
     }
 

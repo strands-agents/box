@@ -20,7 +20,7 @@ pack that Box ships. A name with another scope, such as `@acme/tools`, is a pack
 | Key | Where | What it does |
 | --- | --- | --- |
 | `name` | `[starter]` | Required. The starter's name, which is its folder name in `~/.strands/box/starters/`, or `@<scope>/<folder>` for a starter in a [collection](files.md#collections)'s `starters/` folder, such as `@acme/claude` for `~/.strands/box/external/acme/starters/claude/`. |
-| `label` | `[starter]` | Required. What the agent menu, `box profile list`, and the hint for a missing profile show. |
+| `label` | `[starter]` | Required. What the agent menu, `box profile list`, and the hint for a missing profile show. It is one line: `box` puts a space for each control character in it. |
 | `packs` | `[starter]` | Required. The packs every profile starts with, as a list of pack names. Each must exist. A starter can add a tool pack here, but it can't leave out a default tool pack: `--tools` picks the tools. |
 | `options` | `[starter]` | The settings every profile starts with: a table of input names and values (a string, a number, or `true` or `false`). `box profile create` refuses a name that no pack in the profile declares, and `--option` replaces a value. |
 | `ask` | `[starter]` | Inputs to ask for even though they have a `default`, as `<namespace>.<key>` names. An entry that no chosen pack declares is skipped. |
@@ -74,7 +74,7 @@ project = "write"
 | Key | What it does |
 | --- | --- |
 | `name` | Required. The folder's name, such as `team` for `~/.strands/box/policies/team/`. A shipped policy's is `@box/<name>`, and one in a [collection](files.md#collections)'s `policies/` folder is `@<scope>/<folder>`, such as `@acme/team` for `~/.strands/box/external/acme/policies/team/`. |
-| `label` | Required. What the policy menu and the `box profile create` report show. |
+| `label` | Required. What the policy menu and the `box profile create` report show. It is one line: `box` puts a space for each control character in it. |
 | `description` | Required. What the policy menu shows beside the label. |
 | `project` | The [`[project] access`](profiles-reference.md#project-access) that a profile made from this policy gets: `"write"`, `"read"`, or `"none"`. Without it, the profile gets no `[project]` table, so the agent can't reach your project until you add one. |
 

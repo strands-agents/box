@@ -16,7 +16,7 @@ fn line_menus_distinguish_escape_from_closed_input_and_interrupts() {
     for keys in [b"".as_slice(), b"\x03\n", b"\x04\n", b"\x1b\n"] {
         let mut input = keys;
         let mut output = Vec::new();
-        let mut terminal = crate::starter::Terminal::new(&mut input, &mut output);
+        let mut terminal = crate::Terminal::new(&mut input, &mut output);
         let result = terminal.menu("Profiles", "box profile --help", &["Create"]);
         if keys == b"\x1b\n" {
             assert!(matches!(result, Err(Error::StarterAborted { .. })));
@@ -679,9 +679,8 @@ fn flat(text: &str) -> String {
 /// The notes under "Before running" in the saved-profile summary of `created`, as `flat` text.
 fn before_running(created: &crate::CreatedProfile) -> String {
     flat(
-        created
-            .guided_summary(false)
-            .split_once("BEFORE RUNNING\n")
+        crate::test_support::saved_page(created)
+            .split_once("BEFORE RUNNING\n\n")
             .expect("the steps before running")
             .1
             .split_once("\n\n")
@@ -1807,7 +1806,7 @@ fn guided_edits_keep_custom_profile_content_and_refuse_stale_saves() {
     );
     let (edited, output) = edit(host.profile().edit("work").unwrap(), "\n\n\n2\n\n\n");
     assert!(output.contains("> [us-west-2]"), "{output}");
-    assert!(output.contains("> [Yes]"), "{output}");
+    assert!(output.contains("  2. No\n> [1]"), "{output}");
     assert_eq!(
         std::fs::read_to_string(original.path()).unwrap(),
         text,
@@ -1969,7 +1968,10 @@ fn a_picked_starter_keeps_a_custom_name_and_a_taken_name_asks_for_another() {
         profile
             .policy("open")
             .tools(Vec::<String>::new())
-            .pick_starter(&mut crate::Terminal::new(&mut input, &mut output))
+            .pick_starter(
+                &mut crate::Terminal::new(&mut input, &mut output),
+                &mut Default::default(),
+            )
             .and_then(|profile| profile.answer(None))
             .and_then(crate::NewProfile::create)
             .expect("created")
@@ -2004,7 +2006,10 @@ fn a_picked_starter_keeps_a_custom_name_and_a_taken_name_asks_for_another() {
         .profile()
         .policy("scoped")
         .tools(["git"])
-        .pick_starter(&mut crate::Terminal::new(&mut input, &mut output))
+        .pick_starter(
+            &mut crate::Terminal::new(&mut input, &mut output),
+            &mut Default::default(),
+        )
         .unwrap()
         .answer(None)
         .unwrap()

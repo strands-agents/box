@@ -214,8 +214,9 @@ For a new profile, the step resolves each `--with` entry as a starter first, thr
    and that has no value, and for each input of any merged pack that has a `warning` and no value.
    It skips an `ask` entry that no merged pack declares, or that names an
    input with `from`. The prompt shows
-   `<description> (<name>)`, then each `warning` as `Warning: <text>`, then `values` as a numbered list, then the `default` in brackets. `check_value` checks the answer. On a
-   bad answer, the step asks again. Enter on the default writes nothing, so a profile from a terminal
+   `<description> (<name>)`, or only the description of a `bool` input, then each line of a `warning`
+   after `!`, then `values` as a numbered list with the `default` marked. `check_value` checks the
+   answer. On a bad answer, the step asks again. Enter on the default writes nothing, so a profile from a terminal
    and a profile from a script hold the same options, and the profile gets a later change to the
    pack's default ([decisions](decisions.md#base-is-reserved)). An input with a `warning` is the
    exception: the step writes each answer, the default included, so a later change to the pack's
@@ -223,6 +224,33 @@ For a new profile, the step resolves each `--with` entry as a starter first, thr
 
 An option never answers a question. An `--option` for a key in the `options` of a chosen choice
 replaces that value, and the step does not check that the two agree.
+
+### Ask at a terminal
+
+`prompt::Terminal` asks each question of `box`. The caller gives the text and the entries, and gets
+a typed answer: the index of an entry, a name, or a text that the caller's check accepts.
+
+- On a terminal that can draw, `Prompt::press` changes the question for each key, and
+  `Prompt::frame` gives its rows for the size of the terminal. A short terminal gives up blank rows
+  before it hides an entry, and the text above the list scrolls.
+- With `TERM=dumb`, the terminal prints the entries with their numbers and reads a line.
+- A question that deletes something starts at `Start::Safe`. Its answer counts once, and a text that
+  names no entry keeps everything.
+
+In a question, `prompt::plain` replaces each control character of a label from a pack, a profile
+name, or a value from the host before the terminal gets it. So no such text can move the cursor or
+clear the screen.
+
+`box` replaces the control characters in the label of a starter or a policy starter when it reads
+the file. So the label is one line in `box profile list`, in the create report, and in the comment
+of a saved `policy.dw` too.
+
+`NewProfile::guided` shows the questions as one view with sections. Its setup is a plain function
+that asks its questions in order and holds no way back. When the operator goes to an earlier
+question, the setup runs again. `Guide` gives the answers before that question without a prompt, and
+from there each question starts with its earlier answer chosen. When an answer changes and a later
+question changes with it, that question starts with no answer. `Kept` holds what a second pass does
+not read again: the saved profile, and what the host's sources gave.
 
 ### Without a terminal
 
@@ -430,8 +458,11 @@ the profiles.
   for it, and a choice and `--option` each replace a `[starter] options` value.
 - Without a terminal: a default fills an `ask` input, and each unanswered case returns
   `StarterUnanswered` with a `--with` line for each choice, or the `--option` of the input.
-- The prompts read from `&mut impl BufRead` and write to `&mut impl Write`, as the `box profile clean`
-  confirmation does, so a test drives them with a byte string.
+- The prompts read from a `BufRead` and write to a `Write`, so a test drives them with a byte string:
+  `Terminal::new` reads lines, and `Terminal::scripted` reads keys on a screen of a given size.
+- Going back: the next pass asks from the wanted question on, a changed answer asks the questions
+  that depend on it, and **Review or change settings** asks the setup again.
+- A frame fits each terminal size, and exactly one row shows what Enter takes.
 - Shipped starters: for each entry in `resources/config.toml`, the test reads its file in
   `resources/starters/`, walks each path through its
   questions, gives each input with no default through `--option`, and checks that

@@ -606,12 +606,13 @@ fn print_diagnostic(error: &clap::Error, examples: Option<&str>) {
         let _ = error.print();
         return;
     }
-    let _ = write!(std::io::stderr(), "{}", diagnostic(error, examples));
+    let text = diagnostic(error, examples, colored(&std::io::stderr()));
+    let _ = write!(std::io::stderr(), "box: {text}");
 }
 
-fn diagnostic(error: &clap::Error, examples: Option<&str>) -> String {
+fn diagnostic(error: &clap::Error, examples: Option<&str>, color: bool) -> String {
     let rendered = error.render();
-    let text = if colored(&std::io::stderr()) {
+    let text = if color {
         rendered.ansi().to_string()
     } else {
         rendered.to_string()
@@ -622,7 +623,7 @@ fn diagnostic(error: &clap::Error, examples: Option<&str>) -> String {
             text.contains("Usage:")
                 && error.kind() != clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         });
-    let text = match examples {
+    match examples {
         Some(examples) => {
             let examples = Report::new(false, false).wrap(examples.trim_end(), 0);
             match text.find("\nFor more information") {
@@ -631,8 +632,7 @@ fn diagnostic(error: &clap::Error, examples: Option<&str>) -> String {
             }
         }
         None => text,
-    };
-    format!("box: {text}")
+    }
 }
 
 fn telemetry(choice: Option<bool>) -> Result<(), Error> {
@@ -1041,9 +1041,11 @@ fn choose_profile(box_id: Option<&str>, context: &mut clap::Command) -> Result<S
         if box_id.is_none() {
             choices.push("Create a new profile");
         }
-        let picked = Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
-            .with_content(String::new())
-            .menu("Run or create a profile", "box run --help", &choices);
+        let picked = Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr()).menu(
+            "Run or create a profile",
+            "box run --help",
+            &choices,
+        );
         let picked = match picked {
             Err(Error::StarterAborted { .. }) => return Err(Error::ExitRequested),
             result => result?,
@@ -1054,40 +1056,25 @@ fn choose_profile(box_id: Option<&str>, context: &mut clap::Command) -> Result<S
         panel.clear()?;
         match save_profile(NewProfile::from_host(), false, true, true) {
             Err(Error::StarterAborted { .. }) => continue,
-            Err(error) => menu_result(Err(error), context, Vec::new())?,
+            Err(error) => menu_result(Err(error), context)?,
             Ok(created) => return Ok(created.name().to_string()),
         }
     }
 }
 
-fn menu_error(error: Error, context: &mut clap::Command, report: &mut Vec<u8>) {
-    let examples = context.get_after_help().map(ToString::to_string);
-    let message = Report::new(false, false).wrap(&error.to_string(), "box: error: ".len());
-    let _ = write!(
-        report,
-        "{}",
-        diagnostic(
-            &context.error(clap::error::ErrorKind::ValueValidation, message),
-            examples.as_deref(),
-        )
-    );
-}
-
-fn menu_result(
-    result: Result<(), Error>,
-    context: &mut clap::Command,
-    mut report: Vec<u8>,
-) -> Result<(), Error> {
-    match result {
+/// Go back to the menu after a cancel, and after an error that the operator read.
+fn menu_result(result: Result<(), Error>, context: &mut clap::Command) -> Result<(), Error> {
+    let error = match result {
+        Ok(()) | Err(Error::StarterAborted { .. } | Error::Kept) => return Ok(()),
         Err(error @ (Error::Interrupted | Error::ExitRequested)) => return Err(error),
-        Err(Error::StarterAborted { .. } | Error::Kept) => return Ok(()),
-        Err(error) => menu_error(error, context, &mut report),
-        Ok(()) => {}
-    }
+        Err(error) => error,
+    };
+    let examples = context.get_after_help().map(ToString::to_string);
+    let error = context.error(clap::error::ErrorKind::ValueValidation, error);
+    let report = diagnostic(&error, examples.as_deref(), false);
     let result = Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
         .with_back()
-        .with_content(String::from_utf8_lossy(&report).into_owned())
-        .pick_choice("Back or exit", &["Back", "Exit"]);
+        .report(&report, &["Back", "Exit"]);
     match result {
         Ok(0) | Err(Error::StarterAborted { .. }) => Ok(()),
         Ok(_) => Err(Error::ExitRequested),
@@ -1167,7 +1154,7 @@ fn edit_profile(name: &str, context: &mut clap::Command) -> Result<Option<Create
     {
         Ok(created) => Ok(Some(created)),
         Err(error) => {
-            menu_result(Err(error), context, Vec::new())?;
+            menu_result(Err(error), context)?;
             Ok(None)
         }
     }
@@ -1180,9 +1167,11 @@ fn saved_profile_menu(
 ) -> Result<Option<String>, Error> {
     loop {
         panel.clear()?;
-        let action = Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
-            .with_content(created.guided_summary(colored(&std::io::stderr())))
-            .pick_choice("Profile actions", &["Run", "Edit", "Exit"]);
+        // The lock on stdin ends with the statement: an edit takes it again.
+        let action = created.saved(
+            &mut Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr()),
+            &["Run", "Edit", "Exit"],
+        );
         match action {
             Ok(0) => return Ok(Some(created.name().to_string())),
             Ok(1) => {
@@ -1287,7 +1276,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
     for entry in listed {
         let (name_style, status, detail) = match entry.profile {
             Ok(profile) => {
-                let packs = profile.packs().join(", ");
+                let packs = Report::plain(&profile.packs().join(", "));
                 let detail = if guided {
                     format!("Packs  {}", report.wrap(&packs, 11))
                 } else {
@@ -1305,6 +1294,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
                 if guided {
                     report.wrap(&error.to_string(), 4)
                 } else {
+                    let error = Report::plain(&error.to_string());
                     format!("{} {error}", styled(color, "31", "! invalid:"))
                 },
             ),
@@ -1323,6 +1313,7 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
     let starters = match Launcher::from_host().starters() {
         Ok(starters) => starters,
         Err(error) => {
+            let error = Report::plain(&error.to_string());
             let _ = writeln!(output, "\nStarters: invalid: {error}");
             return Ok(());
         }
@@ -1339,20 +1330,21 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
             .max()
             .unwrap_or_default();
         for starter in starters {
+            let name = format!("{:<width$}", Report::plain(&starter.name));
             match starter.label {
                 Ok(description) => {
                     let _ = writeln!(
                         output,
                         "  {}  {description}",
-                        styled(color, Report::ACCENT, &format!("{:<width$}", starter.name))
+                        styled(color, Report::ACCENT, &name)
                     );
                 }
                 Err(reason) => {
                     let _ = writeln!(
                         output,
-                        "  {:<width$}  {} {reason}",
-                        starter.name,
-                        styled(color, "31", "! invalid:")
+                        "  {name}  {} {}",
+                        styled(color, "31", "! invalid:"),
+                        Report::plain(&reason)
                     );
                 }
             }

@@ -801,3 +801,13 @@ mod shared {
     any(target_os = "macos", target_os = "linux")
 ))]
 pub use shared::*;
+
+/// The page that says what was saved, as a terminal without keys prints it.
+pub fn saved_page(created: &crate::CreatedProfile) -> String {
+    let (mut input, mut output) = ("\n".as_bytes(), Vec::new());
+    let mut terminal = crate::Terminal::new(&mut input, &mut output);
+    created
+        .saved(&mut terminal, &["Run"])
+        .expect("the first action");
+    String::from_utf8(output).expect("text")
+}

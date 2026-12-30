@@ -4,7 +4,8 @@ pub(crate) use std::path::{Path, PathBuf};
 
 pub(crate) use strands_box_cli::test_support::{
     Trees, box_toml, brew_program, copy_tree, macos_cargo, no_agent, operator_pack, pack,
-    profiles_root, resolution, resources, run_folder, script_with, strings, text, tool, trial,
+    profiles_root, resolution, resources, run_folder, saved_page, script_with, strings, text, tool,
+    trial,
 };
 pub(crate) use strands_box_cli::{Error, FakeHost, Terminal, Trial, Trialed};
 pub(crate) use strands_box_cli_profile::fixtures::{binary, executable, script, write};

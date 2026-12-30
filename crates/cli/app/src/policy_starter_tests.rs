@@ -416,7 +416,7 @@ fn at_a_terminal_enter_picks_the_default_and_a_number_picks_its_policy() {
         },
     )
     .expect_err("end of input");
-    assert!(matches!(error, Error::StarterAborted { .. }), "{error}");
+    assert!(matches!(error, Error::Interrupted), "{error}");
 }
 
 #[test]

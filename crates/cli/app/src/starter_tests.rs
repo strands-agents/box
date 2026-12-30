@@ -163,16 +163,16 @@ impl Fixture {
         let mut input = call.input.as_bytes();
         let mut output = Vec::new();
         let mut terminal = Terminal::new(&mut input, &mut output);
-        if call.review_settings {
-            let mut session = crate::prompt::Session::default();
-            session.edit_setup();
-            terminal.session = Some(session);
-        }
+        let mut kept = Kept {
+            review: call.review_settings,
+            ..Kept::default()
+        };
         let answered = answer(
             &starter,
             &request,
             call.interactive.then_some(&mut terminal),
             call.saved,
+            &mut kept,
         )?;
         Ok((answered, String::from_utf8(output).expect("text")))
     }
@@ -1096,6 +1096,24 @@ fn at_a_terminal_each_question_and_input_is_asked_until_the_answer_is_valid() {
 }
 
 #[test]
+fn a_list_of_values_leaves_out_what_the_pattern_refuses() {
+    let fixture = Fixture::new();
+    fixture.agent(
+        "[inputs.agent.mode]\nvalues = [\"fast\", \"slow\", \"safe\"]\npattern = \"s.*\"\n\n\
+         [starter]\nlabel = \"The agent\"\nask = [\"agent.mode\"]\n",
+    );
+    let (answered, output) = fixture
+        .answer(Call {
+            interactive: true,
+            input: "2\n",
+            ..Call::default()
+        })
+        .expect("answered");
+    assert_eq!(output, "agent.mode\n  1. slow\n  2. safe\n> ");
+    assert_eq!(option(&answered, "agent.mode"), Some("safe"));
+}
+
+#[test]
 fn an_input_with_a_warning_shows_it_before_the_answer() {
     let fixture = Fixture::new();
     fixture.agent(
@@ -1114,7 +1132,7 @@ fn an_input_with_a_warning_shows_it_before_the_answer() {
     assert_eq!(
         output,
         "Import host servers\n\n  ! Each server runs in the box.\n\n  1. Yes\n  \
-         2. No\n> [No] "
+         2. No\n> [2] "
     );
     assert_eq!(
         answered,
@@ -1884,10 +1902,10 @@ fn switching_agents_reads_the_selected_agents_settings() {
     let mut host = Host::current();
     host.set_home(fixture.root.join("home"));
     host.variables = Some(Vec::new());
-    let mut input = "\n\n\n".as_bytes();
+    let mut input = "\n\n\n\n\n\n".as_bytes();
     let mut output = Vec::new();
     let mut terminal = Terminal::new(&mut input, &mut output);
-    terminal.session = Some(crate::prompt::Session::default());
+    let mut kept = Kept::default();
     let request = Request {
         name: "mine",
         with: &[],
@@ -1900,9 +1918,17 @@ fn switching_agents_reads_the_selected_agents_settings() {
         host: &host,
         workspace: &fixture.root.join("project"),
     };
-    for (pack, region) in [("@box/agent", "west-2"), ("@box/other", "east-1")] {
+    for (pack, folder, region) in [
+        ("@box/agent", ".agent", "west-2"),
+        ("@box/other", ".other", "east-1"),
+    ] {
         let starter = Starter::load(pack, &fixture.lookup).unwrap();
-        let answered = answer(&starter, &request, Some(&mut terminal), None).unwrap();
+        let answered = answer(&starter, &request, Some(&mut terminal), None, &mut kept).unwrap();
+        assert_eq!(option(&answered, "cloud.region"), Some(region));
+        // a later pass keeps what the first one read
+        let settings = fixture.root.join("home").join(folder).join("settings.json");
+        crate::test_support::write(&settings, "{}");
+        let answered = answer(&starter, &request, Some(&mut terminal), None, &mut kept).unwrap();
         assert_eq!(option(&answered, "cloud.region"), Some(region));
     }
 }
@@ -2948,15 +2974,10 @@ fn a_remove_that_an_earlier_layer_already_made_changes_nothing() {
 
 #[test]
 fn the_region_list_puts_an_unlisted_saved_region_first_so_enter_keeps_it() {
-    let listed = suggestions("bedrock.region", &[], Some("us-west-9"));
+    let listed = suggestions("bedrock.region", Some("us-west-9"));
     assert_eq!(listed[0], "us-west-9");
-    assert_eq!(listed.len(), crate::prompt::BEDROCK_REGIONS.len() + 1);
-    let listed = suggestions("bedrock.region", &[], Some("us-east-1"));
-    assert_eq!(
-        listed,
-        crate::prompt::BEDROCK_REGIONS,
-        "a listed region is not repeated"
-    );
-    assert!(suggestions("cloud.region", &[], Some("us-east-1")).is_empty());
-    assert!(suggestions("bedrock.region", &["us-east-1".to_string()], None).is_empty());
+    assert_eq!(listed[1..], *BEDROCK_REGIONS);
+    let listed = suggestions("bedrock.region", Some("us-east-1"));
+    assert_eq!(listed, BEDROCK_REGIONS, "a listed region is not repeated");
+    assert!(suggestions("cloud.region", Some("us-east-1")).is_empty());
 }

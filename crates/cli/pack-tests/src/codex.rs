@@ -1158,8 +1158,7 @@ fn an_npm_launcher_without_its_platform_package_is_passed_over_once_at_create() 
         .search_path(search_path)
         .create()
         .expect("a profile with no program on the host");
-    let guided = created
-        .guided_summary(false)
+    let guided = saved_page(&created)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
