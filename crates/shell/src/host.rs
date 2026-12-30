@@ -223,7 +223,7 @@ fn c_name(name: &std::ffi::OsStr) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host path contains a NUL byte"))
 }
 
-/// Pin `path` by the parent reached from `root` one component at a time, with no symlink followed.
+/// Pin `path` by its parent, reached from `root` with no symlink followed.
 fn pinned_identity(
     path: PathBuf,
     parent: PathBuf,
@@ -275,11 +275,22 @@ fn pinned_identity(
     Some(HostIdentity::Unavailable { path })
 }
 
-/// Open `directory` from `root` one component at a time, refusing a symlink at every component.
+/// Open `directory`, at or below `root`, refusing a symlink at every component.
 fn open_beneath(root: &Path, directory: &Path) -> io::Result<File> {
     let relative = directory
         .strip_prefix(root)
         .map_err(|_| stale_resolution())?;
+    // far cheaper than an open for each component; follows `..`, so plain names only
+    #[cfg(target_os = "macos")]
+    if relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+            .open(directory);
+    }
     let mut current = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -991,6 +1002,31 @@ mod tests {
         };
         assert!(opened_parent(&parent.join("g"), &forged).is_err());
         assert!(!outside.join("b/g").exists());
+    }
+
+    #[test]
+    fn a_folder_opens_only_by_plain_names() {
+        let fixture = fixture();
+        let open = |path: &str| open_beneath(&fixture.canonical, &fixture.canonical.join(path));
+        assert!(open("sub").is_ok());
+        for refused in ["sub/../sub", "real.txt"] {
+            assert!(open(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_opens_below_one_that_can_be_searched_and_not_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = fixture();
+        let middle = fixture.canonical.join("sub");
+        std::fs::create_dir(middle.join("deep")).expect("folder");
+        let mode = |bits| std::fs::set_permissions(&middle, std::fs::Permissions::from_mode(bits));
+        mode(0o311).expect("search only");
+        let opened = open_beneath(&fixture.canonical, &middle.join("deep"));
+        mode(0o755).expect("restored");
+        assert!(opened.is_ok(), "{opened:?}");
     }
 
     #[test]

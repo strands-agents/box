@@ -2126,10 +2126,10 @@ admission window cannot divert it, which
 pins. The token is taken on the path with every symbolic link followed, and Box refuses it when the
 identity it pins is not that path, which
 `a_pin_whose_host_identity_is_not_the_spelling_is_unavailable` pins. The pin and the effect both
-reach the parent directory from the bind root one component at a time, refusing a symbolic link at
-every component, which `a_symlinked_ancestor_is_neither_pinned_nor_opened` pins. Listing, metadata,
-`cd`, `readlink`, and `glob` still act on the path again after the check. A swap there can reveal
-names and metadata, and the check does not refuse a swap of two real directories.
+open the parent directory and refuse a symbolic link at every component below the bind root, which
+`a_symlinked_ancestor_is_neither_pinned_nor_opened` pins. Listing, metadata, `cd`, `readlink`, and
+`glob` still act on the path again after the check. A swap there can reveal names and metadata, and
+the check does not refuse a swap of two real directories.
 
 <a id="host-backed-effects-refuse-what-a-write-cannot-produce"></a>
 ### On a shared inode, a host-backed effect is stricter than a write
