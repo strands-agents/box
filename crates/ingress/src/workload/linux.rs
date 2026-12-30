@@ -148,11 +148,14 @@ fn receive_tagged(channel: &UnixStream) -> Result<(u8, Option<OwnedFd>), Connect
     message.msg_control = control_buffer.as_mut_ptr().cast();
     message.msg_controllen = std::mem::size_of_val(&control_buffer) as _;
 
-    // SAFETY: every pointer in `message` refers to a local that outlives the call.
-    let received =
-        unsafe { libc::recvmsg(channel.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if received <= 0 {
-        return Err(ConnectError::Fatal);
+    loop {
+        // SAFETY: every pointer in `message` refers to a local that outlives the call.
+        match unsafe { libc::recvmsg(channel.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) } {
+            1.. => break,
+            // a stop and `SIGCONT` interrupt a receive with a timeout, also with no handler
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return Err(ConnectError::Fatal),
+        }
     }
 
     // SAFETY: reading back the control message the kernel just wrote.
