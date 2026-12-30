@@ -58,7 +58,7 @@ agent, from `~/.strands/box/packs/team-agent/pack.toml`:
 [pack]
 name = "team-agent"
 version = 1              # raise it when the pack changes
-kind = "agent"           # a profile that uses it names one model provider and no other agent
+kind = "agent"           # a profile that uses it names no other agent
 extend = ["@box/base"]   # the settings and tools that every shipped agent pack uses
 
 [requires]

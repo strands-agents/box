@@ -91,7 +91,10 @@ such as `@box/bedrock` to `@box/anthropic`, and set the agent pack's provider op
 as `claude.host = "anthropic"`. Keep one agent pack and one provider pack in the list. Then export
 the provider's key in the shell where you run `box run`. `box profile show --full` names the
 variable in the provider's route. Some agents, such as Kiro CLI, sign in on their own and use no
-provider pack.
+provider pack. An agent that finds each provider by its key, such as OpenCode, can take several
+provider packs, each with its route
+[`optional`](profiles-reference.md#routes-and-other-hosts), and each `box run` brings in each one
+whose key the shell holds.
 
 ### Turn off the agent's permission prompts
 

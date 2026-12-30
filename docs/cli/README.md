@@ -95,6 +95,7 @@ fixes keeps them in a README, linked here.
 - `@box/anthropic`: the Anthropic API
 - [`@box/claude-subscription`](../../resources/packs/claude-subscription/README.md): a claude.ai subscription, for Claude Code
 - `@box/openai`: the OpenAI API, for Codex
+- [`@box/model-providers`](../../resources/packs/model-providers/README.md): about 300 more providers, such as OpenRouter and Groq, for an agent that finds each one by its key
 
 **Tools**
 
