@@ -15008,7 +15008,8 @@ fn an_agent_starts_the_tools_that_its_pack_names_when_the_host_has_them() {
         ("/a:/b", format!("/a:/b:{folder}")),
         (&*format!("{folder}:/b"), format!("{folder}:/b")),
     ] {
-        pack("\"rt\"", path);
+        // Two packs can name one tool.
+        pack("\"rt\", \"rt\"", path);
         let resolved = detected(&scene, text).expect("a profile");
         assert_eq!(resolved.tools.agent_starts, [("rt".to_string(), true)]);
         let agent = resolved.agent;

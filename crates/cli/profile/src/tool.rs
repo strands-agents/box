@@ -743,9 +743,10 @@ pub(crate) fn let_the_agent_start(resolved: &mut Resolved, tools: &mut Tools, ho
         .filter_map(|tool| tool.command.first())
         .map(|program| crate::host::resolved(Path::new(program)))
         .collect();
-    for found in named
+    for found in tools
+        .found
         .iter()
-        .filter_map(|name| tools.found.iter().find(|found| &found.name == name))
+        .filter(|found| named.contains(&found.name))
     {
         let opened = !governed.contains(&found.identity);
         tools.agent_starts.push((found.name.clone(), opened));
