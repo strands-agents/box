@@ -155,11 +155,7 @@ impl OutputState {
             },
             Sequence::String => match byte {
                 0x07 | 0x18 | 0x1a | 0x1b => {
-                    // A title, a link and a notification
-                    if !matches!(
-                        self.parameters[..],
-                        [b']', b'0' | b'1' | b'2' | b'8' | b'9', b';', ..]
-                    ) {
+                    if !self.only_sets() {
                         self.ask();
                     }
                     if byte == 0x1b {
@@ -179,6 +175,9 @@ impl OutputState {
     fn parameter(&mut self, byte: u8) {
         if self.parameters.len() < 64 {
             self.parameters.push(byte);
+        } else if byte == b'?' {
+            // The mark of a question, however long the sequence is
+            self.parameters[63] = byte;
         }
     }
 
@@ -205,9 +204,31 @@ impl OutputState {
             [.., b' '] => action == b'q',
             plain => {
                 plain.iter().all(|byte| (b'0'..=b';').contains(byte))
-                    && !matches!(action, b'c' | b'n' | b't' | b'x')
+                    && match action {
+                        // The reports among the window operations, which also save and restore the title
+                        b't' => !plain
+                            .split(|byte| !byte.is_ascii_digit())
+                            .next()
+                            .and_then(|digits| std::str::from_utf8(digits).ok()?.parse().ok())
+                            .is_some_and(|operation: u32| (11..=21).contains(&operation)),
+                        _ => !matches!(action, b'c' | b'n' | b'x'),
+                    }
             }
         }
+    }
+
+    /// Whether no terminal answers the string that ends here: an operating system command without a
+    /// question mark, or a title, a link or a notification, whose text can have one.
+    fn only_sets(&self) -> bool {
+        let Some(command) = self.parameters.strip_prefix(b"]") else {
+            return false;
+        };
+        matches!(command, [b'0' | b'1' | b'2' | b'8' | b'9', b';', ..])
+            || !command.contains(&b'?')
+                // iTerm2's reports, xterm's allowed commands, and kitty's clipboard
+                && ![b"1337;Report".as_slice(), b"60", b"61", b"5522"]
+                    .iter()
+                    .any(|question| command.starts_with(question))
     }
 
     fn csi(&mut self, action: u8) {
@@ -395,6 +416,8 @@ mod tests {
     #[test]
     fn output_state_knows_what_a_terminal_may_answer() {
         let draws = "text é\r\n\x1b[31m\x1b[5;7H\x1b[2J\x1b[?25l\x1b[?2026h\x1b[?1049;2004h\x1b[?1004l\x1b[>1u\
+                     \x1b[22;0;0t\x1b[23;0;0t\x1b[8;24;80t\x1b]7;file:///p\x07\x1b]133;A\x07\x1b]52;c;YQ==\x07\
+                     \x1b]104\x07\x1b]112\x07\x1b]777;notify;a;b\x07\x1b]1337;SetMark\x07\
                      \x1b[<u\x1b[>4;2m\x1b[0 q\x1b7\x1b(B\x1b]0;a title?\x07\x1b]8;;https://a.test/?\x1b\\";
         let mut state = OutputState::default();
         state.process(draws.as_bytes());
@@ -407,6 +430,7 @@ mod tests {
             "\x1b[>c",
             "\x1b[6n",
             "\x1b[21t",
+            "\x1b[014;2t",
             "\x1b[x",
             "\x1b[?u",
             "\x1b[>q",
@@ -414,6 +438,8 @@ mod tests {
             "\x1b[?2026$p",
             "\x1b[?25;2048h",
             "\x1b]11;?\x07",
+            "\x1b]1337;ReportCellSize\x07",
+            &format!("\x1b]4;1;{};?\x07", "x".repeat(70)),
             "\x1bP$qm\x1b\\",
             "\x1b_Gi=1,a=q;\x1b\\",
         ] {
