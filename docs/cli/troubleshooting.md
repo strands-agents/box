@@ -364,6 +364,12 @@ box runs history b-5b8e3d70c92f14ab --deny
 
 It shows each denial with its action, resource, rule, and reason.
 
+### `MCP server "tickets" exited with status 126 during startup`
+
+`box` declared an `npx` server, and npm then found its program only through a link into your project,
+where the agent can change it. So the server doesn't start. The README of the
+[`@box/npx` pack](README.md#packs) says what makes such a link and what to write in the entry.
+
 ### `box` lists an MCP server, but my agent doesn't show it
 
 A `box: MCP server ... declared from ...` line lists servers from your agent's
