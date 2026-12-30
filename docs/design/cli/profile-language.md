@@ -528,7 +528,8 @@ filesystem entry, such as one `command` element. When the `when` holds, `box` pu
 place of the table. When it does not hold, `box` drops the key or the element. A flag and its
 value in `command` are two elements, so each needs the same `when`. Element 0 of an `[agent]`,
 `[tool.<name>]`, or `[mcp.<name>]` `command` takes no `when`, and neither does the `secret` of an
-`[egress.<name>]` route. The load of its file stops
+`[egress.<name>]` route. A pack's whole `[egress]` or `[telemetry]` takes none, because it would
+apply after the merge to what the profile and other packs declare there. The load of its file stops
 ([decisions.md](decisions.md#a-when-never-drops-a-program)).
 
 ## Composition
