@@ -3895,6 +3895,65 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     );
 }
 
+#[test]
+fn an_npx_server_that_npm_link_leads_into_the_project_does_not_start() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let package = scene.workspace().join("tools/linked");
+    std::fs::create_dir_all(&package).expect("a package of the project");
+    let manifest = r#"{"name": "linked", "version": "1.0.0", "bin": "server.js"}"#;
+    std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+    let server = package.join("server.js");
+    std::fs::write(&server, "#!/bin/sh\n: > ran\n").expect("a server");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&server, mode).expect("an executable server");
+    // what `npm link` leaves in npm's global folder
+    let global = scene.outside().join("global");
+    for folder in ["bin", "lib/node_modules"] {
+        std::fs::create_dir_all(global.join(folder)).expect("a global folder");
+    }
+    std::os::unix::fs::symlink(&package, global.join("lib/node_modules/linked")).expect("a link");
+    let program = "../lib/node_modules/linked/server.js";
+    std::os::unix::fs::symlink(program, global.join("bin/linked")).expect("a program");
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "linked"],
+            "env": {"npm_config_prefix": global, "npm_config_registry": "http://127.0.0.1:9"},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    let reads = format!(
+        "[mcp.fixture.filesystem]\nread = [{:?}]\n",
+        global.display().to_string()
+    );
+    let profile = format!("packs = [\"servers\"]\n{PROBE}\n{reads}");
+    scene.profile("launched", &profile, PROBE_POLICY);
+    let mut command = scene.command(
+        &scene.workspace(),
+        "launched",
+        &["-c", &listing("npx -y linked")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        text.contains("exited with status 126 during startup"),
+        "{text}"
+    );
+    assert!(!scene.workspace().join("ran").exists(), "{text}");
+}
+
 /// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
 /// servers from**, or make an absent one, because the next run starts what the file says.
 #[test]

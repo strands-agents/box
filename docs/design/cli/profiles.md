@@ -456,9 +456,9 @@ work in this order:
    the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
-   package, a program, or the `.npmrc` of the project makes unclear is not imported either
-   ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
+   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server is not imported
+   either when `box` doesn't know a word of its command, or when a package, a program, or the `.npmrc` of
+   the project makes it unclear ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
@@ -537,7 +537,8 @@ work in this order:
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
    (see [What Box Core receives](#what-box-core-receives)). Absolute executable paths also pass
    `mcp::stays`, which checks intermediate links against those writable roots.
-   `mcp::detect` does not check argument paths, and `compile::refuse_reach` treats the later
+   `mcp::detect` does not check argument paths, except for what `npx` runs (`npx::unclear_package`), and
+   `compile::refuse_reach` treats the later
    `command` elements of a detected server as arguments when no profile table extends it
    (`mcp::Detected::extended`). So a server with a
    project file in its arguments, such as
