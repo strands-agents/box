@@ -522,7 +522,9 @@ impl<S: Sources> Split<'_, S> {
         }
         for one in egress.values().chain(own) {
             // Box Core matches such a route by its host alone
-            let whole_host = ["backends", "protocol"].iter().any(|key| one.get(key).is_some());
+            let whole_host = ["backends", "protocol"]
+                .iter()
+                .any(|key| one.get(key).is_some());
             taken.add(one, whole_host);
         }
         if egress.contains_key(&name) || taken.shares(&route) {
