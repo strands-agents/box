@@ -176,6 +176,12 @@ when temporal {
 };
 ```
 
+The box prints a `P0105` warning for this rule, because the rule names `git` by `program`, the
+first word after expansion. The `git_local` permit from step 4 names `program` too, so a path
+spelling such as `/usr/bin/git commit` has no permit and is refused. The warning reads the `when`
+condition and not the history clause, so a history clause must name the program the same way as the
+condition: this one counts requests whose `program` is `git`.
+
 `::request` counts every attempt in the window, including the one being decided and each refused
 one. `::response` counts only commands that ran, and carries the exit status as `output.status`.
 A new or changed history rule starts counting when the box restarts with it.

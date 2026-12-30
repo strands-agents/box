@@ -659,7 +659,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | `storage.<dir>` | A directory declared in `[storage] directories`; in a tool table, the tool's own storage directory of that name comes first |
 | `inputs.<name>` | An input's resolved value |
 | `root`, `root.parent`, repeated `.parent` | Folder of the real executable, or its ancestors. In a tool pack it refers to that tool; inside `[agent]` it refers to the agent program. No other step is supported. |
-| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool |
+| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool; when the host lacks the program or the box can't run it, the run stops with the reason |
 | `cache` | In a tool table, `${{ workspace }}/.cache/<tool>`; for an MCP launcher it is a separate cache in profile storage |
 | `macos.developer_dir`, `macos.toolchain`, `macos.sdk_root` | Selected Apple developer directory, compiler directory, and SDK. Use only under `when = "macos"`. Discovery failure skips the tool that needs them. |
 
@@ -700,7 +700,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
-can change it; name the real path. A missing required path can resolve but
+can change it; name the real path. For a profile file that runs by its path, a path through a link that can
+have come with its project fails too. A missing required path can resolve but
 Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
 with its text. Use an entry table for a path that is optional or
 conditional:
@@ -879,6 +880,14 @@ that rule, so check, and offer to add it. Any other metadata `forbid` is the ope
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
 
+When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
+file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile. `box run <path>` also asks about each new version of that profile file, its rule files, and the hooks and MCP
+settings files that can have come with it,
+and stops without a terminal. That answer is the operator's too, so do not add `--no-ask`, which skips
+this question, unless the operator tells you to.
+
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and
 `shell:spawn` needs a tool declaration or authored spawn permit. Do not grant access merely to
@@ -931,6 +940,8 @@ input of its own, or uses `${{ tool.git.root }}`.
 | `network` | `contain_egress = false` lets the tool and the programs it starts connect directly, outside the gateway and policy, with no gateway credential; for a client the gateway cannot carry; the key alone does not enable SSH for `@box/git`, which still rewrites GitHub SSH remotes to HTTPS and grants no `ssh`, and Box Core refuses any grant in `~/.ssh`; a condition goes on the value, `contain_egress = { value = false, when = "..." }`, not on the table; never on a general client or an interpreter; only a profile writes it, as `[tool.<name>.network]`, and every pack that holds `[network]` or `[tool.<name>.network]` is refused |
 | `storage` | The tool's own storage: `directories` at `<storage>/tool/<tool>/<dir>`, shared by every workspace of the profile, with no grant or permit for the agent; the tool reaches each one through its own `read` and `write` entries. `[[storage.files]]` rows here take `source` (a host path), `target` (a tool directory and names below it), and `mode`. Each row must name its `mode`. `"copy"` copies the source into the tool's storage and takes every key of an agent copy row. `"link"` makes one read-only link to the source. `"link-children"` makes a real folder with one read-only link for each entry inside the source folder, and if the source is a file the box does not start. Each run links the source in, points a moved link at the new source, and removes a link whose source is gone. A source in the workspace, storage, `~/.strands/box`, or a write grant is refused. Two rows of one tool cannot have equal or nested targets, a copy and a link included |
 | `native-filesystem-policy` | In a profile's `[tool.<name>]` only, override the global [experimental native filesystem policy selection](#experimental-native-filesystem-policy) for this tool |
+| `grammar` | The program's tool grammar, as `[tool.<name>.grammar]` in a profile or a pack that is not a tool pack; pair each forbid on an action or effect with an unconditional forbid on `unmodeled`, or one extra option lets the command through |
+| `dependency` | A list of other tables; it changes nothing about the run |
 | `env`, `filesystem`, `when` | Configure the tool's own environment, file access, and condition |
 
 List each layout that can hold the program, such as `installation = ["node", "homebrew"]`.

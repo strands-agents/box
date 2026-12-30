@@ -26,9 +26,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_port_with_no_listener_is_not_ready() {
-        let unused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = unused.local_addr().expect("address").port();
-        drop(unused);
+        let (port, _held) = crate::refusing_port::refusing_port();
 
         let refused = Workload::loopback(port).connect().await;
         assert_eq!(refused.err(), Some(ConnectError::NotReady));

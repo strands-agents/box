@@ -1151,7 +1151,7 @@ pub(crate) fn detect(
                 withheld: false,
             });
         }
-        let reading = read(row, &mut documents, &mut found, &mut servers.skipped);
+        let reading = read(row, sources, &mut documents, &mut found, &mut servers.skipped);
         let entry = (row.file.clone(), reading);
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
@@ -1863,12 +1863,16 @@ fn program_name(program: &str) -> &str {
 /// entry that is no server into `skipped`. Each file is read and parsed once, in `documents`.
 fn read<'a>(
     row: &'a Source,
+    sources: &mut impl Sources,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, (&'a Source, Value)>,
     skipped: &mut Vec<Skipped>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
+    }
+    if let Err(reason) = sources.check_settings(&row.file) {
+        return Reading::NotRead(reason);
     }
     let document = documents
         .entry((row.file.clone(), row.kind))
@@ -3820,6 +3824,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                cloned: None,
             }
         }
 

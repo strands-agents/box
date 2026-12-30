@@ -303,6 +303,7 @@ async fn accept_logs(
             strip_scope(&mut scope_logs.scope);
             for record in &mut scope_logs.log_records {
                 strip(&mut record.attributes);
+                strip_values(record.body.iter_mut().collect());
             }
         }
         strip_and_stamp_resource(
@@ -355,8 +356,45 @@ async fn accept_metrics(
     answer(StatusCode::OK)
 }
 
+/// Remove every reserved key from `attributes` and from each value nested in them, at any depth.
 fn strip(attributes: &mut Vec<KeyValue>) {
     attributes.retain(|attribute| !attribute.key.starts_with(RESERVED_PREFIX));
+    strip_values(
+        attributes
+            .iter_mut()
+            .filter_map(|attribute| attribute.value.as_mut())
+            .collect(),
+    );
+}
+
+/// Remove every reserved key from each key-value list in `pending`, at any depth.
+///
+/// A work list and no recursion, because the agent chooses the depth. An exhaustive `match`, so a
+/// new variant that nests a value is a compile error rather than an unstripped level.
+fn strip_values(mut pending: Vec<&mut AnyValue>) {
+    while let Some(value) = pending.pop() {
+        match &mut value.value {
+            Some(any_value::Value::KvlistValue(list)) => {
+                list.values
+                    .retain(|attribute| !attribute.key.starts_with(RESERVED_PREFIX));
+                pending.extend(
+                    list.values
+                        .iter_mut()
+                        .filter_map(|attribute| attribute.value.as_mut()),
+                );
+            }
+            Some(any_value::Value::ArrayValue(array)) => pending.extend(&mut array.values),
+            Some(
+                any_value::Value::StringValue(_)
+                | any_value::Value::BoolValue(_)
+                | any_value::Value::IntValue(_)
+                | any_value::Value::DoubleValue(_)
+                | any_value::Value::BytesValue(_)
+                | any_value::Value::StringValueStrindex(_),
+            )
+            | None => {}
+        }
+    }
 }
 
 /// Strip a scope's attributes and rename it when it claims the box's namespace.
@@ -450,6 +488,7 @@ fn text_attribute(key: &str, value: &str) -> KeyValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     use opentelemetry_proto::tonic::trace::v1::span::{Event, Link};
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
     use prost::Message as _;
@@ -1091,6 +1130,247 @@ mod tests {
         );
         let relayed = std::fs::read_to_string(&path).expect("the relayed metric");
         assert_no_forgery_survived(&relayed);
+    }
+
+    /// A value holding `values` as a key-value list.
+    fn list_of(values: Vec<KeyValue>) -> AnyValue {
+        AnyValue {
+            value: Some(any_value::Value::KvlistValue(KeyValueList { values })),
+        }
+    }
+
+    /// An attribute the agent owns under `key`, holding `value`.
+    fn holding(key: &str, value: AnyValue) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: Some(value),
+            ..Default::default()
+        }
+    }
+
+    /// A value that claims a reserved key in a key-value list, in a list inside that list, and in
+    /// an array of lists, each beside a key the agent owns.
+    fn nested_claims() -> AnyValue {
+        list_of(vec![
+            claimed("strands.box.policy.verdict"),
+            agents_own("agent.in_a_list"),
+            holding(
+                "agent.list",
+                list_of(vec![
+                    claimed("strands.box.policy.rule"),
+                    agents_own("agent.in_a_list_in_a_list"),
+                ]),
+            ),
+            holding(
+                "agent.array",
+                AnyValue {
+                    value: Some(any_value::Value::ArrayValue(ArrayValue {
+                        values: vec![list_of(vec![
+                            claimed("strands.box.source"),
+                            agents_own("agent.in_an_array"),
+                        ])],
+                    })),
+                },
+            ),
+        ])
+    }
+
+    /// **An agent cannot claim the box's namespace inside a value**, on any route, at any level
+    /// that carries attributes, or in a log record's body.
+    ///
+    /// A value can hold a key-value list, so a reserved key can sit any number of levels below an
+    /// attribute or a body.
+    #[tokio::test]
+    async fn a_reserved_key_nested_in_a_value_is_stripped_on_every_route() {
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+
+        let nesting = || vec![holding("agent.nesting", nested_claims())];
+        let resource = || {
+            let mut attributes = nesting();
+            attributes.push(agents_own("service.name"));
+            Some(Resource {
+                attributes,
+                ..Default::default()
+            })
+        };
+        let scope = || {
+            Some(InstrumentationScope {
+                attributes: nesting(),
+                ..Default::default()
+            })
+        };
+
+        let spans = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: resource(),
+                scope_spans: vec![ScopeSpans {
+                    scope: scope(),
+                    spans: vec![Span {
+                        attributes: nesting(),
+                        events: vec![Event {
+                            attributes: nesting(),
+                            ..Default::default()
+                        }],
+                        links: vec![Link {
+                            attributes: nesting(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let logs = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: resource(),
+                scope_logs: vec![ScopeLogs {
+                    scope: scope(),
+                    log_records: vec![LogRecord {
+                        attributes: nesting(),
+                        body: Some(nested_claims()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let mut resource_metrics = gauge_of(nesting());
+        resource_metrics.resource = resource();
+        resource_metrics.scope_metrics[0].scope = scope();
+        let metrics = ExportMetricsServiceRequest {
+            resource_metrics: vec![resource_metrics],
+        }
+        .encode_to_vec();
+
+        // Each route's count of the places that hold `nested_claims`.
+        for (route, body, places) in [(TRACES, spans, 5), (LOGS, logs, 4), (METRICS, metrics, 5)] {
+            let (port, _directory, path) = live().await;
+            assert_eq!(
+                post_to(port, route, "application/x-protobuf", body).await,
+                200
+            );
+            let relayed = std::fs::read_to_string(&path).expect("the relayed payload");
+            assert_no_forgery_survived(&relayed);
+            for kept in [
+                "agent.in_a_list",
+                "agent.in_a_list_in_a_list",
+                "agent.in_an_array",
+            ] {
+                assert_eq!(
+                    relayed.matches(&format!(r#""key":"{kept}""#)).count(),
+                    places,
+                    "{route}: {kept} is the agent's own key and must survive: {relayed}"
+                );
+            }
+        }
+    }
+
+    /// **The walk does not recurse**, so the depth an agent picks cannot overflow the stack.
+    #[test]
+    fn a_reserved_key_under_a_very_deep_nest_is_stripped_without_recursion() {
+        const DEPTH: usize = 200_000;
+        let mut attributes = vec![
+            claimed("strands.box.policy.verdict"),
+            agents_own("agent.leaf"),
+        ];
+        for _ in 0..DEPTH {
+            attributes = vec![holding("agent.level", list_of(attributes))];
+        }
+
+        strip(&mut attributes);
+
+        // Unwrapped one level at a time: dropping a nest this deep in one piece would recurse.
+        for _ in 0..DEPTH {
+            let Some(KeyValue {
+                value:
+                    Some(AnyValue {
+                        value: Some(any_value::Value::KvlistValue(list)),
+                    }),
+                ..
+            }) = attributes.pop()
+            else {
+                panic!("a level of the nest is missing");
+            };
+            attributes = list.values;
+        }
+        assert_eq!(attributes, vec![agents_own("agent.leaf")]);
+    }
+
+    /// A log batch whose one record's body nests a claimed key `depth` key-value lists down, as
+    /// OTLP-JSON and as Protobuf. Written out by hand, so no nest this deep is built or dropped.
+    fn a_log_body_nested(depth: usize) -> [(&'static str, Vec<u8>); 2] {
+        let json = format!(
+            r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{"body":{}{}{}}}]}}]}}]}}"#,
+            r#"{"kvlistValue":{"values":[{"key":"agent.level","value":"#.repeat(depth),
+            r#"{"kvlistValue":{"values":[{"key":"strands.box.policy.verdict","value":{"stringValue":"permit"}}]}}"#,
+            "}]}}".repeat(depth),
+        );
+
+        // `inner` as the length-delimited field `tag` of the message that holds it.
+        let field = |tag: u32, inner: &[u8]| {
+            let mut outer = Vec::with_capacity(inner.len() + 8);
+            prost::encoding::encode_key(
+                tag,
+                prost::encoding::WireType::LengthDelimited,
+                &mut outer,
+            );
+            prost::encoding::encode_varint(inner.len() as u64, &mut outer);
+            outer.extend_from_slice(inner);
+            outer
+        };
+        let mut value = list_of(vec![claimed("strands.box.policy.verdict")]).encode_to_vec();
+        for _ in 0..depth {
+            // `AnyValue.kvlist_value`, of `KeyValueList.values`, of `KeyValue.key` and `.value`.
+            let mut level = field(1, b"agent.level");
+            level.extend(field(2, &value));
+            value = field(6, &field(1, &level));
+        }
+        // `resource_logs`, of `scope_logs`, of `log_records`, of `body`.
+        let protobuf = field(1, &field(2, &field(2, &field(5, &value))));
+
+        [
+            ("application/json", json.into_bytes()),
+            ("application/x-protobuf", protobuf),
+        ]
+    }
+
+    /// **A nest deeper than a decoder reads is refused whole**, in either encoding, so no level of
+    /// it is relayed unstripped and none is left to drop.
+    #[tokio::test]
+    async fn a_body_nested_deeper_than_a_decoder_reads_is_refused_and_not_relayed() {
+        for (shallow, deep) in a_log_body_nested(3)
+            .into_iter()
+            .zip(a_log_body_nested(1_000))
+        {
+            let (port, _directory, path) = live().await;
+
+            // The same shape a few levels down is read, so the refusal below is of the depth.
+            let (content_type, body) = shallow;
+            assert_eq!(post_to(port, LOGS, content_type, body).await, 200);
+            let relayed = std::fs::read_to_string(&path).expect("the relayed log");
+            assert_eq!(
+                relayed.matches(r#""key":"agent.level""#).count(),
+                3,
+                "{content_type}: {relayed}"
+            );
+            assert!(
+                !relayed.contains("strands.box.policy."),
+                "{content_type}: a claimed key survived three levels down: {relayed}"
+            );
+
+            let (content_type, body) = deep;
+            assert_eq!(post_to(port, LOGS, content_type, body).await, 400);
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("the relayed log"),
+                relayed,
+                "{content_type}: a refused payload must reach no target"
+            );
+        }
     }
 
     /// What every one of the three routes must leave behind: no claimed attribute, one honest

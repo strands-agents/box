@@ -1003,7 +1003,6 @@ mod tests {
     }
 
     /// The floor refuses a non-canonical spelling **after** policy allowed it.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_home_is_refused_in_the_callers_spelling() {
         let (root, reach) = fixture();
@@ -1061,7 +1060,6 @@ mod tests {
     }
 
     /// A link between two paths *inside* the home cannot launder a path-scoped rule.
-    #[cfg(unix)]
     #[test]
     fn an_intra_home_symlink_cannot_launder_a_scoped_read() {
         let (root, reach) = fixture();
@@ -1160,7 +1158,6 @@ mod tests {
     /// **A dangling symlink inside the home cannot be written through.**
     ///
     /// `box/AGENTS.md` names this one of two escapes pinned by a test that must not be deleted.
-    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_cannot_be_written_through() {
         let (root, reach) = fixture();
@@ -1879,7 +1876,6 @@ mod tests {
     }
 
     /// A rename whose **destination** resolves out of the home is refused, and no move runs.
-    #[cfg(unix)]
     #[test]
     fn rename_refuses_a_destination_out_of_the_home() {
         let (root, reach) = fixture();
@@ -1917,7 +1913,6 @@ mod tests {
     }
 
     /// A rename whose **source** resolves out of the home is refused, and no destination is made.
-    #[cfg(unix)]
     #[test]
     fn rename_refuses_a_source_out_of_the_home() {
         let (root, reach) = fixture();
@@ -2465,7 +2460,6 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
 
     /// The floor refuses a new single-path effect through a symlink out of the home, in the
     /// caller's spelling — the same deny-only floor the read/write arms share.
-    #[cfg(unix)]
     #[test]
     fn read_bytes_through_a_symlink_out_of_the_home_is_refused() {
         let (root, reach) = fixture();
