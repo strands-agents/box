@@ -1271,10 +1271,10 @@ fn aws_sigv4_signs_and_reaches_upstream() {
     );
 }
 
-/// The signature covers the method the upstream receives, in upper case, however the workload wrote
-/// it, so a request sent as `post` is signed as the `POST` it leaves as.
+/// A signature is made over the method in upper case. A request sent as `post` leaves as `POST`,
+/// so the method the upstream receives is the one its signature covers.
 #[test]
-fn aws_sigv4_signs_the_method_in_upper_case() {
+fn a_signed_request_leaves_with_the_method_its_signature_covers() {
     let _env = harness::AwsEnvGuard::set(
         "AKIDEXAMPLE",
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -1316,8 +1316,8 @@ fn aws_sigv4_signs_the_method_in_upper_case() {
         (date, signature)
     };
 
-    // Requests signed in the same second differ only in how the workload wrote the method, so a
-    // signature over the method in upper case is the same for each.
+    // Requests signed in the same second differ only in how the workload wrote the method, so each
+    // carries the signature of the `POST` it leaves as.
     for _ in 0..5 {
         let (date, upper) = signed_as("POST");
         let (lower_date, lower) = signed_as("post");

@@ -250,7 +250,10 @@ fn a_rule_on_a_method_decides_a_request_written_in_any_letter_case() {
         {HTTP}
         @id("no_delete")
         forbid(principal, action == Box::Action::"http:request", resource)
-        when {{ context.input.method == "DELETE" }};"#
+        when {{ context.input.method == "DELETE" }};
+        @id("lower_case_literal")
+        forbid(principal, action == Box::Action::"http:request", resource)
+        when {{ context.input.method == "get" }};"#
     );
     let (handle, upstream, emitter) = tls_gateway(&source, false);
     let send = |method: &str| {
@@ -259,6 +262,7 @@ fn a_rule_on_a_method_decides_a_request_written_in_any_letter_case() {
         client.read_response()
     };
 
+    // A rule that names a method in lower case matches no request, so `get` passes it.
     let read = send("get");
     assert!(read.starts_with("HTTP/1.1 200 "), "{read}");
     assert_eq!(upstream.request_count(), 1);
