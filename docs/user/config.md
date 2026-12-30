@@ -1217,7 +1217,10 @@ If Box reports `became a link while the path was looked up`, a file or directory
 grant. When the agent's `command` or one of its interpreters lies inside a writable grant, the
 startup disclosure carries a warning:
 `strands-box: warning[B0212]: [agent] command <path> lies inside the writable grant <path>, so the
-process can replace the program it runs`.
+process can replace the program it runs`. An `exec` entry that overlaps a `write` entry gets the same
+warning:
+`strands-box: warning[B0212]: [agent] <path> is both writable and executable: the write grant <path>
+reaches it, so the workload can replace a program it is authorized to run`.
 
 <a id="linux-writable-libraries"></a>
 
@@ -1816,7 +1819,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `env` | table | For `stdio`: the literal environment the server receives. `HOME` and `PATH` default to the operator's own, as for `[agent]`. |
 | `filesystem` | table | For `stdio`: the six lists the server's own syscalls reach, the same six a `[tool.<name>.filesystem]` takes; a `metadata` or `exec` list is refused by name. An absent table grants nothing, so the server's sandbox has the runtime minimum and the reach that [a local MCP server's sandbox](../design/containment.md#local-mcp-servers) states. |
 | `argument_wildcards` | bool | For `stdio`: `false` by default. `true` lets this server's whole-argument `*` entries match and forward caller-supplied values. See [argument wildcards](mcp.md#argument-wildcards). |
-| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |
+| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. On Linux, the server then also reads the host's resolver files; see [network](mcp.md#network). |
 | `native-filesystem-policy` | boolean | For `stdio`: override the global experimental filesystem policy setting. Remote `http` entries refuse this field. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `mach` | table | For `stdio`: empty by default. The macOS Mach services the server may register and look up. See [Mach services](#mach-services). Linux ignores this setting. Remote `http` entries refuse this field. |

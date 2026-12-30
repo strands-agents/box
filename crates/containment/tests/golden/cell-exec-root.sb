@@ -86,12 +86,13 @@
 ; below so a refused tree stays non-executable. Filled by the broad-exec branch in seatbelt.rs.
 
 
-; Eight names and no more. Native Rust startup needs the page size, a runtime that sizes a
-; thread pool needs the processor count, and sysconf(_SC_ARG_MAX) reads kern.argmax. The other
-; five are what the uname interface reads. A runtime asks for these before it runs a line of the
-; workload's own code. Each names a public property of the host, and none is a secret.
+; Nine names and no more. A runtime asks for these before it runs a line of the workload's own code:
+; the page size, the processor count to size its thread pool, the memory size to size its heap, and
+; kern.argmax for sysconf(_SC_ARG_MAX). The other five are what the uname interface reads. Each names
+; a public property of the host, and none is a secret.
 (allow sysctl-read
     (sysctl-name "hw.machine")
+    (sysctl-name "hw.memsize")
     (sysctl-name "hw.ncpu")
     (sysctl-name "hw.pagesize_compat")
     (sysctl-name "kern.argmax")
@@ -121,6 +122,7 @@
 ; refuses the workload's own exec.
 (deny file-test-existence (subpath "{PASSWD_HOME}"))
 (deny file-test-existence (subpath "/System/Volumes/Data{PASSWD_HOME}"))
+(deny file-test-existence (regex #"/\.(git|hg)$") (with errno 2))
 (allow file-test-existence (path-ancestors "{ROOT}/agent"))
 (allow file-test-existence (literal "{ROOT}/agent"))
 (allow file-test-existence (path-ancestors "{ROOT}/proxy-ca.pem"))

@@ -9,7 +9,7 @@ use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
 
 use crate::error::Error;
 
-pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

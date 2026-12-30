@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
-use containment::{ContainmentConfig, Network, Operation, Scope};
+use containment::{ContainmentConfig, ContainmentWarning, Network, Operation, Scope};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
@@ -572,14 +572,15 @@ impl Boundary {
             EgressMode::Gateway => vec![attachment.proxy_port, attachment.telemetry_port],
         };
         // Native egress bypasses the gateway (AllowAll); the default routes through it (Localhost on
-        // the proxy port). Filesystem containment is unchanged either way.
+        // the proxy port). Filesystem containment is unchanged either way, except for the resolver
+        // files a native-egress leaf reads, added with the runtime minimum below.
         let network = match launch.egress {
             // `contain_egress = false` is an operator trust grant for a named server: run it with the
             // host's network rather than the box's gateway. macOS renders `AllowAll` as
             // outbound to any IP host and the system resolver; the Linux namespace backend joins the host network namespace
             // (no private netns for this leaf), so the server reaches whatever the host can — the
-            // public internet, the VPC, and the host's own services. Every other containment axis
-            // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
+            // public internet, the VPC, and the host's own services. The PID, user, and IPC axes are
+            // unchanged, and the filesystem view gains only the host's resolver files.
             EgressMode::Native => Network::AllowAll,
             EgressMode::Closed => Network::Blocked,
             EgressMode::Gateway => Network::Localhost {
@@ -594,7 +595,7 @@ impl Boundary {
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
         // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
-        // the two host sysctls Chromium reads at startup. Grant those to a leaf.
+        // the OS version, which Chromium reads at startup. Grant those to a leaf.
         if launch.runtime_reach == RuntimeReach::Leaf {
             containment = containment.allow_runtime_services();
         }
@@ -735,7 +736,13 @@ impl Boundary {
         let mut minimum: Vec<MinimumCell> = Vec::new();
         // By identity, because a minimum cell can name a link, such as `/tmp`.
         let mut minimum_covers_workspace = false;
-        for cell in launch.runtime_reach.cells() {
+        let mut cells = launch.runtime_reach.cells();
+        // A native-egress leaf looks names up as a process on the host does, so it also reads the
+        // host's resolver files. The set is empty on macOS, where the profile allows the resolver.
+        if launch.runtime_reach == RuntimeReach::Leaf && launch.egress == EgressMode::Native {
+            cells.extend(runtime_minimum::native_egress_cells());
+        }
+        for cell in cells {
             let resolved = cell
                 .path
                 .canonicalize()
@@ -945,6 +952,15 @@ impl Boundary {
             .chain(chain_identities.iter())
             .filter_map(|identity| writable_grant(identity).map(|grant| (identity.clone(), grant)))
             .collect();
+        // What else this sandbox may both write and run, beside the identities in `writable`.
+        let containment_warnings: Vec<ContainmentWarning> = containment
+            .warnings()
+            .into_iter()
+            .filter(|warning| {
+                !matches!(warning, ContainmentWarning::WritableAndExecutable { executable, .. }
+                    if writable.iter().any(|(identity, _)| identity == executable))
+            })
+            .collect();
         // Mirrors the broad-exec wiring above, so the disclosure names the carve-out exactly when the
         // leaf renders it.
         let broad_exec = launch.runtime_reach == RuntimeReach::Leaf;
@@ -960,6 +976,7 @@ impl Boundary {
             home: &home,
             path: composed.get("PATH").map(String::as_str).unwrap_or_default(),
             writable: &writable,
+            containment_warnings: &containment_warnings,
             program: &program_identity,
             command_listed,
             broad_exec,
@@ -1138,6 +1155,7 @@ struct DisclosureInputs<'a> {
     home: &'a Path,
     path: &'a str,
     writable: &'a [(PathBuf, PathBuf)],
+    containment_warnings: &'a [ContainmentWarning],
     program: &'a Path,
     command_listed: bool,
     broad_exec: bool,
@@ -1338,6 +1356,12 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
             ),
         ));
     }
+    messages.extend(
+        inputs
+            .containment_warnings
+            .iter()
+            .map(|warning| (Kind::Coded(Code::B0212), format!("{table} {warning}"))),
+    );
     messages
 }
 
@@ -3272,6 +3296,69 @@ mod tests {
         }
     }
 
+    /// **Only a native-egress leaf reads the host's resolver files (Linux).** The agent and a
+    /// gateway leaf get none of the three, and an operator's own entry replaces Core's cell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_native_egress_leaf_reads_the_resolver_files() {
+        let fixture = Fixture::new();
+        let spec = fixture.spec();
+        let reads = |boundary: &Boundary, identity: &Path| {
+            cells(boundary)
+                .into_iter()
+                .filter(|(path, operation, scope)| {
+                    path == identity && *operation == Operation::Read && *scope == Scope::File
+                })
+                .count()
+        };
+        let agent =
+            fixture.translate_full(&spec, "[agent]", RuntimeReach::Agent, EgressMode::Native);
+        let gateway =
+            fixture.translate_full(&spec, "[tool.gh]", RuntimeReach::Leaf, EgressMode::Gateway);
+        let native =
+            fixture.translate_full(&spec, "[tool.gh]", RuntimeReach::Leaf, EgressMode::Native);
+        for file in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            let Some(identity) = Path::new(file)
+                .canonicalize()
+                .ok()
+                .filter(|path| path.is_file())
+            else {
+                println!("skipping: this host has no {file}");
+                continue;
+            };
+            assert_eq!(reads(&agent, &identity), 0, "the agent reads no {file}");
+            assert_eq!(
+                reads(&gateway, &identity),
+                0,
+                "a gateway leaf reads no {file}"
+            );
+            assert_eq!(reads(&native, &identity), 1, "a native leaf reads {file}");
+            let listed = format!("  read        {file}");
+            assert!(
+                native.disclosure().lines().any(|line| line == listed),
+                "the startup report lists {file} for a native leaf"
+            );
+            assert!(
+                !gateway.disclosure().lines().any(|line| line == listed),
+                "the startup report lists no {file} for a gateway leaf"
+            );
+
+            let mut stated = fixture.spec();
+            stated.filesystem.read_file.push(PathBuf::from(file));
+            let translated = fixture.translate_full(
+                &stated,
+                "[tool.gh]",
+                RuntimeReach::Leaf,
+                EgressMode::Native,
+            );
+            assert_eq!(
+                reads(&translated, &identity),
+                1,
+                "the operator's entry for {file} is the only cell"
+            );
+        }
+    }
+
     /// **A native-egress launch translates to `Network::AllowAll` (macOS render).** `EgressMode::Native`
     /// renders outbound to any IP host and no pathless outbound allow; the default
     /// `EgressMode::Gateway` renders neither — its egress is the localhost proxy connect. This
@@ -4462,6 +4549,39 @@ mod tests {
         assert!(
             disclosure.contains("strands-box: warning[B0212]: [agent] interpreter")
                 && disclosure.contains(&interpreter.display().to_string()),
+            "{disclosure}"
+        );
+    }
+
+    /// **A path that is granted both `write` and `exec` is disclosed as a warning**, once, and the
+    /// command inside one keeps its own line only.
+    #[test]
+    fn a_path_granted_write_and_exec_is_disclosed_as_a_warning() {
+        let fixture = Fixture::new();
+        let mut spec = fixture.spec();
+        spec.command = vec![fixture.path("tools/run").display().to_string()];
+        spec.filesystem.read = vec![fixture.path("tools"), fixture.path("scratch")];
+        spec.filesystem.write = spec.filesystem.read.clone();
+        spec.filesystem.exec = vec![fixture.path("tools/run"), fixture.path("scratch")];
+
+        #[cfg(target_os = "linux")]
+        spec.filesystem
+            .exec
+            .push(Path::new("/bin/sh").canonicalize().expect("sh exists"));
+        let disclosure = fixture.translate(&spec, "[agent]", &[]).disclosure();
+
+        let warnings: Vec<&str> = disclosure
+            .lines()
+            .filter(|line| line.contains("warning["))
+            .collect();
+        let scratch = fixture.path("scratch");
+        assert!(
+            matches!(warnings.as_slice(), [command, pair]
+            if command.starts_with("strands-box: warning[B0212]: [agent] command ")
+                && pair.starts_with(&format!(
+                    "strands-box: warning[B0212]: [agent] {} is both writable and executable",
+                    scratch.display()
+                ))),
             "{disclosure}"
         );
     }
