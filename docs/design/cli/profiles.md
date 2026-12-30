@@ -276,8 +276,11 @@ read what follows as part of an open one. An agent that doesn't finish a sequenc
 update within 250 ms (`SEQUENCE_WAIT`) can't put either off: `box` ends the sequence on the terminal and
 drops its rest, which would show as text.
 
-A string that the terminal sends as an answer, such as a color or its name, goes to the agent as a
-whole, also while the view is open. It is never a key of `box`, whatever letters it holds.
+Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
+`box`, up to its end or to a second in which no byte comes. The agent gets it, also while the view is open
+when the agent asked for anything in the last five seconds. The Escape key and a capital P typed fast send
+the start of a string too. Without a question of the agent, 50 ms without a byte end such a string, and
+the open view keeps it from the agent.
 
 `box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
 left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
@@ -286,15 +289,24 @@ bracketed paste is never cut: one that starts below the limit arrives whole, how
 
 At the end of a run and at a pause, the terminal can still owe the agent an answer, such as where the cursor
 is, and the shell would take it for typed text. When the agent asked anything in the last second that `box`
-read the terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer.
+read the terminal, `box` asks where the cursor is too, in four random places, and reads up to that answer.
 A terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
 the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
 nothing more, and what the user typed is for the shell.
 
+`box` stops the questions whose answer is text that the agent chose, because at the prompt that text could
+be a command. It writes CAN, which makes a terminal drop the sequence, in place of the byte that completes
+one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of xterm's
+font (`OSC 50 ; ?`). It also writes a space for U+0080 to U+009F, which xterm takes for the start of such a
+sequence. The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
+can still spell a path: the clipboard, where the terminal lets a program read it
+([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
+
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
-this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. What
-comes later than that lands at the prompt: the answer to the agent, and up to four short ones to `box`.
-So does an answer that takes more than a second when the run ends or pauses meanwhile, because the
+this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
+starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
+the prompt: from a terminal slower than that, from an agent that asked more than the terminal answers in
+that time, and an answer that takes more than a second when the run ends or pauses meanwhile, because the
 question no longer counts then.
 
 Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an

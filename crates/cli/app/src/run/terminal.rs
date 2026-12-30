@@ -636,9 +636,8 @@ fn relay(
         if !visible && can_write && !finishing {
             if revealing {
                 output.extend_from_slice(startup::CLEAR);
-                if let Some(mut startup) = native_startup.take() {
-                    terminal.output_state.process(&startup.bytes);
-                    output.append(&mut startup.bytes);
+                if let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
                 }
                 visible = true;
             } else if !master_closed {
@@ -715,9 +714,8 @@ fn relay(
                 if hidden {
                     output.extend_from_slice(startup::CLEAR);
                 }
-                if hidden && let Some(mut startup) = native_startup.take() {
-                    terminal.output_state.process(&startup.bytes);
-                    output.append(&mut startup.bytes);
+                if hidden && let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
                 } else {
                     restore_screen(&mut output, terminal.output_state.alternate())?;
                     finishing = true;
@@ -835,7 +833,8 @@ fn relay(
                     if let Some(startup) = &mut native_startup {
                         let start = output.len();
                         startup.push(agent, &mut output);
-                        terminal.output_state.process(&output[start..]);
+                        let modes = output.split_off(start);
+                        output.extend(terminal.output_state.process(&modes));
                         agent = &[];
                     }
                     if view.is_none()
@@ -845,9 +844,7 @@ fn relay(
                         while let Some((byte, rest)) = agent.split_first()
                             && !may_open(&terminal.output_state, at)
                         {
-                            output.extend_from_slice(
-                                terminal.output_state.process(std::slice::from_ref(byte)),
-                            );
+                            output.extend(terminal.output_state.process(&[*byte]));
                             agent = rest;
                         }
                         if may_open(&terminal.output_state, at) && !finishing {
@@ -857,10 +854,10 @@ fn relay(
                             dirty = true;
                         }
                     }
-                    agent = terminal.output_state.process(agent);
+                    let host = terminal.output_state.process(agent);
                     match &mut view {
-                        Some(open) => open.held.extend_from_slice(agent),
-                        None => output.extend_from_slice(agent),
+                        Some(open) => open.held.extend(host),
+                        None => output.extend(host),
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => master_closed = true,
@@ -888,6 +885,7 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
+        input.expects_answer = terminal.output_state.owes(answers::SLOW_WAIT);
         let start = input.between_units();
         if fds[1].revents != 0 {
             match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
@@ -928,6 +926,8 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     let over_alternate = terminal.output_state.alternate().is_some();
     let synchronized = terminal.output_state.synchronized();
     terminal.output_state.cut(output);
+    // A question that waits in `output` reaches the host before the view does
+    terminal.output_state.wait_for_answer(true, true);
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
@@ -1712,14 +1712,21 @@ mod tests {
             session
         }
 
+        /// Read what the terminal shows, and answer where the cursor is, as a terminal does.
         fn read_host(&mut self) {
             let mut bytes = [0; 8192];
             loop {
                 match self.host.read(&mut bytes) {
                     Ok(0) => return,
                     Ok(n) => {
-                        self.output.extend_from_slice(&bytes[..n]);
-                        self.screen.process(&bytes[..n]);
+                        for byte in &bytes[..n] {
+                            self.output.push(*byte);
+                            self.screen.process(&[*byte]);
+                            if self.output.ends_with(b"\x1b[6n") {
+                                let (row, column) = self.screen.screen().cursor_position();
+                                write!(self.host, "\x1b[{};{}R", row + 1, column + 1).unwrap();
+                            }
+                        }
                     }
                     Err(error)
                         if matches!(
@@ -1814,24 +1821,26 @@ mod tests {
     }
 
     /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
-    /// user types after it, also when a terminal that answered before is slow.
+    /// user types after it, also when the answers keep coming for longer than the wait for one, and when a
+    /// terminal that answered before is slow.
     #[test]
     fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
         late_answer(b"", Duration::ZERO);
+        late_answer(b"", answers::WAIT * 2 / 3);
         late_answer(b"\x1b[?62c", answers::WAIT + Duration::from_millis(300));
     }
 
-    /// End a run whose terminal sent `before` earlier and sends the last answers `late`.
+    /// End a run whose terminal sent `before` earlier and sends the two last answers `late` after each other.
     fn late_answer(before: &[u8], late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
         assert_eq!(session.agent_input(before.len()), before);
-        session.child.write_all(b"\x1b[21t \x1b[6n").unwrap();
+        session.child.write_all(b"\x1b]11;?\x07 \x1b[6n").unwrap();
         session.wait(|screen| screen.cursor_position() == (0, 6));
         let mut shell = session._host_lifetime.try_clone().unwrap();
         session.child = tempfile::tempfile().unwrap();
         session._core = tempfile::tempfile().unwrap();
-        let mut answers = b"\x1b]la title\x1b\\\x1b[1;7R".to_vec();
+        let mut answers = b"\x1b[1;7R".to_vec();
         let mut asked = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !asked.ends_with(b"\x1b[6n\x1b8") {
@@ -1847,8 +1856,10 @@ mod tests {
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
         }
         answers.extend(b"typed");
-        std::thread::sleep(late);
-        session.host.write_all(&answers).unwrap();
+        for part in [b"\x1b]11;rgb:0/0/0\x07", answers.as_slice()] {
+            std::thread::sleep(late);
+            session.host.write_all(part).unwrap();
+        }
         session.relay.take().unwrap().join().unwrap().unwrap();
         let mut bytes = [0; 64];
         let count = shell.read(&mut bytes).unwrap();
@@ -2139,6 +2150,23 @@ mod tests {
         assert!(pending.is_empty());
         pending.push(b"a key", true);
         assert_eq!(pending.bytes, b"a key");
+    }
+
+    /// **The open view gives the agent only an answer that it asked for**, and not keys that look like one.
+    #[test]
+    fn a_string_reaches_the_agent_through_the_open_view_only_after_a_question() {
+        for question in [b"".as_slice(), b"\x1b]11;?\x07"] {
+            let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            session.child.write_all(&[question, b"."].concat()).unwrap();
+            session.wait(|screen| screen.contents().contains("AGENT."));
+            session.type_keys(b"\x1d");
+            session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+            session.type_keys(b"\x1bPjq\x1b\\\x1dx");
+            let expected = [b"\x1bPjq\x1b\\".as_slice(), b"x"];
+            let expected = expected[usize::from(question.is_empty())..].concat();
+            assert_eq!(session.agent_input(expected.len()), expected);
+            session.finish();
+        }
     }
 
     #[test]

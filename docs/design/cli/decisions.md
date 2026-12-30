@@ -1395,8 +1395,8 @@ name. Box Core still refuses a socket path that exceeds its platform limit
 
 When the run's files are written, `box run` calls `strands_box::run()`. Box Core then owns the workload, the
 signals, and the exit status. At a terminal, `box` supplies a PTY through `RunOptions::terminal` and
-starts its relay through `on_ready`. The relay forwards terminal bytes unchanged, and draws the
-activity view only while the operator opens it. It captures startup stderr before the agent starts. Redirected runs inherit the streams.
+starts its relay through `on_ready`. The relay forwards terminal bytes unchanged, but for the
+[questions that it stops](profiles.md#start-box-core), and draws the activity view only while the operator opens it. It captures startup stderr before the agent starts. Redirected runs inherit the streams.
 
 **Rejected.** Start Box Core as a child and wait: `box` must then forward each signal and the exit
 status.
