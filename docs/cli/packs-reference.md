@@ -312,10 +312,10 @@ env-var-locations = { command = "references", args = "references", env = "refere
 env-var-syntax = "{env:NAME}"
 ```
 
-`env-var-locations` takes the names that `box` reads. In a row with `types` or `fields`, `command` can also
-be one list, of the program and its arguments. The agent's copy keeps the agent's names and that list.
-An entry with no command and no URL is a setting and not a server, such as a timeout for all servers. It
-stays out of the box.
+In `env-var-locations`, `command`, `args`, and `env` keep the names that `box` reads. In a row with `types` or
+`fields`, `command` can also be one list, of the program and its arguments. The agent's copy keeps the agent's
+names and that list. With `types`, an entry with another `type` or with none is no server, such as a timeout for
+all servers. It stays out of the box, with no line about it.
 
 ## `[[model-providers]]` in a pack
 

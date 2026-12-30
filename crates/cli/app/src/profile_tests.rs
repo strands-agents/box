@@ -13229,7 +13229,7 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = \"env\"",
-            "`mcp-servers[0] fields` is a table from the agent's names to box's; box's are type, command",
+            "`mcp-servers[0] fields` is a table from the agent's names to box's; box's are command, args",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",

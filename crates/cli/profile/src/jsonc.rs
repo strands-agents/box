@@ -3,7 +3,7 @@
 /// `text` as plain JSON, with each comment and trailing comma as spaces, so that an error keeps its
 /// line and column. What VS Code's `jsonc-parser` refuses stays no JSON.
 pub(crate) fn to_json(text: &str) -> String {
-    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rest = text;
     let mut json = String::with_capacity(rest.len());
     // the last comma, while only white space and comments follow it
     let mut comma = None;
@@ -11,7 +11,11 @@ pub(crate) fn to_json(text: &str) -> String {
     while let Some(first) = rest.chars().next() {
         let comment = match rest.get(..2) {
             Some("//") => Some(rest.find(['\n', '\r']).unwrap_or(rest.len())),
-            Some("/*") => rest[2..].find("*/").map(|end| end + 4),
+            Some("/*") => match rest[2..].find("*/") {
+                Some(end) => Some(end + 4),
+                // no JSON, so nothing after it counts
+                None => return json + rest,
+            },
             _ => None,
         };
         let length = comment.unwrap_or_else(|| match first {
@@ -63,7 +67,7 @@ mod tests {
 
     #[test]
     fn comments_and_trailing_commas_go_and_strings_stay() {
-        let text = "\u{feff}{\n  // \"quotes\" and /* a block */\n  \"url\": \"https://a.example/x//y\", /* a\n \
+        let text = "{\n  // \"quotes\" and /* a block */\n  \"url\": \"https://a.example/x//y\", /* a\n \
                     block */\n  \"//k\": \"/* text */ // text\",\n  \"escaped\": \"a\\\"//b\\\\\",\n  \
                     \"list\": [1, 2, /* last */ ],\r\n  \"tail\": {\"a\": 1,} // end\r}";
         assert_eq!(

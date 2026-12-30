@@ -705,8 +705,8 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    /// `entry` in box's words, with a `command` list as `command` and `args`, or `None` when it is no
-    /// server, such as a timeout for all of them.
+    /// `entry` in box's words, with a `command` list as `command` and `args`, or `None` when the
+    /// harness takes it for no server, by a `type` that `types` lacks.
     fn read(&self, entry: &Value) -> Option<Value> {
         if *self == Self::default() {
             return Some(entry.clone());
@@ -720,10 +720,9 @@ impl Shape {
                 None => fields.insert(name.clone(), value.clone()),
             };
         }
-        if let Some(kind) = fields.get_mut("type")
-            && let Some(transport) = kind.as_str().and_then(|kind| self.types.get(kind))
-        {
-            *kind = transport.as_str().into();
+        if !self.types.is_empty() {
+            let kind = fields.get_mut("type")?;
+            *kind = self.types.get(kind.as_str()?)?.as_str().into();
         }
         if let Some(Value::Array(words)) = fields.get("command")
             && let Some((program, args)) = words.split_first()
@@ -732,9 +731,7 @@ impl Shape {
             fields.insert("command".into(), program);
             fields.insert("args".into(), args);
         }
-        // a table there is a server of its own, in a table of servers inside this one
-        let holds = |field: &str| fields.get(field).is_some_and(|value| !value.is_object());
-        (holds("command") || holds("url")).then_some(Value::Object(fields))
+        Some(Value::Object(fields))
     }
 
     /// `value`, what the import made of [`Self::read`] of `entry`, in the harness's words again.
@@ -747,7 +744,7 @@ impl Shape {
             let renamed = self.fields.iter().find(|(_, field)| *field == own);
             renamed.map_or(own, |(name, _)| name).to_string()
         };
-        if let (Some(kind), Some(written)) = (fields.get_mut("type"), entry.get(name("type"))) {
+        if let (Some(kind), Some(written)) = (fields.get_mut("type"), entry.get("type")) {
             kind.clone_from(written);
         }
         let words = entry.get(name("command")).and_then(Value::as_array);
@@ -9976,9 +9973,9 @@ mod tests {
             "off": {"type": "web", "url": "https://off.example.com/mcp", "enabled": false},
             "script": {"type": "process", "run": ["node", "a.js"], "variables": {"KEY": "typed"}},
             "filed": {"type": "process", "run": ["tool"], "variables": {"KEY": "{file:~/.key}"}},
-            "other": {"type": "socket", "run": []},
+            "empty": {"type": "process", "run": []},
             "timeout": {"startup": 9000},
-            "servers": {"url": {"type": "web", "url": "https://inner.example.com/mcp"}},
+            "servers": {"type": {"type": "web", "url": "https://inner.example.com/mcp"}},
         });
         let file = host.file(
             ".agent/settings.json",
@@ -9994,12 +9991,12 @@ mod tests {
         assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("a-key"));
         assert_eq!(mcp["remote"]["secret"]["ref"].as_str(), Some("env://TOKEN"));
         let expected = [
+            ("empty", "`command` is not a string"),
             (
                 "filed",
                 "has a value in its env that reads a file with `{file:...}`",
             ),
             ("off", "is turned off (enabled = false)"),
-            ("other", "uses type socket"),
             ("script", "runs node, which runs a script"),
         ];
         let reasons = reasons(&servers);
@@ -10017,9 +10014,9 @@ mod tests {
         assert_eq!(servers.configs[0].servers, *written);
     }
 
-    /// As the harness, which reads no switch without its server.
+    /// As the harness, which drops an entry with no `type` of its own.
     #[test]
-    fn a_later_file_replaces_a_server_and_a_switch_alone_replaces_none() {
+    fn a_later_file_replaces_a_server_only_with_one_that_the_agent_takes() {
         let host = Host::new();
         let web =
             |host: &str| serde_json::json!({"type": "web", "url": format!("https://{host}/")});
@@ -10030,18 +10027,20 @@ mod tests {
         let rows = [
             write(
                 "a.json",
-                serde_json::json!({"kept": web("kept.example"), "moved": web("old.example")}),
+                serde_json::json!({"kept": web("kept.example"), "moved": web("old.example"),
+                    "typed": web("typed.example")}),
             ),
             write(
                 "b.json",
-                serde_json::json!({"kept": {"enabled": false}, "moved": web("new.example")}),
+                serde_json::json!({"kept": {"enabled": false}, "moved": web("new.example"),
+                    "typed": {"type": "http", "url": "https://other.example/"}}),
             ),
         ];
         let mut mcp = toml::Table::new();
         let servers = host.detect(&rows, &mut mcp);
         assert_eq!(reasons(&servers), []);
-        let expected =
-            serde_json::json!({"kept": web("kept.example"), "moved": web("new.example")});
+        let expected = serde_json::json!({"kept": web("kept.example"), "moved": web("new.example"),
+                "typed": web("typed.example")});
         assert_eq!(
             serde_json::Value::Object(servers.configs[0].servers.clone()),
             expected
@@ -10061,8 +10060,7 @@ mod tests {
                 "ignored": {"type": "process", "run": ["tool", "--x"], "env": {"KEY": "ops_real"}},
                 "noted": {"type": "process", "run": ["tool"], "notes": {"mine": ["is ops_real"]}},
                 "set": {"type": "process", "run": ["tool", "--set"], "variables": {"KEY": "ops_real"}},
-                "started": {"type": "process", "run": ["ops_real", "--started"]},
-                "typed": {"type": "ops_real", "run": ["tool", "--typed"]}
+                "started": {"type": "process", "run": ["ops_real", "--started"]}
             }}"#,
         );
         let mut mcp = toml::Table::new();
@@ -10076,7 +10074,6 @@ mod tests {
                 "noted": {"type": "process", "run": ["tool"]},
                 "set": {"type": "process", "run": ["tool", "--set"]},
                 "started": {"type": "process"},
-                "typed": {"run": ["tool", "--typed"]},
             })
         );
         assert!(!format!("{:?}", reasons(&servers)).contains("ops_real"));
