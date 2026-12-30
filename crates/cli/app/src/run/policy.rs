@@ -547,7 +547,7 @@ pub(super) mod tests {
             .prepare("saved", &workspace, None)
             .unwrap();
         assert_eq!(
-            launch.optional_routes,
+            launch.optional_routes.lines(),
             ["none in the box; 1 without a key here"]
         );
         let saved = std::process::Command::new("/usr/bin/sqlite3")
