@@ -118,6 +118,7 @@ impl ProfilePolicy {
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
                 saved_logins: Some(self.saved_logins.clone()),
+                shared: None,
             },
         )
         .map_err(|error| error.to_string())?;
@@ -447,7 +448,8 @@ pub(super) mod tests {
             let launcher = Launcher::from_host()
                 .home(home)
                 .environment(&[])
-                .search_path("/usr/bin:/bin");
+                .search_path("/usr/bin:/bin")
+                .no_ask(true);
             let file = folder.join("profile.toml").display().to_string();
             let launch = launcher.prepare(&file, &workspace, None).unwrap();
             Self {

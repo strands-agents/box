@@ -438,7 +438,8 @@ pub(crate) struct Source {
     pub(crate) env_var_locations: BTreeMap<String, Role>,
     /// How the harness writes a variable in a string, such as `${NAME}`.
     pub(crate) env_var_syntax: Option<Syntax>,
-    /// Why `box` does not read the file, when it lies where a box can write.
+    /// Why `box` does not read the file, when a box can write it or a step on the way to it, or when
+    /// a secret source protects it.
     pub(crate) refused: Option<String>,
 }
 
@@ -944,7 +945,10 @@ pub(crate) fn detect(
                 withheld: false,
             });
         }
-        let entry = (row.file.clone(), read(row, &mut documents, &mut found));
+        let entry = (
+            row.file.clone(),
+            read(row, sources, &mut documents, &mut found),
+        );
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
@@ -1610,11 +1614,15 @@ struct Found(
 /// file is read and parsed once, in `documents`.
 fn read(
     row: &Source,
+    sources: &mut impl Sources,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, Found>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
+    }
+    if let Err(reason) = sources.check_settings(&row.file) {
+        return Reading::NotRead(reason);
     }
     let document = documents
         .entry((row.file.clone(), row.kind))
@@ -2092,7 +2100,7 @@ fn query_keys(url: &str, syntax: Option<&Syntax>) -> Result<(String, Vec<Key>), 
 }
 
 /// Whether `name` is a variable name: a letter or `_`, then letters, digits, and `_`.
-fn is_variable(name: &str) -> bool {
+pub(crate) fn is_variable(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -3247,7 +3255,12 @@ fn stays(path: &Path, real: &Path, what: &str, context: &Context<'_>) -> Result<
     check_links(path, real, what, context.home, &roots)
 }
 
-/// Check each link that selects an MCP executable, script, or project.
+/// Check each link on the way to a program, a script, a project, or a filesystem entry.
+///
+/// [`Refusals::check_steps`] has another rule on purpose. It refuses each step in a refused root,
+/// because a box can replace a plain folder there with a link. This one refuses only a link there,
+/// because its callers decide on their own whether the path may lie there. It also checks that no
+/// step changes during the walk.
 pub(crate) fn check_links(
     path: &Path,
     real: &Path,
@@ -3539,6 +3552,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                cloned: None,
             }
         }
 

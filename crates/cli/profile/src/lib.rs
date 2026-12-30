@@ -21,6 +21,7 @@ mod program;
 pub mod reference;
 pub mod render;
 pub mod saved_logins;
+pub mod shared;
 pub mod storage_edit;
 pub mod storage_files;
 pub mod storage_sync;

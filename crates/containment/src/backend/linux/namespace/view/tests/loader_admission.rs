@@ -413,6 +413,7 @@ fn stated_byte_grants_admit_only_immutable_dependency_bytes() {
         for operation in [Operation::Read, Operation::Write, Operation::Exec] {
             for scope in [Scope::File, Scope::Root] {
                 let (_directory, program, note, config) = fixture();
+                std::fs::write(&note, synthetic_elf(None, &[], None)).unwrap();
                 let grant = if scope == Scope::Root {
                     note.parent().unwrap()
                 } else {
@@ -456,7 +457,7 @@ fn dependency_mounts_refuse_leaf_or_parent_replacement() {
             for parent in [false, true] {
                 let directory = tempfile::tempdir().unwrap();
                 let home = directory.path().canonicalize().unwrap();
-                let library = planted_image(&home, "deps/library", b"admitted dependency bytes");
+                let library = planted_image(&home, "deps/library", &synthetic_elf(None, &[], None));
                 let note = planted_image(&home, "outside/library", b"ungranted operator bytes");
                 let image = if interpreter {
                     synthetic_elf(Some(library.to_str().unwrap()), &[], None)
@@ -511,7 +512,7 @@ fn race_dependency_replacement(parent: bool) {
 
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path().canonicalize().unwrap();
-    let library = planted_image(&home, "deps/library", b"admitted dependency bytes");
+    let library = planted_image(&home, "deps/library", &synthetic_elf(None, &[], None));
     let note = planted_image(&home, "outside/library", b"ungranted operator bytes");
     let program = planted_image(
         &home,
@@ -577,7 +578,9 @@ fn race_dependency_replacement(parent: bool) {
             let established = establish_every_entry(&view, root.path());
             let inside = root.path().join(library.strip_prefix("/").unwrap());
             match std::fs::read(inside) {
-                Ok(bytes) if bytes == b"admitted dependency bytes" && established => admitted += 1,
+                Ok(bytes) if bytes == synthetic_elf(None, &[], None) && established => {
+                    admitted += 1
+                }
                 Err(_) if !established => refused += 1,
                 _ => leaked += 1,
             }
@@ -606,13 +609,21 @@ fn race_dependency_replacement(parent: bool) {
 #[test]
 fn startup_groups_missing_reads_across_executables_without_inspecting_them() {
     let (_directory, program, note, config) = fixture();
-    let hidden = planted_image(note.parent().unwrap(), "hidden", b"private bytes");
+    let hidden = planted_image(
+        note.parent().unwrap(),
+        "hidden",
+        &synthetic_elf(None, &[], None),
+    );
     std::fs::write(
         &note,
         synthetic_elf(None, &[hidden.to_str().unwrap()], None),
     )
     .unwrap();
-    let second = planted_image(note.parent().unwrap(), "second", b"private bytes");
+    let second = planted_image(
+        note.parent().unwrap(),
+        "second",
+        &synthetic_elf(None, &[], None),
+    );
     std::fs::write(
         &program,
         synthetic_elf(None, &[note.to_str().unwrap()], None),
@@ -798,4 +809,274 @@ fn a_writable_hard_link_restricts_an_image_selected_through_another_path() {
         .allow(&installed, Operation::Exec, Scope::File)
         .unwrap();
     refuses_ungranted(&config, &note);
+}
+
+#[test]
+fn a_dependency_is_planned_only_as_a_shared_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let note = planted_image(&home, "notes/operator.txt", b"synthetic operator bytes\n");
+    let library = planted_image(&home, "vendor/libreal.so", &synthetic_elf(None, &[], None));
+    let note_link = home.join("bin/libnote.so");
+    let library_link = home.join("bin/libreal.so");
+    std::fs::create_dir(home.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&note, &note_link).unwrap();
+    std::os::unix::fs::symlink(&library, &library_link).unwrap();
+    let plan = |needed: &Path, read: Option<&Path>| {
+        let program = planted_image(
+            &home,
+            "bin/tool",
+            &synthetic_elf(None, &[needed.to_str().unwrap()], None),
+        );
+        let mut config = ContainmentConfig::new()
+            .allow(&program, Operation::Exec, Scope::File)
+            .unwrap()
+            .anchored_at(&home);
+        if let Some(read) = read {
+            config = config.allow(read, Operation::Read, Scope::File).unwrap();
+        }
+        MountView::plan(&config).map(|view| {
+            view.entries()
+                .iter()
+                .filter(|entry| entry.origin == MountOrigin::Library)
+                .map(|entry| entry.target.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // The control: a shared library where the program names it is planned.
+    assert_eq!(
+        plan(&library, None).unwrap(),
+        std::slice::from_ref(&library)
+    );
+    assert_eq!(
+        plan(&library_link, None).unwrap(),
+        std::slice::from_ref(&library_link),
+        "a link to a shared library elsewhere is followed"
+    );
+
+    let altered = |name: &str, offset: usize, value: u8| {
+        let mut image = synthetic_elf(None, &[], None);
+        image[offset] = value;
+        planted_image(&home, name, &image)
+    };
+    // Byte 4 holds the word size, byte 5 the byte order, and byte 16 the object type.
+    let narrow = altered("first/libreal.so", 4, 1);
+    let swapped = altered("vendor/libswapped.so", 5, 2);
+    // The dynamic table ends the image: its first entry becomes `DT_FLAGS_1` with `DF_1_PIE`.
+    let flagged = |name: &str, flags: u64| {
+        let mut image = synthetic_elf(None, &[], Some("unused"));
+        let entry = image.len() - 48;
+        image[entry..entry + 8].copy_from_slice(&0x6fff_fffb_u64.to_le_bytes());
+        image[entry + 8..entry + 16].copy_from_slice(&flags.to_le_bytes());
+        planted_image(&home, name, &image)
+    };
+    let executable = flagged("vendor/git", 0x0800_0000);
+    let now_bound = flagged("vendor/libnow.so", 1);
+    assert_eq!(
+        plan(&now_bound, None).unwrap(),
+        std::slice::from_ref(&now_bound),
+        "other flags leave a shared library a library"
+    );
+    let program_image = altered("vendor/program", 16, 2);
+
+    // A search passes over a library of another word size and takes the next directory's.
+    let searching = planted_image(
+        &home,
+        "bin/searching",
+        &synthetic_elf(
+            None,
+            &["libreal.so"],
+            Some("$ORIGIN/../first:$ORIGIN/../vendor"),
+        ),
+    );
+    let config = ContainmentConfig::new()
+        .allow(&searching, Operation::Exec, Scope::File)
+        .unwrap()
+        .anchored_at(&home);
+    let view = MountView::plan(&config).unwrap();
+    assert!(
+        view.entries()
+            .iter()
+            .all(|entry| !entry.target.starts_with(home.join("first")))
+            && view.entries().iter().any(|entry| entry.target == library),
+        "{:#?}",
+        view.entries()
+    );
+
+    for (needed, read, expected) in [
+        (&note, None, "not a shared library"),
+        (&note, Some(&note), "not a shared library"),
+        (&narrow, None, "not a shared library"),
+        (&swapped, None, "not a shared library"),
+        (&executable, None, "not a shared library"),
+        (&program_image, None, "not a shared library"),
+        (&note_link, Some(&note), "not a shared library"),
+        (&note_link, None, "not a shared library"),
+    ] {
+        let error = plan(needed, read.map(PathBuf::as_path))
+            .expect_err("the dependency must be refused")
+            .to_string();
+        assert!(error.contains(expected), "{needed:?}: {error}");
+    }
+}
+
+#[test]
+fn a_chain_another_process_can_write_gains_no_unstated_dependency_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let library = planted_image(&home, "vendor/libdep.so", &synthetic_elf(None, &[], None));
+    let program = planted_image(
+        &home,
+        "project/bin/tool",
+        &synthetic_elf(None, &[library.to_str().unwrap()], None),
+    );
+    // A process with no write grant of its own, as a tool's table gives.
+    let own = || {
+        ContainmentConfig::new()
+            .allow(&program, Operation::Exec, Scope::File)
+            .unwrap()
+            .anchored_at(&home)
+    };
+    let plans = |config: &ContainmentConfig| {
+        elf_dependencies(&program, config)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .iter()
+            .any(|dependency| dependency.resolved == library)
+    };
+    let refusal = |config: &ContainmentConfig| {
+        let error = elf_dependencies(&program, config)
+            .err()
+            .expect("the dependency needs a stated grant")
+            .to_string();
+        assert!(error.contains("1 dependencies lack read access"), "{error}");
+        error
+    };
+
+    assert!(plans(&own()), "a chain no process writes keeps its reads");
+    let elsewhere = own()
+        .state_workload_write(home.join("notes"), Scope::Root, "[agent]", &[])
+        .unwrap();
+    assert!(plans(&elsewhere), "a write elsewhere changes nothing");
+
+    let written = own()
+        .state_workload_write(home.join("project"), Scope::Root, "[agent]", &[])
+        .unwrap();
+    let error = refusal(&written);
+    assert!(
+        error.contains("[agent]") && error.contains(home.join("project").to_str().unwrap()),
+        "the refusal names the other process's grant: {error}"
+    );
+    // A directory the other process cannot change is not written, and one elsewhere changes nothing.
+    let stating = |kept: &str| {
+        own().state_workload_write(
+            home.join("project"),
+            Scope::Root,
+            "[agent]",
+            &[PathBuf::from(kept)],
+        )
+    };
+    let bin = home.join("project/bin");
+    assert!(
+        plans(&stating(bin.to_str().unwrap()).unwrap()),
+        "a kept directory holds the program"
+    );
+    refusal(&stating(home.join("project/other").to_str().unwrap()).unwrap());
+    assert!(stating("project/bin").is_err(), "a relative kept directory");
+    let reloaded = stating(bin.to_str().unwrap()).unwrap().to_json().unwrap();
+    assert!(plans(&ContainmentConfig::from_json(&reloaded).unwrap()));
+    let both = written
+        .clone()
+        .state_workload_write(home.join("notes"), Scope::Root, "[tool.other]", &[])
+        .unwrap();
+    let error = refusal(&both);
+    assert!(
+        error.contains("[agent]") && !error.contains("[tool.other]"),
+        "the refusal names only the grant that holds the program: {error}"
+    );
+    let planned = MountView::plan(&written)
+        .expect_err("the view needs a stated grant")
+        .to_string();
+    assert!(
+        planned.contains("lack read access") && planned.contains("[agent]"),
+        "{planned}"
+    );
+    let json = written.to_json().unwrap();
+    refusal(&ContainmentConfig::from_json(&json).unwrap());
+    let project = home.join("project");
+    // Only the stated write becomes relative: no grant of the process names the notes.
+    let json = elsewhere.to_json().unwrap();
+    let relative = json.replace(home.join("notes").to_str().unwrap(), "notes");
+    assert_ne!(relative, json);
+    let error = ContainmentConfig::from_json(&relative)
+        .expect_err("a relative stated write is refused")
+        .to_string();
+    assert!(error.contains("notes"), "{error}");
+    assert!(
+        own()
+            .state_workload_write("project", Scope::Root, "[agent]", &[])
+            .is_err()
+    );
+    assert!(
+        own()
+            .state_workload_write(&project, Scope::Dir, "[agent]", &[])
+            .is_err()
+    );
+    refusal(
+        &own()
+            .state_workload_write(&program, Scope::File, "[agent]", &[])
+            .unwrap(),
+    );
+    refusal(
+        &own()
+            .state_workload_write(home.join("vendor"), Scope::Root, "[tool.other]", &[])
+            .unwrap(),
+    );
+
+    let stated = written
+        .allow(&library, Operation::Read, Scope::File)
+        .unwrap();
+    assert!(plans(&stated), "a stated read admits the dependency");
+
+    // Only a link on the way to the library lies in the other process's tree.
+    // The link is a directory, so the library's own entry stays in the directory that holds it.
+    let linked = home.join("links/vendor");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(home.join("vendor"), &linked).unwrap();
+    let link = linked.join("libdep.so");
+    std::fs::write(
+        &program,
+        synthetic_elf(None, &[link.to_str().unwrap()], None),
+    )
+    .unwrap();
+    assert!(plans(&own()), "a link no process writes keeps its reads");
+    refusal(
+        &own()
+            .state_workload_write(home.join("links"), Scope::Root, "[agent]", &[])
+            .unwrap(),
+    );
+
+    // A second name of the library can lie in any tree, and one named exactly is the same file.
+    std::fs::write(
+        &program,
+        synthetic_elf(None, &[library.to_str().unwrap()], None),
+    )
+    .unwrap();
+    let alias = home.join("aliases/libdep.so");
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::fs::hard_link(&library, &alias).unwrap();
+    std::fs::create_dir(home.join("notes")).unwrap();
+    refusal(&elsewhere);
+    // A tree on another filesystem, or one that is gone, cannot hold a second name.
+    for tree in [Path::new("/proc"), &home.join("absent")] {
+        let apart = own()
+            .state_workload_write(tree, Scope::Root, "[agent]", &[])
+            .unwrap();
+        assert!(plans(&apart), "{tree:?} holds no second name");
+    }
+    refusal(
+        &own()
+            .state_workload_write(&alias, Scope::File, "[agent]", &[])
+            .unwrap(),
+    );
 }

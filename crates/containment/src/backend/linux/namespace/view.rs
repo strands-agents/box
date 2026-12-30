@@ -366,7 +366,7 @@ impl MountView {
             }
         }
 
-        missing.require_complete(MECHANISM)?;
+        missing.require_complete(config, MECHANISM)?;
 
         // Enclosing mounts and canonical sources precede the entries that depend on them.
         entries[scaffold..].sort_by_key(|entry| entry.target.components().count());
@@ -1742,6 +1742,8 @@ struct ImageNeeds {
     needed: Vec<String>,
     runpath: Option<Vec<String>>,
     rpath: Vec<String>,
+    /// Whether `DT_FLAGS_1` marks the image as a position-independent executable.
+    executable: bool,
 }
 
 /// An image's search directories and its shared RPATH ancestry.
@@ -1841,7 +1843,7 @@ fn elf_dependencies(
     let mut missing = MissingReads::default();
     let dependencies =
         collect_elf_dependencies(executable, config, &mut missing, &mut BTreeSet::new())?;
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(config, MECHANISM)?;
     Ok(dependencies)
 }
 
@@ -2005,14 +2007,14 @@ fn require_loadable(
         },
     )?;
     require_not_refused(config, &granted, MECHANISM)?;
-    if restricted
-        && !inside_loader_directory(&granted.resolved)
-        && !stated_grant_reaches(config, &granted.resolved)
-    {
+    let reached = inside_loader_directory(&granted.resolved)
+        || stated_grant_reaches(config, &granted.resolved);
+    if restricted && !reached {
         missing.add(&granted.resolved, image);
         return Ok(None);
     }
     let file = Rc::new(open_dependency(&granted.resolved)?);
+    require_shared_object(image, &granted.resolved, &file)?;
     if !config.broad_exec()
         && !config.authorizations().iter().any(|grant| {
             grant.operation == Operation::Exec
@@ -2040,6 +2042,44 @@ fn require_loadable(
         )));
     }
     Ok(Some((granted.resolved, file, restricted)))
+}
+
+/// Whether `file` is a 64-bit little-endian ELF shared object and not a position-independent executable.
+fn is_shared_object(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::FileExt as _;
+
+    const ET_DYN: u16 = 3;
+    // `e_ident` holds the magic, class, and byte order; `e_type` follows it at byte 16.
+    let mut header = [0u8; 18];
+    file.read_exact_at(&mut header, 0).is_ok()
+        && &header[..4] == b"\x7fELF"
+        && header[4] == 2
+        && header[5] == 1
+        && u16::from_le_bytes([header[16], header[17]]) == ET_DYN
+        // A position-independent executable is `ET_DYN` too, and the loader refuses to load one.
+        && !file
+            .try_clone()
+            .ok()
+            .and_then(|mut file| image_needs_from_file(&mut file).ok())
+            .is_some_and(|needs| needs.executable)
+}
+
+/// Refuse a dependency that is not a 64-bit little-endian ELF shared object.
+fn require_shared_object(
+    image: &Path,
+    library: &Path,
+    file: &std::fs::File,
+) -> Result<(), ContainmentError> {
+    if is_shared_object(file) {
+        return Ok(());
+    }
+    Err(refusal(format!(
+        "'{}' needs {:?}, which is not a shared library. \
+         Only a 64-bit little-endian ELF shared object is mounted as a dependency. \
+         Correct the program's library list or search path.",
+        image.display(),
+        library
+    )))
 }
 
 fn inside_loader_directory(identity: &Path) -> bool {
@@ -2086,7 +2126,21 @@ fn resolve_needed(name: &str, search: Option<&LibrarySearch>) -> Option<PathBuf>
         .flat_map(|entry| entry.directories.iter().map(PathBuf::as_path))
         .chain(LIBRARY_DIRECTORIES.iter().map(Path::new))
         .map(|directory| folded(&directory.join(name)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| candidate.is_file() && !is_foreign_elf(candidate))
+}
+
+/// Whether `candidate` is an ELF of another word size, which the loader passes over.
+fn is_foreign_elf(candidate: &Path) -> bool {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+
+    let mut ident = [0u8; 5];
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(candidate)
+        .is_ok_and(|file| file.read_exact_at(&mut ident, 0).is_ok())
+        && &ident[..4] == b"\x7fELF"
+        && ident[4] != 2
 }
 
 /// Whether `resolved` is one of the directories the loader maps code from.
@@ -2249,6 +2303,8 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
     const DT_STRTAB: u64 = 5;
     const DT_RPATH: u64 = 15;
     const DT_RUNPATH: u64 = 29;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
 
     // Two passes over the table: `DT_STRTAB` may appear after the `DT_NEEDED` entries.
     let mut string_table_address = None;
@@ -2264,6 +2320,7 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
             DT_STRTAB => string_table_address = Some(value),
             DT_RUNPATH => runpath_offsets.push(value),
             DT_RPATH => rpath_offsets.push(value),
+            DT_FLAGS_1 => needs.executable = value & DF_1_PIE != 0,
             _ => {}
         }
     }
@@ -5260,7 +5317,7 @@ mod tests {
     fn dependency_cycles_and_repeated_interpreters_terminate_without_duplicate_images() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let interpreter = planted_image(root, "loader", b"loader");
+        let interpreter = planted_image(root, "loader", &synthetic_elf(None, &[], None));
         let interpreter = interpreter.to_str().unwrap();
         let first = planted_image(
             root,
@@ -5363,7 +5420,11 @@ mod tests {
                 "program",
                 &synthetic_elf(None, &["fixture.so"], Some("$ORIGIN")),
             );
-            planted_image(directory.path(), "fixture.so", b"library");
+            planted_image(
+                directory.path(),
+                "fixture.so",
+                &synthetic_elf(None, &[], None),
+            );
             assert_eq!(
                 elf_dependencies(&program, &ContainmentConfig::new())
                     .unwrap()
