@@ -3,8 +3,9 @@
 # so a box offers the providers that the agent on your machine offers, and this pack permits no host whose
 # key you do not hold.
 # The routes come from scripts/model_providers.py, which records the host and the header that OpenCode
-# 2.6.4 sends each key to; a release carries them, and a run never reads a host from a download, because
-# a key must not follow a host that a download names. Left out:
+# 2.6.4 sends each key to. Its check compares each one with the list of providers in OpenCode's repository,
+# and passes for 2.7.0. A release carries the routes, and a run never reads a host from a download, because a
+# key must not follow a host that a download names. Left out:
 # - @box/anthropic, @box/openai, and @box/bedrock hold their own providers;
 # - Azure, Vertex AI, Cloudflare, Databricks, Snowflake, Neon, and Infomaniak: your account or
 #   resource name is part of the address;
@@ -298,7 +299,8 @@ tokengo = { optional = true, destinations = ["api.tokengo.com"], secret = { ref 
 tokenharbor = { optional = true, destinations = ["tokenharbor.ai"], secret = { ref = "env://TOKENHARBOR_API_KEY" } }
 tokenify = { optional = true, destinations = ["api.tokenify.dev"], secret = { ref = "env://TOKENIFY_API_KEY" } }
 tokenlab = { optional = true, destinations = ["api.tokenlab.sh"], secret = { ref = "env://TOKENLAB_API_KEY" } }
-tokenrouter = { optional = true, destinations = ["api.tokenrouter.com"], secret = { ref = "env://TOKENROUTER_API_KEY" } }
+tokenrouter = { optional = true, destinations = ["api.tokenrouter.com/v1/chat/completions"], secret = { ref = "env://TOKENROUTER_API_KEY" } }
+tokenrouter-messages = { optional = true, destinations = ["api.tokenrouter.com/v1/messages"], secret = { ref = "env://TOKENROUTER_API_KEY", header = "x-api-key" } }
 tokenwatt = { optional = true, destinations = ["api.tokenwatt.io"], secret = { ref = "env://TOKENWATT_API_KEY" } }
 trustedrouter = { optional = true, destinations = ["api.trustedrouter.com"], secret = { ref = "env://TRUSTEDROUTER_API_KEY" } }
 trustedtokens = { optional = true, destinations = ["api.trustedtokens.eu"], secret = { ref = "env://TRUSTEDTOKENS_API_KEY" } }

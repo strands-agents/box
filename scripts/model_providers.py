@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Write the routes of resources/packs/model-providers/pack.toml.
+"""Write and check the routes of resources/packs/model-providers/pack.toml.
 
-  model_providers.py observe --opencode PROGRAM --catalog api.json --out seen.jsonl
-  model_providers.py write --catalog api.json --seen seen.jsonl
+  model_providers.py check --catalog snapshot.txt
+  model_providers.py observe --opencode PROGRAM --catalog snapshot.txt --out seen.jsonl
+  model_providers.py write --catalog snapshot.txt --seen seen.jsonl
+
+The catalog is OpenCode's own list of providers, the one in its program:
+packages/core/src/models-dev/snapshot.txt in https://github.com/anomalyco/opencode, at the tag of a release.
+
+`check` compares each route with the catalog, and fails when a route sends its key to a host, or in a
+header, that the catalog does not have for that provider, and when a provider's chat API has no route. It
+then names each host in another domain than the provider's documentation: a person looks at those.
 
 `observe` gives OpenCode a made-up key for each provider of its catalog and one prompt for each way it
 calls a provider, behind a proxy that dials nothing: the proxy ends TLS with a certificate of its own,
@@ -11,7 +19,6 @@ into one optional route for each provider. The catalog names each provider and i
 OpenCode sends decides the host and the header. OpenCode takes that host from the catalog, which other
 people write, so a wrong entry there becomes a wrong row here. `write` names each host that is new or
 changed: check each one against the provider's own documentation before you commit it.
-The catalog is https://models.opencode.ai/api.json.
 """
 import argparse, collections, concurrent.futures, http.server, json, os, pathlib, re, socketserver, ssl
 import subprocess, tempfile, threading, time, urllib.parse
@@ -27,6 +34,8 @@ USER_HOST = {"azure", "azure-cognitive-services", "cloudflare-ai-gateway", "clou
 SIGN_IN = {"github-copilot"}
 # The API whose clients send the key in each header, for the name of a provider's second route.
 API = {"x-api-key": "messages", "x-goog-api-key": "gemini"}
+ROUTE = re.compile(r'"?([\w.-]+)"? = \{ optional = true, destinations = (\[.*?\]), '
+                   r'secret = \{ ref = "env://(\w+)"(?:, header = "([\w-]+)")? \} \}')
 ENDPOINT = re.compile(r"/(chat/completions|responses|messages|interactions|models/.+:\w+|chat|embeddings)$")
 
 
@@ -116,10 +125,10 @@ def observe(options):
             time.sleep(1)
             offered = set(opencode("models").split())
         for name, entry in asked.items():
-            for model, about in entry["models"].items():
-                own = about.get("provider") or {}
-                if f"{name}/{model}" in offered:
-                    calls.setdefault((name, own.get("npm") or entry["npm"], own.get("api")), model)
+            for model in entry["models"].values():
+                if model["type"] == "chat" and f"{name}/{model['id']}" in offered:
+                    api = chat_api(model)
+                    calls.setdefault((name, package(api), api["base_url"]), model["id"])
 
         def prompt(call):
             try:
@@ -164,6 +173,66 @@ def rows(catalog, notes):
     return found, silent
 
 
+def package(api):
+    sdk = api.get("sdk") or {}
+    return sdk.get("opencodeai") or sdk.get("aisdk")
+
+
+def chat_api(model):
+    """The API that OpenCode calls a chat model with: the recommended one, or the first with a package."""
+    apis = {name: api for name, api in model["api"].items() if package(api)}
+    return apis.get(model.get("recommended_api")) or next(iter(apis.values()), None)
+
+
+def call(api):
+    """The host, the base path, and the header of the key of an API, from its package's code in ai/src/providers."""
+    url = urllib.parse.urlsplit(api["base_url"])
+    messages = re.search(r"/(anthropic(-compatible)?|opencode/messages)$", package(api))
+    google = re.search(r"/(google|opencode/gemini)(/|$)", package(api))
+    return url.netloc, url.path.rstrip("/"), "x-api-key" if messages else "x-goog-api-key" if google else "authorization"
+
+
+def check(options):
+    catalog = json.loads(pathlib.Path(options.catalog).read_text())
+    wrong, read, routes = [], [], collections.defaultdict(list)
+    lines = PACK.read_text().split("[egress]\n")[1].splitlines()
+    for line in lines:
+        name, places, variable, header = ROUTE.fullmatch(line).groups()
+        named = [one for one in catalog if f"{name}-".startswith(f"{one}-") and variable in catalog[one]["env"]]
+        if not named:
+            wrong.append(f"{name}: the catalog has no such provider that takes {variable}")
+            continue
+        provider = max(named, key=len)
+        entry = catalog[provider]
+        calls = {call(api) for model in entry["models"].values() for api in model["api"].values() if package(api)}
+        for place in json.loads(places):
+            host, _, path = place.partition("/")
+            routes[provider].append((host, f"/{path}" if path else "", header or "authorization"))
+            if not any(goes(one, routes[provider][-1]) for one in calls):
+                wrong.append(f"{name}: the catalog has no {routes[provider][-1]}, only {sorted(calls)}")
+            if domain(host) != domain(urllib.parse.urlsplit(entry["doc"]).netloc):
+                read.append(f"{name}: {host}, documented at {entry['doc']}")
+    missing = {(provider, *call(chat_api(model))) for provider in set(catalog) & set(routes)
+               for model in catalog[provider]["models"].values() if model["type"] == "chat" and chat_api(model)}
+    wrong += [f"{provider}: no route for {place}" for provider, *place in sorted(missing)
+              if not any(goes(place, one) for one in routes[provider])]
+    without = sorted(set(catalog) - set(routes) - OWN_PACK - USER_HOST - SIGN_IN)
+    print(f"{len(lines)} routes of {len(routes)} providers: {len(wrong)} wrong, {len(read)} to read")
+    print(f"No route for {', '.join(without)}")
+    print("\n".join(["", "Wrong:", *wrong, "", "In another domain than the provider's documentation:", *read]))
+    raise SystemExit(bool(wrong))
+
+
+def goes(one, route):
+    """Whether a call and a route have one host and header, and one's path starts with the other's."""
+    (host, path, header), (other, prefix, own) = one, route
+    return (host, header) == (other, own) and (f"{path}/".startswith(f"{prefix}/") or f"{prefix}/".startswith(f"{path}/"))
+
+
+def domain(host):
+    return ".".join(host.split(":")[0].split(".")[-2:])
+
+
 def hosts(text):
     return dict(re.findall(r'^"?([\w.-]+)"? = .*?destinations = (\[[^]]*\])', text, re.MULTILINE))
 
@@ -199,14 +268,10 @@ def write(options):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
-    for run in (observe, write):
+    for run, needs in ((check, []), (observe, ["--opencode", "--out"]), (write, ["--seen"])):
         command = commands.add_parser(run.__name__)
         command.set_defaults(run=run)
-        command.add_argument("--catalog", required=True)
-        if run is observe:
-            command.add_argument("--opencode", required=True)
-            command.add_argument("--out", required=True)
-        else:
-            command.add_argument("--seen", required=True)
+        for option in ["--catalog", *needs]:
+            command.add_argument(option, required=True)
     options = parser.parse_args()
     options.run(options)

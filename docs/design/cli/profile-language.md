@@ -1091,10 +1091,12 @@ entry can copy the variable of a route that a run leaves out. `@box/bedrock`, `@
 and `@box/openai` declare `<provider>.optional`, false by default, so a Claude Code or Codex profile
 still stops without its key. Each route of `@box/model-providers` is optional.
 
-`scripts/model_providers.py` writes the routes of `@box/model-providers`. It gives OpenCode a
+`scripts/model_providers.py` writes and checks the routes of `@box/model-providers`. It gives OpenCode a
 made-up key for each provider of its catalog, and records the host, the path, and the header that
 each key goes to, behind a proxy that dials nothing. The routes ship with the release and change
-only with a reviewed diff. `box` never reads a host from the catalog that OpenCode downloads,
+only with a reviewed diff. Its `check` compares each route with the list of providers in OpenCode's own
+repository: the variable, the host, the path, and the header, and names each host that is in another
+domain than the provider's documentation, for a person to look at. `box` never reads a host from the catalog that OpenCode downloads,
 because the catalog's owner could then send a key to any host.
 
 ## Routes with only `destinations`
