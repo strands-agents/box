@@ -2449,12 +2449,12 @@ fn key_variables(entry: &toml::Value) -> Vec<&str> {
         .collect()
 }
 
-/// Each variable that the `secret` of the telemetry target `entry` reads, as
+/// Each variable that the `secret.ref` of the telemetry target `entry` reads, as
 /// `reference::credential_variables` reads a reference.
 fn telemetry_variables(entry: &toml::Value) -> Vec<String> {
     let mut found = Vec::new();
-    if let Some(secret) = entry.get("secret") {
-        crate::reference::credential_variables(secret, &mut found);
+    if let Some(reference) = entry.get("secret").and_then(|secret| secret.get("ref")) {
+        crate::reference::credential_variables(reference, &mut found);
     }
     found
 }
@@ -6878,7 +6878,7 @@ mod tests {
              [logs]\nkind = \"otlp\"\ndestination = \"https://logs.example.com\"\n\
              secret = { ref = \" secret://LOGS_TOKEN \", header = \"x-api-key\" }\n\
              [signed]\nkind = \"otlp\"\ndestination = \"https://signed.example.com\"\n\
-             secret.ref = \"aws://OWN_KEY\"",
+             secret = { ref = \"aws://OWN_KEY\", prefix = \"env://OWN_KEY\" }",
         )
         .expect("TOML");
         let file = host.file(
@@ -6915,7 +6915,8 @@ mod tests {
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
             ["own"],
-            "a server whose key no target reads from the environment comes in"
+            "a server whose key no target reads from the environment comes in, and only the \
+             `ref` of a target names its key"
         );
         assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
     }
