@@ -289,7 +289,7 @@ bracketed paste is never cut: one that starts below the limit arrives whole, how
 
 At the end of a run, the terminal can still owe the agent an answer, such as where the cursor is, and the
 shell would take it for typed text. When the agent asked anything in the last second that `box` read the
-terminal, `box` asks where the cursor is too, in four random columns, and reads up to that answer. A
+terminal, `box` asks where the cursor is too, in four random places, and reads up to that answer. A
 terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
 the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
 nothing more, and what the user typed is for the shell.
@@ -303,9 +303,10 @@ can still spell a path: the clipboard, where the terminal lets a program read it
 ([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
 
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
-this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. What
-comes later than that lands at the prompt: the answer to the agent, and up to four short ones to `box`.
-So does an answer that takes more than a second when the run ends meanwhile, because the question no
+this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
+starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
+the prompt: from a terminal slower than that, from an agent that asked more than the terminal answers in
+that time, and an answer that takes more than a second when the run ends meanwhile, because the question no
 longer counts then.
 
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool

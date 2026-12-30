@@ -14,6 +14,8 @@ use super::{Terminal, write_until};
 pub(super) const WAIT: Duration = Duration::from_secs(1);
 /// The same for a terminal that has answered in this run, so the answer comes, over a slow line too.
 pub(super) const SLOW_WAIT: Duration = Duration::from_secs(5);
+/// How long the shell waits at most while answers keep coming.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// Read the input up to the answer to a question of `box`, which the terminal sends after each answer
 /// that it owes the agent, and leave what the user types after that to the shell.
@@ -23,8 +25,9 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
     } else {
         WAIT
     };
-    let deadline = Instant::now() + wait;
-    let (question, answer) = question(terminal.size.ws_col)?;
+    let last = Instant::now() + LONGEST_WAIT;
+    let mut deadline = Instant::now() + wait;
+    let (question, answer) = question(terminal.size.ws_row, terminal.size.ws_col)?;
     write_until(&mut terminal.output, question.as_bytes(), deadline)?;
     let mut input = Vec::new();
     let mut bytes = [0; 64];
@@ -51,26 +54,30 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
         let missing = (answer.len() - here).min(bytes.len());
         match nix::unistd::read(ready.fd, &mut bytes[..missing]) {
             Ok(0) => return Ok(()),
-            Ok(count) => input.extend_from_slice(&bytes[..count]),
+            Ok(count) => {
+                input.extend_from_slice(&bytes[..count]);
+                // An answer, and not text that the user types, shows that the next one comes too
+                if bytes[..count].contains(&0x1b) {
+                    deadline = last.min(Instant::now() + wait);
+                }
+            }
             Err(Errno::EINTR | Errno::EAGAIN) => {}
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-/// A question that every terminal answers, and its answer: where the cursor is, in four random columns,
+/// A question that every terminal answers, and its answer: where the cursor is, in four random places,
 /// because the agent could ask any fixed question too.
-fn question(columns: u16) -> io::Result<(String, String)> {
-    let mut random = [0; 8];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let columns = random
-        .chunks(2)
-        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]) % columns + 1);
+fn question(rows: u16, columns: u16) -> io::Result<(String, String)> {
+    let mut random = [[0; 2]; 8];
+    File::open("/dev/urandom")?.read_exact(random.as_flattened_mut())?;
     let mut question = String::from("\x1b7");
     let mut answer = String::new();
-    for column in columns {
-        question += &format!("\x1b[1;{column}H\x1b[6n");
-        answer += &format!("\x1b[1;{column}R");
+    for place in random.map(u16::from_ne_bytes).chunks(2) {
+        let (row, column) = (place[0] % rows + 1, place[1] % columns + 1);
+        question += &format!("\x1b[{row};{column}H\x1b[6n");
+        answer += &format!("\x1b[{row};{column}R");
     }
     question += "\x1b8";
     Ok((question, answer))

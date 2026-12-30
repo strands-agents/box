@@ -1743,14 +1743,16 @@ mod tests {
     }
 
     /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
-    /// user types after it, also when a terminal that answered before is slow.
+    /// user types after it, also when the answers keep coming for longer than the wait for one, and when a
+    /// terminal that answered before is slow.
     #[test]
     fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
         late_answer(b"", Duration::ZERO);
+        late_answer(b"", answers::WAIT * 2 / 3);
         late_answer(b"\x1b[?62c", answers::WAIT + Duration::from_millis(300));
     }
 
-    /// End a run whose terminal sent `before` earlier and sends the last answers `late`.
+    /// End a run whose terminal sent `before` earlier and sends the two last answers `late` after each other.
     fn late_answer(before: &[u8], late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
@@ -1760,7 +1762,7 @@ mod tests {
         let mut shell = session._host_lifetime.try_clone().unwrap();
         session.child = tempfile::tempfile().unwrap();
         session._core = tempfile::tempfile().unwrap();
-        let mut answers = b"\x1b]11;rgb:0/0/0\x07\x1b[1;7R".to_vec();
+        let mut answers = b"\x1b[1;7R".to_vec();
         let mut asked = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !asked.ends_with(b"\x1b[6n\x1b8") {
@@ -1776,8 +1778,10 @@ mod tests {
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
         }
         answers.extend(b"typed");
-        std::thread::sleep(late);
-        session.host.write_all(&answers).unwrap();
+        for part in [b"\x1b]11;rgb:0/0/0\x07", answers.as_slice()] {
+            std::thread::sleep(late);
+            session.host.write_all(part).unwrap();
+        }
         session.relay.take().unwrap().join().unwrap().unwrap();
         let mut bytes = [0; 64];
         let count = shell.read(&mut bytes).unwrap();
