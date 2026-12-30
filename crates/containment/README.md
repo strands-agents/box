@@ -17,6 +17,7 @@ The public API describes one complete request and applies it once:
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
 | `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
+| `ContainmentConfig::state_workload_write` | State a tree or file that another process of the same workload may write, less the directories it keeps from itself. It grants this process nothing. A dependency chain it reaches is restricted as one this process can write: it gains no automatic read. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
@@ -24,11 +25,13 @@ The public API describes one complete request and applies it once:
 | `ContainmentError`, `Platform` | Matchable failure and platform values. |
 | `ForbiddenClass`, `ContainmentError::forbidden_class` | What a floor row protects, and the class of the row that refused a grant. |
 
-The crate root exports **19 names**: `Containment`, `ContainmentConfig`,
+The crate root exports **20 names**: `Containment`, `ContainmentConfig`,
 `ContainmentError`, `ContainmentWarning`, `ForbiddenClass`, `Platform`,
 `PreparedFilesystemPath`, `Operation`, `Scope`, `Network`, `BackendOverride`,
-`IpcMode`, `ProcessInfoMode`, `SignalMode`, `os_minimum_cells`, `os_runtime_cells`,
-`validate_grant`, `validate_grants`, and `home_relative_path_refusal`. The last one is the deny-only floor's own predicate,
+`IpcMode`, `ProcessInfoMode`, `SignalMode`, `os_minimum_cells`,
+`os_native_egress_cells`, `os_runtime_cells`, `validate_grant`,
+`validate_grants`, and `home_relative_path_refusal`. The last one is the
+deny-only floor's own predicate,
 which judges a `~/`-relative spelling at authoring time so a caller that holds no
 resolved path still gets the one refusal this crate owns.
 Two further items are not in that count:
@@ -332,7 +335,9 @@ strands-box-contain-trampoline --config <file> --config-sha256 <64-lowercase-hex
 flags are required, and each may appear only once.
 `--setup-status-fd` and `--relay-control-fd` are optional. `--setup-status-fd`
 names an inherited descriptor for compact pre-exec failure reporting, and must
-not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
+not be `0`, `1`, or `2`. With it, the trampoline prints no `H0402`: stderr then belongs to the
+workload, and the supervisor that built the config discloses `ContainmentConfig::warnings` itself.
+`--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
 The target environment is one JSON object of names and values.

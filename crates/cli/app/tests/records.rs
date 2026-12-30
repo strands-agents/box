@@ -1,10 +1,14 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
+
+mod support;
+
+use support::{fifo, snapshot, success, table_rows, text, wait_bounded};
 
 const ID: &str = "probe-01234567";
 const HEADER: &str = "TIME (UTC)\tRESULT\tACTION\tRESOURCE\tRULE\tREASON";
@@ -103,37 +107,6 @@ fn batch(spans: Vec<Value>) -> Value {
 fn line(value: &Value) -> String {
     format!("{value}\n")
 }
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-fn success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "status: {}\nstdout: {}\nstderr: {}",
-        output.status,
-        text(&output.stdout),
-        text(&output.stderr)
-    );
-}
-
-fn rows(output: &Output) -> Vec<Vec<String>> {
-    let stdout = text(&output.stdout);
-    let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some(HEADER), "{stdout}");
-    lines
-        .map(|line| {
-            let fields: Vec<String> = line.split('\t').map(str::to_owned).collect();
-            assert_eq!(
-                fields.len(),
-                6,
-                "a decision occupies one six-column row: {line}"
-            );
-            fields
-        })
-        .collect()
-}
-
 fn has_line_warning(output: &Output, number: usize) {
     let stderr = text(&output.stderr);
     assert!(
@@ -207,7 +180,7 @@ fn records_preserves_all_nine_denials_repeats_and_batch_order_without_mirrored_l
     let output = scene.records(false);
     success(&output);
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     let actual: Vec<&str> = all.iter().map(|row| row[3].as_str()).collect();
     assert_eq!(
         actual,
@@ -227,7 +200,7 @@ fn records_preserves_all_nine_denials_repeats_and_batch_order_without_mirrored_l
     );
     let output = scene.records(true);
     success(&output);
-    let filtered = rows(&output);
+    let filtered = table_rows(&output, HEADER);
     assert_eq!(
         filtered
             .iter()
@@ -258,7 +231,7 @@ fn records_uses_recorded_time_and_fields_and_filters_only_the_exact_deny_verdict
     scene.write(&line(&batch(vec![denied, missing, unexpected])));
     let output = scene.records(false);
     success(&output);
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(all.len(), 3);
     assert_eq!(all[0][0], "2025-01-01T00:00:00Z", "{:?}", all[0]);
     assert_eq!(
@@ -276,7 +249,7 @@ fn records_uses_recorded_time_and_fields_and_filters_only_the_exact_deny_verdict
     assert_eq!(all[2][1], "DENY");
     let output = scene.records(true);
     success(&output);
-    let filtered = rows(&output);
+    let filtered = table_rows(&output, HEADER);
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0][3], "/p/no-match");
 }
@@ -370,7 +343,7 @@ fn records_distinguishes_would_denies_without_changing_recorded_verdicts() {
     success(&text_output);
     assert!(text_output.stderr.is_empty());
     assert_eq!(
-        rows(&text_output)
+        table_rows(&text_output, HEADER)
             .into_iter()
             .map(|row| [row[1].clone(), row[3].clone()])
             .collect::<Vec<_>>(),
@@ -410,7 +383,7 @@ fn records_distinguishes_would_denies_without_changing_recorded_verdicts() {
         let text_output = scene.records_with(&[flag]);
         success(&text_output);
         assert!(text_output.stderr.is_empty());
-        let text_rows = rows(&text_output);
+        let text_rows = table_rows(&text_output, HEADER);
         assert!(text_rows.iter().all(|row| row[1] == display));
         assert_eq!(
             text_rows
@@ -480,7 +453,7 @@ fn records_escapes_control_characters_and_preserves_full_unicode_values() {
     scene.write(&line(&batch(vec![span])));
     let output = scene.records(false);
     success(&output);
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(all.len(), 1);
     let stdout = text(&output.stdout);
     assert!(
@@ -513,7 +486,7 @@ fn records_reports_bad_lines_and_still_prints_later_decisions() {
     );
     let output = scene.records(false);
     assert_eq!(output.status.code(), Some(1));
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(
         all.iter().map(|row| row[3].as_str()).collect::<Vec<_>>(),
         ["/p/first", "/p/later"]
@@ -546,7 +519,7 @@ fn records_rejects_an_oversized_valid_json_line_and_recovers_at_the_next_line() 
     assert_eq!(output.status.code(), Some(1));
     has_line_warning(&output, 2);
     assert!(!text(&output.stderr).contains("line 1:"));
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(all.len(), 2);
     assert_eq!(all[0][3], "/p/at-limit");
     assert_eq!(all[1][3], "/p/after-large-line");
@@ -646,28 +619,6 @@ fn records_rejects_nonliteral_ids_and_requires_home_even_when_cwd_has_records() 
     assert!(!text(&output.stdout).contains("home-required"));
 }
 
-fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
-    let mut result = Vec::new();
-    for entry in std::fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        let metadata = std::fs::symlink_metadata(&path).unwrap();
-        result.push((
-            path.clone(),
-            if metadata.is_file() {
-                Some(std::fs::read(&path).unwrap())
-            } else {
-                None
-            },
-            metadata.modified().unwrap(),
-        ));
-        if metadata.is_dir() {
-            result.extend(snapshot(&path));
-        }
-    }
-    result.sort_by(|a, b| a.0.cmp(&b.0));
-    result
-}
-
 #[test]
 fn records_needs_only_the_log_and_never_changes_the_home() {
     let scene = Scene::new();
@@ -679,7 +630,7 @@ fn records_needs_only_the_log_and_never_changes_the_home() {
     for deny in [false, true] {
         let output = scene.records(deny);
         success(&output);
-        assert_eq!(rows(&output).len(), 1);
+        assert_eq!(table_rows(&output, HEADER).len(), 1);
     }
     for box_home in [None, Some("")] {
         let mut command = scene.command(&["runs", "history", ID, "--format", "json"]);
@@ -770,36 +721,18 @@ fn records_reads_complete_policy_batches_larger_than_sixty_four_kibibytes() {
     let output = scene.records(false);
     success(&output);
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(all.len(), 2);
     assert_eq!(all[0][3], resource);
     assert_eq!(all[1][3], "/project/last.txt");
 }
 
-fn wait_bounded(child: &mut std::process::Child) -> std::process::ExitStatus {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("records did not exit within five seconds");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn records_refuses_a_fifo_without_waiting_for_a_writer() {
-    use std::os::unix::ffi::OsStrExt;
     let scene = Scene::new();
     let path = scene.run.join("records.jsonl");
     std::fs::remove_file(&path).unwrap();
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: path is a valid C string, and the test owns its parent directory.
-    assert_eq!(unsafe { nix::libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    fifo(&path);
     let mut child = scene
         .command(&["runs", "history", ID])
         .stdout(Stdio::null())
@@ -869,7 +802,7 @@ fn records_uses_exact_subject_keys_and_prints_whole_seconds_in_text() {
     scene.write(&batch(spans).to_string());
     let output = scene.records(false);
     success(&output);
-    let all = rows(&output);
+    let all = table_rows(&output, HEADER);
     assert_eq!(all.len(), 4);
     for (row, subject) in all.iter().zip(subjects) {
         assert_eq!(row[0], "2025-01-01T00:00:00Z");
@@ -909,7 +842,7 @@ fn records_preserves_network_ports_and_http_paths() {
     for deny in [false, true] {
         let output = scene.records(deny);
         success(&output);
-        let resources: Vec<_> = rows(&output)
+        let resources: Vec<_> = table_rows(&output, HEADER)
             .into_iter()
             .map(|row| row[3].clone())
             .collect();
@@ -963,8 +896,8 @@ fn records_text_format_is_the_default() {
     success(&explicit);
     assert_eq!(explicit.stdout, default.stdout);
     assert_eq!(explicit.stderr, default.stderr);
-    assert_eq!(rows(&explicit)[0][2], "fs:read");
-    assert_eq!(rows(&explicit)[0][3], "/p/file\\nnext");
+    assert_eq!(table_rows(&explicit, HEADER)[0][2], "fs:read");
+    assert_eq!(table_rows(&explicit, HEADER)[0][3], "/p/file\\nnext");
 }
 
 #[test]
@@ -1378,7 +1311,7 @@ fn records_combines_all_filters_before_taking_the_tail() {
                 assert!(rows.iter().all(|row| row["enforced"] == json!(enforcement)));
                 json_resources(&output)
             } else {
-                let rows = rows(&output);
+                let rows = table_rows(&output, HEADER);
                 assert!(rows.iter().all(|row| row[1] == display));
                 rows.into_iter().map(|row| row[3].clone()).collect()
             };
@@ -1573,7 +1506,7 @@ fn records_show_each_installed_or_refused_policy_and_leave_out_other_control_rec
     ));
     let output = scene.records(false);
     success(&output);
-    let shown: Vec<_> = rows(&output)
+    let shown: Vec<_> = table_rows(&output, HEADER)
         .into_iter()
         .map(|row| {
             [
@@ -1599,11 +1532,11 @@ fn records_show_each_installed_or_refused_policy_and_leave_out_other_control_rec
 
     let denied = scene.records(true);
     success(&denied);
-    assert_eq!(rows(&denied).len(), 1);
+    assert_eq!(table_rows(&denied, HEADER).len(), 1);
     let last = scene.records_with(&["--tail", "3"]);
     success(&last);
     assert_eq!(
-        rows(&last)
+        table_rows(&last, HEADER)
             .iter()
             .map(|row| row[3].as_str())
             .collect::<Vec<_>>(),
