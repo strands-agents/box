@@ -133,7 +133,7 @@ impl ExchangeResponse {
             .collect();
         let requires_empty_body = credential::content_encoding(headers).is_some()
             || credential::unread_charset(headers).is_some();
-        // A part of a body starts anywhere in it, so its first bytes are not a byte-order mark.
+        // A partial response is delivered without the mark check, wherever its range starts.
         let refuses_wide_mark = credential::partial_response(status, headers).is_none();
         let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);

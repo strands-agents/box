@@ -281,7 +281,7 @@ another charset, and it refuses a response that says it is in one it can't read.
 | A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
 | A response with a body whose `Content-Type` names a charset that is not in the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;` or `,`, without the single or double quotes around it, and a name it doesn't know, or a listed name with anything added, counts as one it can't read. The request has already reached the server. |
 | A whole response whose body starts with a UTF-16 or UTF-32 byte-order mark (`FF FE`, `FE FF`, or `00 00 FE FF`), whatever its `Content-Type` | Ends the response without its body. The client gets an empty or incomplete reply, not a `403`. |
-| A partial response (`206`) to a request that only an `aws://` route signs, which [keeps its range fields](#ranged-requests-on-a-credential-route) | Delivers it whatever bytes it starts with. A part starts anywhere in the object, so its first bytes are not a byte-order mark. |
+| A partial response (`206`) to a request that only an `aws://` route signs, which [keeps its range fields](#ranged-requests-on-a-credential-route) | Delivers it without the byte-order-mark check, wherever its range starts. |
 | A response that names no charset, or one from the list | Delivers the response, with each copy of the credential replaced. |
 | A response with no body, such as one to `HEAD` | Delivers the response, whatever charset it names. |
 | No route matches the request | Changes neither the request nor the response. |
@@ -326,13 +326,16 @@ What this costs on a credential route:
   script, a spreadsheet's "Unicode Text" export), and a binary file that starts with the same
   bytes. Where the file needs no credential, fetch it from a host that no route matches.
 - An S3 object with that content on an `aws://` route needs the route's signature, so it can't
-  come from another host. Store it in UTF-8, or read it with a `Range` header: a part read with
-  `Range` is delivered whatever bytes it starts with.
+  come from another host. Store it in UTF-8, or read it with a `Range` header: the gateway
+  delivers a partial response without the byte-order-mark check.
 
 What this does not cover:
 
 - A body in UTF-16 or UTF-32 that names no charset and has no byte-order mark. The gateway
   delivers it and replaces no credential in it.
+- A read with a `Range` header on a route that only signs. Its partial response is delivered
+  without the byte-order-mark check at any offset, including from byte 0, so a body in UTF-16 or
+  UTF-32 read that way is delivered with no credential replaced in it.
 - A charset that only the body names, such as an HTML `<meta charset>` tag or an XML declaration,
   or one that a part of a `multipart` body names.
 - A credential that holds a character outside ASCII, in a body in one of the single-byte or East

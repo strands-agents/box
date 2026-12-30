@@ -300,7 +300,7 @@ impl CredentialCapability {
         if !res.body.is_empty() && unread_charset(&res.headers).is_some() {
             return Err(UNREAD_CHARSET_REASON.to_string());
         }
-        // A part of a body starts anywhere in it, so its first bytes are not a byte-order mark.
+        // A partial response is passed without the mark check, wherever its range starts.
         if partial_response(res.status, &res.headers).is_none()
             && crate::charset::starts_with_wide_mark(&res.body)
         {
