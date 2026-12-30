@@ -30,6 +30,13 @@ box run opencode -- run "Explain this repository"
 Each `box run` has an OpenCode server of its own, which ends with the run. Your sessions stay, so
 OpenCode lists them the next time you start the same profile.
 
+When OpenCode ends, it prints a line such as `Continue  opencode -s ses_...`. Typed like that, it opens
+OpenCode outside the box. To go on in the box, run:
+
+```sh
+box run opencode -- -s ses_...
+```
+
 ## OpenCode's free models are off
 
 OpenCode has models of its own that need no key and run at opencode.ai. In a box they are off. OpenCode
@@ -66,6 +73,9 @@ Don't sign in with `opencode auth login` in the box: it saves the key where the 
   request that makes a session's title, and that request holds your first prompt. With the `open` policy the box reaches
   that server, as OpenCode does outside a box. Read the file before you start in a repository that you
   don't trust, or set `OPENCODE_DISABLE_PROJECT_CONFIG = "1"` in the profile's `[agent.env]`.
+- OpenCode can start git itself, because undo needs it. So a policy rule about `git`, such as one that
+  forbids `git push`, holds for the box's shell, and not for a git that OpenCode or a plugin starts.
+  Policy still decides each web request of that git.
 - OpenCode's terminal panel doesn't open a shell. Shell commands that you start with `!` work.
 - `/editor` finds no editor, and Ctrl+Z doesn't suspend OpenCode.
 - OpenCode doesn't notice a settings file that changes while it runs. Start the box again after a
