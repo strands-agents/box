@@ -516,7 +516,15 @@ impl<S: Sources> Split<'_, S> {
         let name = format!("own-{name}");
         let Resolved { egress, mcp, .. } = self.resolved;
         let own = self.routes.values().filter(|one| !covers(&route, one));
-        let taken = Taken::by(egress.values().chain(mcp.values()).chain(own));
+        let mut taken = Taken::default();
+        for (_, server) in mcp.iter() {
+            taken.add(server, true);
+        }
+        for one in egress.values().chain(own) {
+            // Box Core matches such a route by its host alone
+            let whole_host = ["backends", "protocol"].iter().any(|key| one.get(key).is_some());
+            taken.add(one, whole_host);
+        }
         if egress.contains_key(&name) || taken.shares(&route) {
             return Err(TAKEN.into());
         }

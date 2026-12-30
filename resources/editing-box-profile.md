@@ -197,9 +197,7 @@ rules are in [Model providers and network access](#model-providers-and-network-a
    provider by its key, such as OpenCode, has no such input: its profile keeps each provider pack
    with `<provider>.optional = true` in `[options]`, and each run routes the providers whose key
    the shell holds or the agent saved. `@box/model-providers` has such a route for each of about 300
-   more providers. For a provider that no pack has, add a route with `optional = true`.
-   `key-variables` lists the variables of which the shell must set one, for a provider that the
-   agent finds by a variable that is not the route's secret.
+   more providers.
 3. Set the provider's own inputs, such as `bedrock.region`.
 4. The route's `secret.ref` names where the key comes from: `env://<NAME>` is a variable in the
    shell that runs `box`, and `aws://<profile>` is an AWS profile. Tell the operator which one to
@@ -778,7 +776,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
 | `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
 | `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
-| `optional` | `true` or a bool input's placeholder: leave the route out when the shell that runs `box` sets no key for it, instead of stopping the box. The key is the `env://` variable; for `aws://` in `@box/bedrock`, one of its `key-variables`, such as `AWS_PROFILE`, never a profile in the AWS files. A value of only whitespace counts as unset. Any other route stays, and a key that is set and does not work stops the run |
+| `optional` | `true` or a bool input's placeholder: leave the route out when the shell that runs `box` sets no key for it, instead of stopping the box. The key is the `env://` variable, or for `aws://`, a variable such as `AWS_PROFILE`, never a profile in the AWS files. A key that is set and does not work stops the run |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. A credentialed route sends its key to each

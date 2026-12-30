@@ -866,7 +866,7 @@ fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[P
 }
 
 /// The strings of the list `value`, if it is one.
-fn strings_in(value: Option<&toml::Value>) -> Vec<&str> {
+pub(crate) fn strings_in(value: Option<&toml::Value>) -> Vec<&str> {
     value
         .and_then(toml::Value::as_array)
         .map(|items| items.iter().filter_map(toml::Value::as_str).collect())

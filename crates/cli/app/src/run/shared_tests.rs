@@ -592,6 +592,7 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
             resources: None,
             install: None,
             shared: Some(&shared),
+            saved_logins: None,
         },
     );
     let Some(Error::SharedFiles(question)) = compiled.err() else {

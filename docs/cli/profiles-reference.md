@@ -444,8 +444,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | The start of the placeholder key, such as `sk-ant-`, for an agent that checks the format of its key. The default is `strands_box_`. |
 | `secret.env` | The variable that holds the placeholder, or a list of variables that all hold it, such as `["GITHUB_TOKEN", "GH_TOKEN"]`. With an `env://` reference, the list names that variable too. |
 | `credential.<id>` | One of several credentials on the route, each a table with the keys of `secret`, such as `credential.app_key.ref` and `credential.app_key.header`. A route holds `secret` or `credential`, not both. Box's [Several credentials on one route](../user/egress.md#several-credentials-on-one-route) has the rules. |
-| `optional` | `true`, or a placeholder for a `bool` input: leave the route out of the box when nothing names its key, so the box starts without it instead of stopping. For `env://<NAME>`, the key is that variable in the shell where you run `box run`, and a variable of only whitespace counts as unset. For `aws://` with `key-variables`, one of those names the key. Any other `secret.ref`, such as `aws://work` or one of a plugin's scheme, names the key itself, so the route stays. A key that is named and doesn't work stops the run; the box reads a named AWS profile on each request, so that one fails there instead. A route with `credential.<id>` stays. An optional route also stays out when an MCP server that the profile declares or another route with a credential has its host, or when its variable holds the placeholder of another key. The run's start messages and `box profile show` then name it, unless the other route takes the same key to the same place. An MCP server imported from your agent's settings gives way to the route instead, as it does to any route. |
-| `key-variables` | On an optional route, a list of variables, such as `["AWS_PROFILE", "AWS_ACCESS_KEY_ID"]`: leave the route out unless your shell sets one of them. It's for an agent that offers a provider only when it finds such a variable, and it doesn't count for a `secret.ref` that names its key itself, such as `aws://work`. |
+| `optional` | `true`, or a placeholder for a `bool` input. When the route's key isn't set, the box starts without the route instead of stopping. The key is the `env://` variable in the shell where you run `box run`, or for `aws://`, one of the AWS variables below. |
 
 For the other `secret` keys and `[[egress.<name>.backends]]`, see Box's
 [`[egress.<name>]` reference](../user/config.md#egressname).
@@ -454,6 +453,13 @@ With an `env://` reference, the agent gets one placeholder key for all the route
 routes in one pack, or in your profile, can read the same variable if they have the same
 `secret.phantom_prefix`, or none on both. Two packs cannot read one variable, because the
 placeholder works at every host that reads it.
+
+An optional `aws://` route comes in when your shell sets `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, or
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`. A profile in your AWS files alone doesn't count. An optional
+route whose `secret.ref` names its key itself, such as `aws://work`, always comes in. A key that is set
+and doesn't work stops the run. An optional route stays out when an MCP server in your profile or
+another route with a credential has its host.
 
 A route that holds only `destinations` is a route with no credential, such as the login service an
 agent signs in to:

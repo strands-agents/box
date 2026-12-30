@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::optional_routes::{OPTIONAL, OptionalRoutes, named_by, take_key_variables};
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, named_by};
 use crate::own_providers;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
@@ -6433,11 +6433,10 @@ impl<S: Sources> Resolver<'_, S> {
                             continue;
                         };
                         route.remove(saved_logins::LOGIN);
-                        let key_variables = take_key_variables(key, route)?;
                         if !self.is_optional(key, route)? {
                             continue;
                         }
-                        let place = named_by(route, &key_variables, |name| self.sources.env(name));
+                        let place = named_by(route, |name| self.sources.env(name));
                         if place.is_none() {
                             off.push(key.clone());
                         }

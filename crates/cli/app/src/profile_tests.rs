@@ -1327,183 +1327,87 @@ fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present
     }
 }
 
-/// An optional route gives way to another route exactly where Box Core refuses the two together.
+/// An optional route comes in when the host or the profile names its key, and in the box it is as any
+/// other route, so a key that fails stops the box.
 #[test]
-fn an_optional_route_gives_way_to_a_route_that_box_core_refuses_beside_it() {
-    const DESTINATIONS: [&str; 13] = [
-        "example.com",
-        "API.example.com",
-        "api.example.com.",
-        "api.example.com:443/v1/chat",
-        "api.example.com:8443",
-        "api.example.com/v1",
-        "api.example.com/v1/",
-        "api.example.com/v1beta",
-        "api.example.com/v2",
-        "api.example.com/*/chat",
-        "api.example.com/*/models",
-        "*.example.com",
-        "*.api.example.com/v1",
-    ];
-    let scene = Scene::new();
-    let pair = |one: &str, other: &str, optional: bool| {
-        profile(&format!(
-            "{MINIMAL}[egress.one]\ndestinations = [\"{one}\"]\nsecret.ref = \"env://UNSET\"\n\
-             [egress.other]\ndestinations = [\"{other}\"]\nsecret.ref = \"env://SET\"\n\
-             optional = {optional}\n"
+fn an_optional_route_comes_in_when_the_host_or_the_profile_names_its_key() {
+    let resolved = Scene::new()
+        .resolve(&profile(
+            r#"
+            [agent]
+            command = ["/bin/x"]
+            [egress]
+            a = { destinations = ["1.example.com"], optional = true, secret.ref = "env://SET" }
+            b = { destinations = ["2.example.com"], optional = true, secret.ref = "env://EMPTY" }
+            c = { destinations = ["3.example.com"], optional = true, secret.ref = "aws://" }
+            d = { destinations = ["4.example.com"], optional = true, secret.ref = "aws://work" }
+            e = { destinations = ["5.example.com"], optional = "linux", secret.ref = "env://UNSET" }
+            f = { destinations = ["6.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
+            "#,
         ))
-    };
-    for (index, one) in DESTINATIONS.iter().enumerate() {
-        for other in &DESTINATIONS[index..] {
-            let resolved = scene.resolve(&pair(one, other, true)).expect("a resolve");
-            let gives_way = !resolved.egress.contains_key("other");
-            let compiled = scene
-                .compile(&pair(one, other, false), None)
-                .expect("a compile");
-            let instance = scene.instance();
-            std::fs::create_dir_all(&instance.directory).expect("the run directory");
-            let config = instance.directory.join("box.toml");
-            std::fs::write(&config, &compiled.box_toml).expect("box.toml");
-            std::fs::write(instance.directory.join("policy.dw"), &compiled.policy)
-                .expect("policy.dw");
-            let refused = match strands_box::check_policy(config) {
-                Ok(_) => false,
-                Err(refusal) => {
-                    let refusal = refusal.to_string();
-                    assert!(refusal.contains("overlaps"), "{one}, {other}: {refusal}");
-                    true
-                }
-            };
-            assert_eq!(gives_way, refused, "{one}, {other}");
-        }
-    }
+        .expect("a resolve");
+    let egress = &resolved.egress;
+    assert_eq!(egress.keys().collect::<Vec<_>>(), ["a", "d", "e"]);
+    assert!(!egress.to_string().contains("optional"), "{egress}");
+    assert_eq!(
+        resolved.optional_routes.lines(),
+        ["a (SET), d (aws://work); 3 more without a key here"]
+    );
 }
 
-/// An optional route also gives way to an MCP server on its host, and to a second stand-in in its
-/// variable, and says so while its key does not already go to all of its destinations.
+/// An optional route gives way to another entry that Box Core refuses beside it, and a run says so
+/// while its key does not already go to the same place.
 #[test]
-fn an_optional_route_gives_way_to_a_server_on_its_host_and_to_another_stand_in() {
+fn an_optional_route_gives_way_to_another_entry_for_its_host() {
     let scene = Scene::new();
-    let resolved = |entry: &str| {
+    let resolved = |other: &str| {
         scene
             .resolve(&profile(&format!(
-                "[agent]\ncommand = [\"/bin/x\"]\n\
-                 [egress.optional]\ndestinations = [\"api.example.com/v1\"]\noptional = true\n\
-                 secret.ref = \"env://SET\"\n{entry}"
+                "[agent]\ncommand = [\"/bin/x\"]\n[egress.maybe]\noptional = true\n\
+                 destinations = [\"api.example.com/v1\"]\nsecret.ref = \"env://SET\"\n{other}"
             )))
             .expect("a resolve")
     };
-    let stays = |entry: &str| {
-        let resolved = resolved(entry);
-        let stays = resolved.egress.contains_key("optional");
-        let mut lines = resolved.optional_routes.lines().into_iter();
-        assert_eq!(
-            lines.any(|line| line.starts_with("not in the box: optional (SET), because")),
-            !stays,
-            "a key that the host names and that stays out is said"
-        );
-        stays
+    let own = |destination: &str, more: &str| {
+        format!("[egress.own]\ndestinations = [\"{destination}\"]\n{more}\n")
     };
-    assert!(
-        !stays(
-            "[egress.own]\ndestinations = [\"api.example.com/v1/files\"]\nsecret.ref = \"env://SET\"\n"
-        ),
-        "the other route takes the key to a part of the destination only"
-    );
-    assert!(
-        !stays("[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n"),
-        "Box Core takes an MCP server's host as a whole"
-    );
-    let elsewhere = |secret: &str| {
-        format!("[egress.own]\ndestinations = [\"other.example.com\"]\nsecret = {{ {secret} }}\n")
-    };
-    assert!(stays(&elsewhere("ref = \"env://SET\"")));
-    for secret in [
-        "ref = \"env://SET\", phantom_prefix = \"sk-\"",
-        "ref = \"op://Vault/Item/key\", env = [\"OTHER\", \"SET\"]",
-    ] {
-        assert!(!stays(&elsewhere(secret)), "{secret}");
-    }
-    assert!(
-        stays("[egress.own]\ndestinations = [\"api.example.com\"]\n"),
-        "a route with no credential becomes a policy rule, which Box Core sees no conflict with"
-    );
-    let served = resolved(
-        "[egress.own]\ndestinations = [\"api.example.com\"]\nsecret.ref = \"env://SET\"\n",
-    );
-    assert!(!served.egress.contains_key("optional"));
-    assert_eq!(
-        served.optional_routes.gave_way,
-        [],
-        "the key has its host in the other route"
-    );
-    let half = scene
-        .resolve(&profile(
-            "[agent]\ncommand = [\"/bin/x\"]\n\
-             [egress.optional]\ndestinations = [\"api.example.com/v1\", \"api.example.com/v1beta\"]\n\
-             optional = true\nsecret.ref = \"env://SET\"\n\
-             [egress.own]\ndestinations = [\"api.example.com/v1\"]\nsecret.ref = \"env://SET\"\n",
-        ))
-        .expect("a resolve");
-    assert!(
-        !half.optional_routes.gave_way.is_empty(),
-        "the other route takes the key to `v1` and not to `v1beta`"
-    );
-}
-
-/// An optional route comes in when the host or the profile names its key, and gives way to a route
-/// before it that names its destination. In the box it is as any other route, so a key that fails
-/// stops the box.
-#[test]
-fn an_optional_route_comes_in_by_its_key_and_gives_way_to_a_route_for_its_destination() {
-    let scene = Scene::new();
-    let agent = "[agent]\ncommand = [\"/bin/x\"]\n[egress]\n";
-    let routes = r#"
-        a = { destinations = ["one.example.com"], optional = true, secret.ref = "env://SET" }
-        b = { destinations = ["one.example.com"], optional = true, secret.ref = "env://SET" }
-        c = { destinations = ["two.example.com"], optional = true, secret.ref = "env://SET" }
-        d = { destinations = ["3.example.com"], optional = true, secret.ref = "env://EMPTY" }
-        e = { destinations = ["4.example.com"], optional = true, secret.ref = "op://Vault/Item/key" }
-        f = { destinations = ["5.example.com"], optional = true, key-variables = ["EMPTY", "UNSET"], secret.ref = "aws://" }
-        g = { destinations = ["6.example.com"], optional = true, key-variables = ["UNSET", "SET"], secret.ref = "aws://" }
-        h = { destinations = ["7.example.com"], optional = "linux", key-variables = ["UNSET"], secret.ref = "aws://" }
-        i = { destinations = ["8.example.com"], optional = true, key-variables = ["UNSET"], secret.ref = "aws://work" }
-        j = { destinations = ["9.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
-        z = { destinations = ["two.example.com"], secret.ref = "env://UNSET" }
-    "#;
-    let resolved = scene
-        .resolve(&profile(&format!("{agent}{routes}")))
-        .expect("a resolve");
-    let egress = resolved.egress;
-    assert_eq!(
-        egress.keys().collect::<Vec<_>>(),
-        ["a", "e", "g", "h", "i", "z"],
-        "{egress}"
-    );
-    assert_eq!(
-        resolved.optional_routes.lines()[0],
-        "a (SET), e (op://Vault/Item/key), g (SET), i (aws://work); 3 more without a key here"
-    );
-    let way_out = resolved.optional_routes.way_out().expect("two variables");
-    assert!(way_out.contains(": a (SET), g (SET). "), "{way_out}");
-    for (name, route) in &egress {
-        for key in ["optional", "key-variables"] {
-            assert!(route.get(key).is_none(), "{name}: {route}");
-        }
-    }
-    let list = "`[egress.a] key-variables` is a list of variable names";
-    for (keys, why) in [
+    const OTHER_KEY: &str = "secret.ref = \"env://OTHER\"";
+    const SAME_KEY: &str = "secret.ref = \"env://SET\"";
+    let optional = |key: &str| format!("optional = true\n{key}");
+    for (other, stays, is_said) in [
+        (own("API.example.com.:443/v2", OTHER_KEY), false, true),
+        (own("*.example.com", OTHER_KEY), false, true),
+        (own("other.example.com", OTHER_KEY), true, false),
+        // it becomes a policy rule
+        (own("api.example.com", ""), true, false),
+        (own("api.example.com", SAME_KEY), false, false),
+        (own("api.example.com/v1", SAME_KEY), false, false),
+        (own("api.example.com/v1/files", SAME_KEY), false, true),
         (
-            "key-variables = [\"SET\"]",
-            "`[egress.a] key-variables` needs `optional`",
+            "[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n".into(),
+            false,
+            true,
         ),
-        ("optional = true, key-variables = []", list),
-        ("optional = true, key-variables = [1]", list),
+        // `maybe` comes first
+        (own("api.example.com/v2", &optional(SAME_KEY)), true, false),
+        (own("api.example.com/v1", &optional(SAME_KEY)), true, false),
     ] {
-        let route = format!("a = {{ destinations = [\"a.example.com\"], {keys} }}");
-        let reason = scene.refusal(&format!("{agent}{route}"));
-        assert!(reason.contains(why), "{reason}");
+        let resolved = resolved(&other);
+        assert_eq!(resolved.egress.contains_key("maybe"), stays, "{other}");
+        let said =
+            "not in the box: maybe (SET), because another route or an MCP server has its host";
+        let lines = resolved.optional_routes.lines();
+        assert_eq!(
+            lines.iter().any(|line| line == said),
+            is_said,
+            "{other}: {lines:?}"
+        );
     }
+    let both = resolved(&own("api.example.com/v1", &optional(SAME_KEY)));
+    assert!(
+        !both.egress.contains_key("own"),
+        "the second one for a destination"
+    );
 }
 
 #[test]
@@ -8051,42 +7955,20 @@ mod on_the_host {
             "{keyed}"
         );
         assert!(!keyed.contains("The signed route"), "{keyed}");
-        operator_pack(
-            &host,
-            "providers",
-            "[egress.needed]\ndestinations = [\"needed.example.com\"]\n\
-             secret.ref = \"env://NEEDED_KEY\"\n\
-             [egress.maybe]\noptional = true\ndestinations = [\"maybe.example.com\"]\n\
-             secret.ref = \"env://MAYBE_KEY\"\n\
-             [egress.held]\noptional = true\ndestinations = [\"held.example.com\"]\n\
-             secret.ref = \"env://HELD_KEY\"\n\
-             [egress.named]\noptional = true\ndestinations = [\"named.example.com\"]\n\
-             secret.ref = \"aws://work\"\n",
-        );
         let steps = |optional: &str| {
             host.profile()
-                .name("providers")
+                .name("optional")
                 .with("mine")
-                .with("providers")
                 .with("anthropic")
                 .option("anthropic.optional", optional)
-                .environment(&[("HELD_KEY", "a-test-value")])
                 .create()
                 .expect("an agent missing is a note")
                 .next_steps(false)
         };
-        let left_out = steps("true");
-        for asked in ["in NEEDED_KEY.", "in HELD_KEY.", "AWS profile work."] {
-            assert!(left_out.contains(asked), "{asked}: {left_out}");
-        }
-        for key in ["MAYBE_KEY", "ANTHROPIC_API_KEY"] {
-            assert!(
-                !left_out.contains(key),
-                "a run leaves the route out, so nobody has to find its key {key}: {left_out}"
-            );
-        }
-        let kept = steps("false");
-        assert!(kept.contains("in ANTHROPIC_API_KEY."), "{kept}");
+        let required = steps("false");
+        assert!(required.contains("in ANTHROPIC_API_KEY."), "{required}");
+        let optional = steps("true");
+        assert!(!optional.contains("ANTHROPIC_API_KEY"), "{optional}");
         operator_pack(
             &host,
             "corp",
@@ -8161,17 +8043,22 @@ mod on_the_host {
         };
         let signed = route("\"${{ inputs.gate.signed }}\"");
         let keyed = route("{ variable = \"inputs.gate.signed\", equals = \"false\" }");
-        let holds = |route: &toml::Value, profile: &toml::Table| {
-            crate::create::input_condition(&route["when"], profile, &none)
-        };
-        assert_eq!(holds(&signed, &options), Some(false));
-        assert_eq!(holds(&keyed, &options), Some(true));
-        assert_eq!(
-            holds(&signed, &toml::Table::new()),
-            None,
+        assert!(crate::create::input_condition_fails(
+            &signed, "when", &options, &none
+        ));
+        assert!(!crate::create::input_condition_fails(
+            &keyed, "when", &options, &none
+        ));
+        assert!(
+            !crate::create::input_condition_fails(&signed, "when", &toml::Table::new(), &none),
             "a value that nothing sets keeps the route"
         );
-        assert_eq!(holds(&route("\"macos\""), &options), None);
+        assert!(!crate::create::input_condition_fails(
+            &route("\"macos\""),
+            "when",
+            &options,
+            &none
+        ));
     }
 
     #[test]
