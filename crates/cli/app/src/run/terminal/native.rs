@@ -43,11 +43,11 @@ impl OutputState {
     pub(super) fn process<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
         let mut dropped = 0;
         for &byte in bytes {
-            self.cut &= byte != 0x1b;
+            self.cut &= byte != 0x1b && (self.continuation == 0 || (0x80..=0xbf).contains(&byte));
             self.byte(byte);
             if self.cut {
                 dropped += 1;
-                self.cut = self.sequence != Sequence::Ground;
+                self.cut = self.unfinished();
             }
         }
         &bytes[dropped..]
@@ -55,13 +55,17 @@ impl OutputState {
 
     /// Whether `box` can write here without splitting an escape sequence or a character.
     pub(super) fn boundary(&self) -> bool {
-        self.cut || (self.sequence == Sequence::Ground && self.continuation == 0)
+        self.cut || !self.unfinished()
     }
 
-    /// End a sequence that the agent has not finished, so the host reads what follows as new.
+    fn unfinished(&self) -> bool {
+        self.sequence != Sequence::Ground || self.continuation != 0
+    }
+
+    /// End a sequence or character that the agent has not finished, so the host reads what follows as new.
     pub(super) fn cut(&mut self, output: &mut Vec<u8>) {
         output.extend_from_slice(b"\x18\x1b\\");
-        self.cut = self.sequence != Sequence::Ground;
+        self.cut = self.unfinished();
     }
 
     /// Whether the agent is inside a synchronized update, which the host has not drawn yet.
@@ -430,6 +434,27 @@ mod tests {
         assert!(state.synchronized());
         state.process(b"\x1b[?2026l");
         assert!(!state.synchronized());
+    }
+
+    #[test]
+    fn output_state_drops_the_rest_of_what_it_cut_and_nothing_else() {
+        for (start, rest, kept) in [
+            (
+                b"\x1b]0;ti".as_slice(),
+                b"tle\x07text".as_slice(),
+                b"text".as_slice(),
+            ),
+            (b"\x1b]0;ti", b"tle\x1b[31m", b"\x1b[31m"),
+            (b"\x1b[3", b"1mtext", b"text"),
+            (b"\xe2", b"\x9c\xb3text", b"text"),
+            (b"\xe2\x9c", b"text", b"text"),
+            (b"text", b"\x9c", b"\x9c"),
+        ] {
+            let mut state = OutputState::default();
+            state.process(start);
+            state.cut(&mut Vec::new());
+            assert_eq!(state.process(rest), kept, "{start:?}");
+        }
     }
 
     #[test]
