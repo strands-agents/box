@@ -88,4 +88,8 @@ fn a_server_that_a_standalone_bunx_starts_reads_no_more_of_the_bun_home_than_bin
         .and_then(|mcp| mcp.get("memory"))
         .unwrap_or_else(|| panic!("the server is in the run: {:?}", launch.skipped()));
     assert_reads_no_more_of_bun_than_bin("the bunx server", &server["filesystem"], &bun);
+    assert!(
+        strings(&server["filesystem"]["read"]).contains(&text(&resolved(&bun).join("bin"))),
+        "the bunx server reads the folder of its program: {server}"
+    );
 }
