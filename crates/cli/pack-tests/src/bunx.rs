@@ -51,6 +51,10 @@ fn a_standalone_bunx_reads_its_bin_folder_and_not_the_rest_of_the_bun_home() {
         .expect("a configuration");
     let bunx = tool(&generated, "bunx");
     assert_reads_no_more_of_bun_than_bin("the bunx tool", &bunx["filesystem"], &bun);
+    assert!(
+        strings(&bunx["filesystem"]["read"]).contains(&text(&resolved(&bun).join("bin"))),
+        "the bunx tool reads the folder of its program: {bunx}"
+    );
 }
 
 #[test]
@@ -79,8 +83,9 @@ fn a_server_that_a_standalone_bunx_starts_reads_no_more_of_the_bun_home_than_bin
         .expect("a prepared run");
     let config: toml::Value =
         toml::from_str(&std::fs::read_to_string(launch.config()).expect("config")).expect("TOML");
-    let server = config["mcp"]
-        .get("memory")
+    let server = config
+        .get("mcp")
+        .and_then(|mcp| mcp.get("memory"))
         .unwrap_or_else(|| panic!("the server is in the run: {:?}", launch.skipped()));
     assert_reads_no_more_of_bun_than_bin("the bunx server", &server["filesystem"], &bun);
 }
