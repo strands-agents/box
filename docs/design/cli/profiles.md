@@ -613,11 +613,11 @@ work in this order:
    earlier one or a profile table with `type = "http"` takes, by `env://` or `secret.env`, because
    Box Core gives each binding its own placeholder under the one variable, or whose variable the
    `auth` of a backend of a profile table reads (`mcp::backend_variables`): a table with
-   `type = "http"`, or a table with no `type` when the run finds the server of its name. That
-   server itself can name the variable, because Box Core sends a server with a backend to the
-   backend, and its own `secret` nowhere ([Backends](../../user/egress.md#backends)). A table
-   whose server is then skipped for another reason still counts, so the reason can name a server
-   that is not in the run.
+   `type = "http"`, or a table with no `type`, whether or not the run finds the server of its
+   name, so the reason can name a server that is not in the run. The server of a table with no
+   `type` can itself name the variable of that table's backend when no table with
+   `type = "http"` takes it, because Box Core sends a server with a backend to the backend, and
+   its own `secret` nowhere ([Backends](../../user/egress.md#backends)).
    Box Core does not compare a server's variable with a
    backend's `auth` or with a telemetry target's `secret`, so `box` does.
 5. **Name.** A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
