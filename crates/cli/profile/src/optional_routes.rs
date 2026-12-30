@@ -143,14 +143,14 @@ impl OptionalRoutes {
         lines
     }
 
-    /// What to do when Box Core found no AWS credentials, though a variable brought in a route that
-    /// signs with them: the reason of the AWS SDK names no variable.
+    /// What to do when a key failed, if a variable brought in a route that signs with AWS credentials:
+    /// the reason of the AWS SDK names no variable.
     pub fn way_out(&self) -> Option<String> {
         let by_aws = |(_, place): &&(String, String)| AWS_VARIABLES.contains(&place.as_str());
         let (name, variable) = self.kept.iter().find(by_aws)?;
         Some(format!(
-            "{name} is in the box because {variable} is set here. Sign in again, or unset {variable} \
-             to start without it"
+            "{name} is in the box because {variable} is set here. If its sign-in failed, sign in again, or \
+             unset {variable} to start without {name}"
         ))
     }
 }
