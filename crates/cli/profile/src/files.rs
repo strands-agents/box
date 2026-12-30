@@ -157,15 +157,15 @@ fn flatten(path: &Path) -> std::io::Result<()> {
         for child in folders_in(&folder)? {
             // Linux moves a folder only when its owner may write it
             let _ = open_closed(&folder, &child);
-            let unused = loop {
+            loop {
                 number += 1;
-                let name = OsString::from(number.to_string());
-                if metadata_at(&top, &name).is_err() {
-                    break name;
+                let unused = OsString::from(number.to_string());
+                match move_new_at(&folder, &child, &top, &unused) {
+                    Ok(false) => continue, // the name is taken
+                    Ok(true) => waiting.push(unused),
+                    Err(_) => {}
                 }
-            };
-            if rename_between(&folder, &child, &top, &unused).is_ok() {
-                waiting.push(unused);
+                break;
             }
         }
     }

@@ -1914,10 +1914,12 @@ its grants.
 Every tool and MCP server gets a `deny` on the folder, forbids that policy off keeps close it to the
 Shell and Monty, and the folder goes when the run ends. So no tool and no server of the box starts what
 the agent wrote there, and a later run finds nothing. A run that is killed leaves its folder until the
-next run of the same box ends or `box profile clean`, and so does a program on macOS that outlives the
-run and still writes there. The `deny` and the forbids cover the folder of each start of the same box.
-In the folder of another box, running or killed, a program on macOS that can start any other, such as
-git, can start one in its own sandbox, as it can from the project.
+next run of the same box starts or `box profile clean`, and so does a program on macOS that outlives the
+run and still writes there. An agent on macOS can also give its folder an access list that denies the
+removal. Then the end of the run says so, until you clear it with `chmod -RN`. The `deny` and the
+forbids cover the folder of each start of the same box. In the folder of another box, running or killed,
+a program on macOS that can start any other, such as git, can start one in its own sandbox, as it can
+from the project.
 
 **Rejected.** A storage folder that the agent can run from: what one run leaves there, each later run
 can start, in every project of the profile. A folder that a first start fills and later runs only

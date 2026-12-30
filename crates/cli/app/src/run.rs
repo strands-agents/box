@@ -1325,6 +1325,8 @@ impl Launcher {
                 self.claim_name(name, file)?;
             }
             prepare_tool_scratch(&resolved, &instance.directory)?;
+            // what a killed run left there; the end of this run reports what stays
+            let _ = remove_box_written(&instance.directory.join(lang::CODE));
             if let Some(folder) = &compiled.storage.run_code {
                 create_real_directory(folder, &instance.directory)?;
             }
@@ -1549,7 +1551,12 @@ pub(crate) fn prepare_tool_scratch(resolved: &Resolved, run: &Path) -> Result<()
         if let Err(link @ Error::Symlink { .. }) = create_real_directory(&folder, run) {
             return Err(link);
         }
-        remove_box_written(&folder)?; // opens a folder that its tool closed
+        match remove_box_written(&folder) {
+            // a program of a killed run still writes there
+            Err(Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            removed => _ = removed?,
+        }
         create_real_directory(&folder, run)?;
     }
     Ok(())
@@ -2341,10 +2348,13 @@ enum Hold {
     Running,
 }
 
-/// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
-fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
-    for written in [lang::CODE, crate::tool::SCRATCH] {
-        remove_box_written(&path.join(written))?;
+/// Remove the run folder `path` while `held` holds its lock, so no box starts in it meanwhile. With no
+/// lock, `path` can be a link, and nothing behind it goes.
+fn remove_held(path: &Path, held: &Option<std::fs::File>) -> Result<bool, Error> {
+    if held.is_some() {
+        for written in [lang::CODE, crate::tool::SCRATCH] {
+            remove_box_written(&path.join(written))?;
+        }
     }
     remove_if_present(path)
 }

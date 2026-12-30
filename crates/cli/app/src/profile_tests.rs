@@ -6413,6 +6413,38 @@ mod on_the_host {
         assert!(!host.project().join("tool-tmp").exists());
     }
 
+    /// **A program of a killed run that still writes in its tool's folder does not stop the next start.**
+    #[test]
+    fn a_run_starts_while_a_left_program_writes_in_its_tools_folder() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let host = FakeHost::new();
+        created_claude(&host);
+        let prepare = |id: Option<&str>| {
+            let launcher = host.launcher();
+            launcher.prepare("claude", &host.project(), id)
+        };
+        let first = prepare(None).expect("a launch");
+        let (run, name) = (run_directory(&first), first.name().to_string());
+        drop(first);
+        let done = AtomicBool::new(false);
+        let left = run.join("tool-tmp/git");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 0.. {
+                    if done.load(Relaxed) {
+                        break;
+                    }
+                    let _ = std::fs::write(left.join(number.to_string()), "");
+                }
+            });
+            let starts: Vec<_> = (0..5).map(|_| prepare(Some(&name)).map(drop)).collect();
+            done.store(true, Relaxed);
+            for start in starts {
+                start.expect("the same box starts again");
+            }
+        });
+    }
+
     #[test]
     fn a_second_runs_prepare_leaves_a_live_runs_files_alone() {
         let host = FakeHost::new();

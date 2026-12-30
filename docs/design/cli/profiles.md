@@ -64,6 +64,7 @@ as `~/.claude` from it. A run protects both the box home and `~/.strands/box`
         |-- policy.dw        written by box run
         |-- profile-name     written by box run: the full profile name
         |-- records.jsonl    written by Box Core
+        |-- code/            while the run lasts: what the agent unpacks and runs
         `-- box/             box_dir: Box Core's state for this run
 ```
 
@@ -766,7 +767,7 @@ while it removes it.
 | `resources/editing-box-profile.md` | The standalone editing guide, beside the shipped packs. `box help agent` prints its path. |
 | `~/.strands/box/packs/<name>/pack.toml` | A pack the operator adds. |
 | `~/.strands/box/storage/<profile>/default/` | The storage of one profile, which every workspace it runs in shares. |
-| `~/.strands/box/r/<id>/` | One run: `box.toml`, `policy.dw`, `profile-name`, `records.jsonl`, and `box/` (its `box_dir`). |
+| `~/.strands/box/r/<id>/` | One run: `box.toml`, `policy.dw`, `profile-name`, `records.jsonl`, `box/` (its `box_dir`), and, while an agent whose `env` names `run.code` runs, `code/`. |
 | `<workspace>/.box` | The project configuration directory. Every run denies the workload a write there. |
 | `BOX_RESOURCES` | The directory that holds `packs/<name>/pack.toml`. Default: `resources/` beside the `box` binary, then, in a debug build, the source tree's `resources/`. |
 
