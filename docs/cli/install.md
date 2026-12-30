@@ -9,7 +9,9 @@ with the `.pkg`. To build `box` yourself, see [Build from source](#build-from-so
 An Apple Silicon Mac with macOS 15 or later. On Linux, ARM64 or x86_64, you need glibc 2.34 or
 later, `libgcc`, Python 3, `curl`, and GNU utilities (`coreutils`, `diffutils`, `findutils`, `tar`,
 `gzip`, `awk`, `sed`, and `grep`).
-See [How Linux differs](limitations.md#how-linux-differs) for what is different from a Mac.
+Ubuntu 24.04 stops every box until you change one of its security settings.
+[How Linux differs](limitations.md#how-linux-differs) has the command for that, and says what is
+different from a Mac.
 The install script refuses Intel Macs, older macOS versions, and other Linux architectures.
 
 The install script downloads releases from GitHub with `curl`. You can run it without administrator

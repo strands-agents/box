@@ -178,10 +178,11 @@ shows how to change that.
 
 Now watch the box work. Ask Claude Code to create `hello.txt` with the word hi in it, and say yes
 if it asks. The file shows up in `~/src/my-app`. Then ask Claude Code to run
-`echo hi > ~/outside.txt` in its shell, and say yes if it asks. The box stops that command, and
-Claude Code tells you it couldn't write the file. Press **Ctrl+]** to see the denial in the
-banner. If Claude Code uses its own Write tool instead, the box stops that too, but the banner
-doesn't show it ([The box](how-box-works.md#the-box) says why).
+`echo hi > ../outside.txt` in its shell, and say yes if it asks. That file would be next to your
+project and not in it, so the box stops the command, and Claude Code tells you it couldn't write
+the file. Press **Ctrl+]** to see the denial in the banner. If Claude Code uses its own Write tool
+instead, the box stops that too, but the banner doesn't show it
+([The box](how-box-works.md#the-box) says why).
 
 Quit Claude Code with `/exit` to end the run. `box` then shows any messages saved during the run,
 and [`box runs history`](cli.md#box-runs-history) lists every decision the box made. To pick up
