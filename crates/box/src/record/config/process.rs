@@ -304,8 +304,8 @@ impl ProcessSpec {
             .chain(relayed.map(|port| (port, "an `[[agent.ingress]]` entry")))
     }
 
-    /// Refuse a `loopback_ports` list outside `[agent]`, a port of 0 or one named twice, and a port
-    /// that an `[[agent.ingress]]` entry relays or listens on.
+    /// Refuse a `loopback_ports` list outside `[agent]`, a port below 1024 or one named twice, and
+    /// a port that an `[[agent.ingress]]` entry relays or listens on.
     fn validate_loopback_ports(&self, table: &str) -> Result<(), ConfigError> {
         let refuse = |reason: String| ConfigError::Process {
             table: table.to_string(),
@@ -315,15 +315,14 @@ impl ProcessSpec {
             return Ok(());
         }
         if table != "[agent]" {
-            return Err(refuse(
-                "`loopback_ports` is supported on `[agent]` only: a tool or a stdio MCP server \
-                 reaches its own loopback through its own sandbox"
-                    .into(),
-            ));
+            return Err(refuse("only `[agent]` takes `loopback_ports`".into()));
         }
         for (index, port) in self.loopback_ports.iter().enumerate() {
-            if *port == 0 {
-                return Err(refuse("a `loopback_ports` port must not be 0".into()));
+            if *port < 1024 {
+                return Err(refuse(format!(
+                    "`loopback_ports` port {port} must be 1024 or higher, because on macOS only \
+                     root can bind 127.0.0.1 at a port below that"
+                )));
             }
             if self.loopback_ports[..index].contains(port) {
                 return Err(refuse(format!("`loopback_ports` names port {port} twice")));
@@ -331,8 +330,8 @@ impl ProcessSpec {
             let relays = |entry: &super::ingress::Ingress| entry.ports().any(|used| used == *port);
             if self.ingress.iter().any(relays) {
                 return Err(refuse(format!(
-                    "`loopback_ports` port {port} is also an `[[agent.ingress]]` port; a relay \
-                     carries callers to an ingress port, and none may reach a loopback port"
+                    "port {port} is in both `loopback_ports` and `[[agent.ingress]]`. Callers reach an \
+                     ingress port, and a loopback port is for the agent alone. Use two ports"
                 )));
             }
         }
@@ -585,7 +584,8 @@ mod tests {
         }
     }
 
-    /// **`loopback_ports` loads on `[agent]` only, and refuses 0, a repeat, and an ingress port.**
+    /// **`loopback_ports` loads on `[agent]` only, and refuses a port below 1024, a repeat, and
+    /// an ingress port.**
     /// A relay carries callers to an ingress port, so an ingress port the agent also calls its own
     /// would bring a caller to the agent's own server.
     #[test]
@@ -597,15 +597,16 @@ mod tests {
                 .validate(table)
                 .expect_err("only the agent takes them");
             assert!(
-                refused.to_string().contains("`[agent]` only"),
+                refused.to_string().contains("only `[agent]` takes"),
                 "{table}: {refused}"
             );
         }
         for (ports, said) in [
-            ("[0]", "must not be 0"),
+            ("[0]", "must be 1024 or higher"),
+            ("[1023]", "must be 1024 or higher"),
             ("[50123, 50123]", "port 50123 twice"),
-            ("[8081]", "port 8081 is also an `[[agent.ingress]]` port"),
-            ("[8080]", "port 8080 is also an `[[agent.ingress]]` port"),
+            ("[8081]", "port 8081 is in both"),
+            ("[8080]", "port 8080 is in both"),
         ] {
             let message = refusal(&format!(
                 "command = [\"x\"]\nloopback_ports = {ports}\n\
