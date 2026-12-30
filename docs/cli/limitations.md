@@ -485,6 +485,9 @@ opens:
   `pnpx` share one cache in the profile's storage, so a server in one project can run code that a
   server in another project cached
   ([One profile is shared by all projects](#one-profile-is-shared-by-all-projects)).
+- **`bunx` runs no package that `bun add -g` installed on your machine.** With Bun in `~/.bun`,
+  `bunx` in the box reads `~/.bun/bin` and not the install cache or the global packages beside it.
+  It downloads the package into its own cache instead, as a tool and as the launcher of a server.
 - **The hosts a server reaches are open to the agent too.** A launcher's package registry is open
   to the whole box. With the `scoped` or `locked` policy, a server that calls a web API, such as
   `api.github.com`, fails until you [let the box reach that host](profiles.md#let-the-agent-reach-another-host),
