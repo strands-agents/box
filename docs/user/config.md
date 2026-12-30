@@ -882,7 +882,7 @@ accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an 
   [`loopback_ports`](#loopback_ports). A local process can also connect to a `workload_port`
   directly, and the network can when the agent listens on `0.0.0.0`.
 - On macOS, once you set [`loopback_ports`](#loopback_ports), a server on a `workload_port` that sets
-  `SO_REUSEADDR` or `SO_REUSEPORT` fails.
+  `SO_REUSEADDR` or `SO_REUSEPORT` on an IPv4 socket fails.
 - No policy decision covers a caller. `listen` decides who can reach the agent.
 - `ingress` is refused on a `[tool.<name>]` and on an `[mcp.<name>]`.
 - Without `ingress = true`, `[[agent.ingress]]` is refused: ``invalid `[agent]` table: `ingress` is
@@ -921,14 +921,16 @@ secret to `host.box.internal` on it. Box checks this on Linux too, where the lis
 port already works this way there. On macOS the agent shares the Mac's loopback, and these rules apply:
 
 - The server listens on `127.0.0.1`, starts once in a run, and sets neither `SO_REUSEADDR` nor
-  `SO_REUSEPORT`. The sandbox refuses both on every socket of the agent, with `Operation not
+  `SO_REUSEPORT`. The sandbox refuses both on each IPv4 socket of the agent, with `Operation not
   permitted`. The usual servers of Node, Python, Java, Go, and Rust set `SO_REUSEADDR`, so they fail,
-  also on an ingress port.
+  also on an ingress port when they listen on an IPv4 address.
 - If the port is in use, the box doesn't start (`B0705`). Use a port up to 49151, because macOS opens
   connections from the ports above. After a run, a port can stay busy for up to 30 seconds.
 - Box keeps the port closed on the Mac's other IPv4 addresses, so that other machines can't reach it. If
   it can't, it stops the run (`B0705`). The [design
   page](../design/macos-enforcement.md#the-agents-own-port-on-every-address) lists the gaps that remain.
+- Box connects to the port once to see that the server listens, so a server that takes one caller and
+  ends is gone after that.
 - Any program on the Mac can connect to the port, so give the server a password. A program that takes the
   port before the server does gets the calls of the agent's client.
 - Once the server has stopped, a call to the port gets no answer, so give the client a time limit.

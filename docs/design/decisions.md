@@ -1707,8 +1707,9 @@ does.
 **Cost.** On macOS the agent reaches a program that takes `127.0.0.1:<port>` before its server or
 after it closes. A server that sets a reuse option, as Node, Python, Java, Go and Rust's standard
 library do, or that binds `[::1]`, fails; an agent on such a runtime needs the last rejected form.
-The refusal covers every socket of the agent, so an ingress server that sets an option fails too, and
-one that sets neither works.
+The refusal covers each IPv4 socket of the agent, so an ingress server that sets an option there fails
+too. A tool can still hand the agent a socket that has the option, so on an address that just appeared
+the port can be open until Box's next look.
 
 <a id="a-denial-is-an-operation-not-a-second-list"></a>
 ### A denial is an operation, not a second list

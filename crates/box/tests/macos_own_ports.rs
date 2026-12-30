@@ -159,11 +159,11 @@ fn a_port_another_program_uses_refuses_the_start() {
     }
 }
 
-/// **The ban on the reuse options covers an ingress server too**: beside an own port, a server on a
-/// `workload_port` that sets one gets `EPERM`, and one that sets no option answers a
-/// caller through the relay.
+/// **The ban on the reuse options covers an ingress server's IPv4 socket, and not an IPv6 one**, which
+/// can't bind the own port: beside an own port, the first gets `EPERM` and the second still binds its
+/// `workload_port`. A server that sets no option answers a caller through the relay.
 #[test]
-fn an_ingress_server_beside_an_own_port_works_only_without_a_reuse_option() {
+fn an_ingress_server_beside_an_own_port_sets_a_reuse_option_only_on_an_ipv6_socket() {
     use std::io::Read as _;
     use std::time::{Duration, Instant};
 
@@ -203,5 +203,9 @@ fn an_ingress_server_beside_an_own_port_works_only_without_a_reuse_option() {
             "containment refuses {option} in a box with an ingress port: {stdout}"
         );
     }
+    assert!(
+        stdout.contains("bind [::] ok\n"),
+        "an IPv6 socket with the option binds the ingress port: {stdout}"
+    );
     assert_eq!(caller.join().unwrap(), "served", "{stdout}\n{stderr}");
 }

@@ -919,14 +919,14 @@ pub(crate) fn render_profile_with_streams(
                      (allow network-inbound\n    (local tcp4 \"localhost:{port}\"))\n"
                 ));
             }
-            // With either option a bind could share a held port. Scoped to `SOL_SOCKET`: option 4 at
-            // another level is TCP_NOPUSH, IP_TTL or IPV6_UNICAST_HOPS.
+            // With either option a bind could share a held port. Scoped to IPv4, because no IPv6 socket
+            // may bind the port, and to `SOL_SOCKET`: option 4 at another level is TCP_NOPUSH or IP_TTL.
             if !own.is_empty() {
                 cells.entry(CONNECT_PORTS).or_default().push_str(
-                    "(deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
-                     (socket-option-name SO_REUSEADDR)))\n\
-                     (deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
-                     (socket-option-name SO_REUSEPORT)))\n",
+                    "(deny socket-option-set\n    (require-all (socket-domain AF_INET) \
+                     (socket-option-level SOL_SOCKET) (socket-option-name SO_REUSEADDR)))\n\
+                     (deny socket-option-set\n    (require-all (socket-domain AF_INET) \
+                     (socket-option-level SOL_SOCKET) (socket-option-name SO_REUSEPORT)))\n",
                 );
             }
         }
