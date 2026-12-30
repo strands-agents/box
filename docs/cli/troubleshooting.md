@@ -373,7 +373,7 @@ names servers that are missing, have different settings, or exist only in the sa
 `box` leaves the saved file alone. If the settings match, it prints no import notice, but that
 does not mean the agent loaded each server.
 
-A line that says `in the box localhost is the box itself` names a server on your machine, which needs
+A line that says `is at localhost, which in a box is the box itself` names a server on your machine, which needs
 [another address](#the-agent-cant-reach-an-mcp-server-on-your-machine).
 
 There is no reimport command. To refresh the section manually:
@@ -403,7 +403,7 @@ could read the old one. Delete the backup once you no longer need it, since it h
 ### The agent can't reach an MCP server on your machine
 
 ```text
-box: MCP server tickets declared from ~/.claude.json, but in the box localhost is the box itself, so the agent can't connect; ...
+box: MCP server tickets declared from ~/.claude.json is at localhost, which in a box is the box itself, so the agent can't reach it. ...
 ```
 
 In a box, `localhost` and `127.0.0.1` are the box itself, and `host.box.internal` is your machine. So for a
@@ -424,13 +424,11 @@ server at `http://localhost:3000/mcp`:
    [the two permits](../user/policy.md#reach-a-service-on-your-machine) instead, with your port in both.
 3. Start the box again.
 
-The new entry works only in a box, because no other program knows `host.box.internal`. The line above stays
-until you remove the old entry from your own settings. Don't write `host.box.internal` there with the import
-on: `box` knows a server by its host alone, so each request to your machine then counts as one to that server.
+Keep `host.box.internal` in the project's settings, and out of your own: with the import on, `box` would count
+every request to your machine as one to that server. The line stays until you remove the old entry.
 
-A server made with an MCP SDK takes only the names `localhost` and `127.0.0.1` at first. If it answers `403`
-with `Invalid Host: host.box.internal`, add `host.box.internal` to the hosts that it allows. If it answers
-`421`, add `host.box.internal:3000`, with the port. A server that listens only on `::1` is out of reach.
+If the server answers `403` or `421`, it accepts only `localhost`. Add `host.box.internal` to its allowed hosts,
+with the port for a `421`. A server that listens only on `::1` is out of reach.
 
 ### A long command stops with an execution timeout
 

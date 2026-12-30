@@ -509,9 +509,10 @@ impl Detected {
             String::new()
         };
         if let Some(host) = &self.loopback_host {
+            let comma = if detail.is_empty() { "" } else { "," };
             detail += &format!(
-                ", but in the box {host} is the box itself, so the agent can't connect; your project's \
-                 settings can name this machine as host.box.internal \
+                "{comma} is at {host}, which in a box is the box itself, so the agent can't reach it. Add it \
+                 to your project's settings at host.box.internal, which is your machine \
                  (docs/cli/troubleshooting.md#the-agent-cant-reach-an-mcp-server-on-your-machine)"
             );
         }
@@ -5284,8 +5285,10 @@ mod tests {
         );
         let lines = servers.detected_lines(&host.home());
         let ends: Vec<&str> = lines.iter().map(|(.., detail)| detail.as_str()).collect();
-        assert!(ends[0].contains("localhost is the box itself"), "{ends:?}");
-        assert!(ends[0].contains("as host.box.internal"), "{ends:?}");
+        assert!(
+            ends[0].starts_with(" is at localhost, which in a box is"),
+            "{ends:?}"
+        );
         assert_eq!(ends[1], "", "the gateway's own name for this machine");
     }
 
