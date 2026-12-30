@@ -857,7 +857,11 @@ fn relay(
         }
         terminal.output_state.answered |= input.answered;
         input.flush_escape(&mut forwarded_input);
-        pending_input.push(&forwarded_input, start);
+        if pending_input.push(&forwarded_input, start) {
+            diagnostics.message(
+                "box: the agent left 16 MiB of input unread; box drops new input until it reads\n",
+            );
+        }
         forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
@@ -1006,6 +1010,8 @@ struct PendingInput {
     bytes: VecDeque<u8>,
     /// Whether the agent leaves so much unread that `box` drops what comes.
     dropping: bool,
+    /// Whether `box` has dropped any input in this run.
+    dropped: bool,
     closed: bool,
 }
 
@@ -1022,14 +1028,19 @@ impl PendingInput {
     }
 
     /// Hold or drop `bytes` for the agent, as the last `start` decided, so that a paste or an answer of the
-    /// terminal arrives whole or not at all.
-    fn push(&mut self, bytes: &[u8], start: bool) {
+    /// terminal arrives whole or not at all, and return whether this is the first drop.
+    fn push(&mut self, bytes: &[u8], start: bool) -> bool {
         if start {
             self.dropping = self.bytes.len() >= UNREAD_LIMIT;
         }
-        if !self.closed && !self.dropping {
-            self.bytes.extend(bytes);
+        if self.closed || bytes.is_empty() {
+            return false;
         }
+        if !self.dropping {
+            self.bytes.extend(bytes);
+            return false;
+        }
+        !std::mem::replace(&mut self.dropped, true)
     }
 
     fn write(&mut self, master: &mut impl Write) -> io::Result<()> {
@@ -2031,12 +2042,13 @@ mod tests {
     fn input_over_the_limit_is_dropped_by_the_whole_paste() {
         let mut pending = PendingInput::default();
         let limit = vec![b'x'; UNREAD_LIMIT];
-        pending.push(&limit, true);
-        pending.push(b"the rest of a paste", false);
+        assert!(!pending.push(&limit, true));
+        assert!(!pending.push(b"the rest of a paste", false));
         assert_eq!(pending.bytes.len(), limit.len() + 19);
-        pending.push(b"the start of the next", true);
+        assert!(!pending.push(b"", true), "nothing to drop");
+        assert!(pending.push(b"the start of the next", true));
         pending.bytes.clear();
-        pending.push(b"its rest", false);
+        assert!(!pending.push(b"its rest", false), "said once");
         assert!(pending.is_empty());
         pending.push(b"a key", true);
         assert_eq!(pending.bytes, b"a key");

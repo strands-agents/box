@@ -280,9 +280,9 @@ A string that the terminal sends as an answer, such as a color or its name, goes
 whole, also while the view is open. It is never a key of `box`, whatever letters it holds.
 
 `box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
-left unread. It holds that input, so a large paste reaches a slow agent whole. Once more than 16 MiB
-wait (`UNREAD_LIMIT`), `box` drops each new key, answer, and paste as a whole until the agent has read
-some.
+left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
+each new key, answer, and paste as a whole until the agent has read some, and says so once in `box.log`. A
+bracketed paste is never cut: one that starts below the limit arrives whole, however large it is.
 
 At the end of a run, the terminal can still owe the agent an answer, such as where the cursor is, and the
 shell would take it for typed text. When the agent asked anything in the last second that `box` read the
