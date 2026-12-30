@@ -663,9 +663,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
   of the script in the profile.
 - A write grant that can change a path of the line stops the box. When the path is a folder, a grant on
-  it or in it does the same, unless your whole home is in that folder. For a folder that every user can
-  write, such as `/tmp`, only a grant on the folder itself does. Box doesn't look for other hard links of
-  the files in such a folder.
+  it or in it does the same, unless your whole home is in that folder. Box doesn't look for other hard
+  links of the files in such a folder.
 - Box doesn't check a file that only the helper itself knows, such as
   a module that it loads, a program that it starts through a link, or a path with a variable in its `#!`
   line, except for `${HOME}`, or a relative path after `env -C`. A startup file of a shell, such as
