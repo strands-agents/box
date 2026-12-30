@@ -40,7 +40,6 @@ pub(crate) struct RunningMcpServer {
     /// The child itself, kept so dropping this handle kills it.
     child: tokio::process::Child,
     /// The process group remains addressable after the leader exits.
-    #[cfg(unix)]
     process_group: libc::pid_t,
 
     /// The task streaming this child's stdout back to the client.
@@ -55,7 +54,6 @@ pub(crate) struct RunningMcpServer {
     /// containment-config descriptor) and its netns relays (Linux). `child` and `process_group`
     /// are the leaf's own child and leader, so every kill, wait, and drop path is identical to the
     /// uncontained case; this retention just rides along. `None` for an uncontained server.
-    #[cfg(unix)]
     _leaf_retention: Option<crate::run::contain::supervise::StreamingLeafRetention>,
 }
 
@@ -685,24 +683,21 @@ impl RunningMcpServer {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd as _;
-            use std::os::unix::process::CommandExt as _;
-            command.as_std_mut().process_group(0);
-            crate::run::descriptor_limit::restore_in_child(&mut command);
-            if let Some(cwd_handle) = cwd_handle {
-                let cwd = cwd_handle.as_raw_fd();
-                // SAFETY: the closure calls only async-signal-safe `fchdir` before `exec`.
-                unsafe {
-                    command.as_std_mut().pre_exec(move || {
-                        if libc::fchdir(cwd) == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::Error::last_os_error())
-                        }
-                    });
-                }
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        command.as_std_mut().process_group(0);
+        crate::run::descriptor_limit::restore_in_child(&mut command);
+        if let Some(cwd_handle) = cwd_handle {
+            let cwd = cwd_handle.as_raw_fd();
+            // SAFETY: the closure calls only async-signal-safe `fchdir` before `exec`.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    if libc::fchdir(cwd) == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
             }
         }
 
@@ -716,20 +711,17 @@ impl RunningMcpServer {
                 ),
             )
         })?;
-        #[cfg(unix)]
         let process_group = child
             .id()
             .ok_or_else(|| io::Error::other("the MCP server has no process id"))?
             as libc::pid_t;
         let Some(stdin) = child.stdin.take() else {
-            #[cfg(unix)]
             signal_process_group(process_group, libc::SIGKILL);
             let _ = child.start_kill();
             child.wait().await?;
             return Err(io::Error::other("the MCP server's stdin was not piped"));
         };
         let Some(stdout) = child.stdout.take() else {
-            #[cfg(unix)]
             signal_process_group(process_group, libc::SIGKILL);
             let _ = child.start_kill();
             child.wait().await?;
@@ -740,7 +732,6 @@ impl RunningMcpServer {
                 server: admitted.name.clone(),
                 stdin: Some(stdin),
                 child,
-                #[cfg(unix)]
                 process_group,
                 #[cfg(test)]
                 output: None,
@@ -748,7 +739,6 @@ impl RunningMcpServer {
                 #[cfg(test)]
                 stop_and_wait_completion: None,
                 // An uncontained server retains nothing beyond its own child.
-                #[cfg(unix)]
                 _leaf_retention: None,
             },
             stdout,
@@ -759,7 +749,6 @@ impl RunningMcpServer {
     /// process group become this handle's, so every forward, stop, and drop path is the uncontained
     /// one; the leaf's retention (its boundary and — on Linux — its netns relays) rides along so the
     /// containment outlives the server exactly as long as the child does.
-    #[cfg(unix)]
     pub(crate) fn from_leaf(
         admitted: &McpServer,
         leaf: crate::run::contain::supervise::StreamingLeaf,
@@ -866,7 +855,6 @@ impl RunningMcpServer {
     }
 
     /// How the server exited, if it has, leaving it unreaped so it still holds its process group.
-    #[cfg(unix)]
     pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
         use std::os::unix::process::ExitStatusExt as _;
         let pid = self.child.id()?;
@@ -894,11 +882,6 @@ impl RunningMcpServer {
             libc::CLD_DUMPED => Some(std::process::ExitStatus::from_raw((status & 0x7f) | 0x80)),
             _ => None,
         }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
-        None
     }
 
     /// How the server exited, waiting at most `grace` for it to, without reaping it.
@@ -953,15 +936,9 @@ impl RunningMcpServer {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn signal_process_group(&self, signal: libc::c_int) {
         // SAFETY: the child starts as leader of a process group whose id is its pid.
         signal_process_group(self.process_group, signal);
-    }
-
-    #[cfg(not(unix))]
-    fn signal_process_group(&mut self, _signal: libc::c_int) {
-        let _ = self.child.start_kill();
     }
 
     #[cfg(test)]
@@ -1001,7 +978,6 @@ impl RunningMcpServer {
     }
 }
 
-#[cfg(unix)]
 fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) {
     // SAFETY: the negative pid addresses the process group created for this child.
     unsafe {
