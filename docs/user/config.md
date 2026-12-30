@@ -881,9 +881,8 @@ accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an 
 - On macOS, the agent may listen only on its `workload_port`s, on any address of the Mac, and on its
   [`loopback_ports`](#loopback_ports). A local process can also connect to a `workload_port`
   directly, and the network can when the agent listens on `0.0.0.0`.
-- On macOS, an agent that names `loopback_ports` may set `SO_REUSEADDR` and `SO_REUSEPORT` on no
-  socket. A server on a `workload_port` that sets one, as Node, Python and Go
-  servers do, then fails with `Operation not permitted` (`EPERM`).
+- On macOS, once you set [`loopback_ports`](#loopback_ports), a server on a `workload_port` that sets
+  `SO_REUSEADDR` or `SO_REUSEPORT` fails.
 - No policy decision covers a caller. `listen` decides who can reach the agent.
 - `ingress` is refused on a `[tool.<name>]` and on an `[mcp.<name>]`.
 - Without `ingress = true`, `[[agent.ingress]]` is refused: ``invalid `[agent]` table: `ingress` is
@@ -917,48 +916,24 @@ command = ["opencode"]
 loopback_ports = [30123]
 ```
 
-- On Linux the agent's network namespace holds its own loopback, so every port already works this
-  way and the list adds no grant.
-- On macOS the agent shares the Mac's loopback. Each port is a grant for the agent alone, over IPv4;
-  no tool and no MCP server gets one, though one with `contain_egress = false` can call any port of
-  the Mac. The box holds the port on every other IPv4 address of the Mac while the run lasts. A short
-  window remains: a program of the agent's that binds the port on an address that appears before the
-  server listens can listen there, where another machine reaches it, until the box sees the address
-  and stops. See
-  [the agent's own port on every address](../design/macos-enforcement.md#the-agents-own-port-on-every-address).
-- On macOS the agent's server binds `127.0.0.1:<port>`, once in a run, and sets neither
-  `SO_REUSEADDR` nor `SO_REUSEPORT`, which the sandbox refuses. A server that binds `localhost` as
-  `[::1]`, or another address, fails, and so does a server that sets either option. Node, Python and
-  Java servers set `SO_REUSEADDR`, and so do Go's `net.Listen` and the `TcpListener::bind` of Rust's
-  standard library and of tokio (the Go and Rust behavior is read from their source, not run).
-- On macOS that refusal covers every socket of the agent, not only the ones at these ports. A server
-  on an [`[[agent.ingress]]`](#agentingress) `workload_port` that sets either option worked without
-  `loopback_ports`, and with it fails with `Operation not permitted` (`EPERM`). One that sets
-  neither works.
-- The box refuses to start with `B0705` when the port is in use on any IPv4 address: another program
-  listens on it or opened a connection from it. Name a port from 1024 to 49151: macOS opens
-  connections from the ports above, and only root can bind `127.0.0.1` at the ports below. The port
-  also counts as in use for up to 30 seconds after a run whose server closed a connection first, so
-  a second run on the same port can need that wait.
-- The box stops with `B0707`, and kills each process of the agent at once, when it cannot keep the
-  port held while the agent runs.
-- A program that the agent starts in a session of its own, as `setsid` does, leaves the box's
-  process group on macOS, so the box kills it neither at the end nor on `B0707`. It outlives the
-  run, and once the box's holds close it can bind the port on every IPv4 address of the Mac.
-- A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
-  loopback port, so the server needs its own password.
-- The box leaves `127.0.0.1:<port>` free for the agent's server. A program that listens there after
-  the start is the one that the agent's client reaches: before that server binds the port, or after
-  it closes when the program sets `SO_REUSEADDR`.
-- A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
-- A secret on `host.box.internal:<port>` is refused. On macOS the gateway would carry it to the
-  agent's own server. Linux refuses it too, so that a configuration loads the same on both.
+Each port is from 1024 to 65535, in the list once, and not in `[[agent.ingress]]`. A route can't send a
+secret to `host.box.internal` on it. Box checks this on Linux too, where the list opens nothing: every
+port already works this way there. On macOS the agent shares the Mac's loopback, and these rules apply:
 
-At startup on macOS the box prints each port:
-
-```text
-strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; until the run ends, box holds it on every other IPv4 address of this Mac, and no socket of the agent may set SO_REUSEADDR or SO_REUSEPORT
-```
+- The server listens on `127.0.0.1`, starts once in a run, and sets neither `SO_REUSEADDR` nor
+  `SO_REUSEPORT`. The sandbox refuses both on every socket of the agent, with `Operation not
+  permitted`. The usual servers of Node, Python, Java, Go, and Rust set `SO_REUSEADDR`, so they fail,
+  also on an ingress port.
+- If the port is in use, the box doesn't start (`B0705`). Use a port up to 49151, because macOS opens
+  connections from the ports above. After a run, a port can stay busy for up to 30 seconds.
+- Box keeps the port closed on the Mac's other IPv4 addresses, so that other machines can't reach it. If
+  it can't, it stops the run (`B0705`). The [design
+  page](../design/macos-enforcement.md#the-agents-own-port-on-every-address) lists the gaps that remain.
+- Any program on the Mac can connect to the port, so give the server a password. A program that takes the
+  port before the server does gets the calls of the agent's client.
+- Once the server has stopped, a call to the port gets no answer, so give the client a time limit.
+- If a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends `strands-box run` itself, Box
+  no longer keeps other machines off the port, and the agent's programs go on. Stop them yourself.
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
 
@@ -2066,8 +2041,8 @@ each [`[secret-source.<scheme>]`](#secret-sourcescheme) refusal,
 each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `[agent]`, an
 `[[agent.ingress]]` while `ingress` is off in `[experimental-features]`, more than
 five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
-port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
-equal to any entry's `workload_port`.
+port of 0, two entries with one `listen` port or one `workload_port`, on macOS a `listen` port
+equal to any entry's `workload_port`, and each [`loopback_ports`](#loopback_ports) refusal.
 An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, `limits.memory`, `limits.memory_soft`, or `limits.cpu` is also a parse error, and so is `limits.memory_soft` without `limits.memory`, and any of `limits.processes`, `limits.memory`, `limits.memory_soft`, and `limits.cpu` on macOS.
 
 [Incoming mount declarations](#incoming-mount-declarations) also fail before Box creates state:
