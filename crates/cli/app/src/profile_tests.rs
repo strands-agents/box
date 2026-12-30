@@ -10834,7 +10834,6 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
     let text = "packs = ['@box/who']\n[agent]\n\
                 command = ['/bin/x', '${{ inputs.name }}', '${{ inputs.mail }}']";
     let folder = || Ok("/dev".to_string());
-    let failed = |why: &str| Err(why.to_string());
     let ada = b"system\0user.name\nRoot\0global\0user.name\nAda\tLove\x1blace\0\
                 global\0user.email\nada@example.com\0";
     let planted =
@@ -10867,12 +10866,12 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
         ),
         (
             folder(),
-            failed("did not finish within 10 seconds"),
+            Err("did not finish within 10 seconds".to_string()),
             nobody,
             "`/usr/bin/git config` did not finish within 10 seconds",
         ),
         (
-            failed("exited with exit status: 2"),
+            Err("exited with exit status: 2".to_string()),
             Ok(ada.to_vec()),
             nobody,
             "`xcode-select -p` exited with exit status: 2",
