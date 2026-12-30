@@ -2137,7 +2137,7 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
     let host = "api.echo.test";
     // (the charset the body is written in, each `Content-Type` of the reply)
-    let cases: [(&str, &[&str]); 19] = [
+    let cases: [(&str, &[&str]); 22] = [
         ("utf-16le", &["application/json; charset=utf-16le"]),
         ("utf-16be", &["application/json; charset=UTF-16BE"]),
         ("utf-16le", &["application/json; charset=\"utf-16\""]),
@@ -2164,6 +2164,16 @@ fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
             "utf-16le",
             &["text/plain; charset=utf-8", "text/plain; charset=utf-16"],
         ),
+        // The same header twice, two values joined into one, and a name in single quotes.
+        (
+            "utf-16le",
+            &["text/plain; charset=utf-16", "text/plain; charset=utf-16"],
+        ),
+        (
+            "utf-16le",
+            &["text/plain; charset=utf-8, text/plain; charset=utf-16"],
+        ),
+        ("utf-16le", &["text/plain; charset='utf-16'"]),
         // A name the gateway does not know is not read either.
         ("utf-16le", &["application/json; charset=x-user-defined-16"]),
     ];
@@ -2178,6 +2188,15 @@ fn a_reply_in_a_charset_the_scan_does_not_read_is_refused() {
         assert_eq!(upstream.request_count(), 1, "the request was sent");
         assert!(
             head.starts_with("HTTP/1.1 403"),
+            "{content_types:?}: {head}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nx-strands-box-egress: refused\r\n"),
+            "{content_types:?}: {head}"
+        );
+        assert!(
+            !head.to_ascii_lowercase().contains("content-type"),
             "{content_types:?}: {head}"
         );
         assert!(whole, "{content_types:?}");
@@ -2252,6 +2271,10 @@ fn a_reply_in_a_charset_the_scan_reads_is_delivered_with_the_value_replaced() {
         &["text/plain; charset=iso8859-1"],
         &["text/plain; charset=latin-1"],
         &["text/plain; charset=ANSI_X3.4-1968"],
+        // The same header twice, two values joined into one, and a name in single quotes.
+        &["text/plain; charset=utf-8", "text/plain; charset=utf-8"],
+        &["application/json; charset=utf-8, application/json; charset=utf-8"],
+        &["text/plain; charset='utf-8'"],
         &["text/plain; charset="],
     ] {
         let upstream = upstream_replying(host, content_types, CHARSET_ECHO.as_bytes().to_vec());
@@ -2405,6 +2428,156 @@ fn a_host_with_no_credential_route_keeps_its_charset() {
     assert_eq!(
         upstream.last_request().header("accept-charset").as_deref(),
         Some("utf-16")
+    );
+}
+
+/// Send a `GET` with `headers` through a gateway with one `aws://` route for the upstream's host,
+/// and return the reply's head, its body bytes, and whether the body arrived whole.
+fn get_on_a_signed_route(
+    upstream: &TlsUpstream,
+    headers: &[(&str, &str)],
+) -> (String, Vec<u8>, bool) {
+    let host = "s3.us-east-1.amazonaws.com";
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, upstream, controls, FixedPolicy::allowing(&[host]));
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("GET", "/bucket/object", headers, b"");
+    let head = client.read_head();
+    let mut body = Vec::new();
+    let whole = std::io::Read::read_to_end(&mut client.response_body(&head), &mut body).is_ok();
+    (head, body, whole)
+}
+
+/// The bytes a part of a large object can start with, which are also byte-order marks.
+const PART_STARTS: [&[u8]; 3] = [&[0xff, 0xfe], &[0xfe, 0xff], &[0x00, 0x00, 0xfe, 0xff]];
+
+/// A part of an object, read with `Range` on a route that only signs, is delivered whole whatever
+/// bytes it starts with: the start of a part is not the start of the object.
+#[test]
+fn a_part_of_an_object_on_a_signed_route_is_delivered_whatever_bytes_it_starts_with() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-east-1.amazonaws.com";
+    for start in PART_STARTS {
+        let mut part = start.to_vec();
+        part.extend_from_slice(&[0x1f, 0x8b, 0x00, 0x7b, 0x41, 0x00, 0x42, 0x00]);
+        let sent = part.clone();
+        let upstream = TlsUpstream::start_custom(host, move |tls, _request| {
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: binary/octet-stream\r\n\
+                 Content-Range: bytes 8388608-{}/10000000000\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                8_388_607 + sent.len(),
+                sent.len()
+            );
+            std::io::Write::write_all(tls, head.as_bytes()).unwrap();
+            std::io::Write::write_all(tls, &sent).unwrap();
+            std::io::Write::flush(tls).unwrap();
+        });
+        let (head, got, whole) =
+            get_on_a_signed_route(&upstream, &[("Range", "bytes=8388608-8388617")]);
+        assert_eq!(
+            upstream.last_request().header("range").as_deref(),
+            Some("bytes=8388608-8388617")
+        );
+        assert!(head.starts_with("HTTP/1.1 206"), "{start:02x?}: {head}");
+        assert!(whole, "{start:02x?}");
+        assert_eq!(got, part, "{start:02x?}");
+    }
+}
+
+/// A whole reply on a route that only signs is still checked: one that starts with a UTF-16 or
+/// UTF-32 byte-order mark ends without its body.
+#[test]
+fn a_whole_reply_on_a_signed_route_that_starts_with_a_wide_byte_order_mark_ends_without_its_body() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-east-1.amazonaws.com";
+    for start in PART_STARTS {
+        let mut body = start.to_vec();
+        body.extend_from_slice(&[0x3c, 0x00, 0x45, 0x00, 0x72, 0x00, 0x72, 0x00]);
+        let upstream = upstream_replying(host, &["application/xml"], body);
+        let (head, got, whole) = get_on_a_signed_route(&upstream, &[]);
+        assert_eq!(upstream.request_count(), 1, "the request was sent");
+        assert!(got.is_empty(), "{start:02x?}: {got:02x?}");
+        assert!(
+            head.is_empty() || !whole,
+            "{start:02x?}: the reply must not read as complete: {head}"
+        );
+    }
+}
+
+/// The response check a library caller runs without the gateway refuses a reply in a charset it
+/// does not read and a whole reply that starts with a byte-order mark, in fixed words, and passes
+/// a part of an object on a signed route.
+#[test]
+fn the_library_response_check_refuses_a_charset_it_does_not_read_and_passes_a_part() {
+    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "api.echo.test";
+    let (store, _phantom) = opaque_store(host, 443, WHOLE_VALUE);
+    let set = CapabilitySet::new(vec![CredentialCapability::new(pat(host, 443), store)]);
+    let mut labelled = HeaderMap::new();
+    labelled.append("Content-Type", format!("text/plain; charset={WHOLE_VALUE}"));
+    let mut reply = InterceptedResponse::http(200, labelled, b"body".to_vec());
+    assert_eq!(
+        set.apply_to_response(&mut reply, &Target::new(host, 443))
+            .unwrap_err(),
+        "credential denied: the response to a credentialed request arrived with a Content-Type \
+         charset that the response scan cannot read; it is refused rather than delivered unscanned"
+    );
+    let marked = vec![0xff, 0xfe, 0x7b, 0x00];
+    let mut reply = InterceptedResponse::http(200, HeaderMap::new(), marked.clone());
+    assert_eq!(
+        set.apply_to_response(&mut reply, &Target::new(host, 443))
+            .unwrap_err(),
+        "credential denied: the response to a credentialed request starts with a UTF-16 or \
+         UTF-32 byte-order mark, so it is in a charset the response scan cannot read; it is \
+         refused rather than delivered unscanned"
+    );
+
+    let signed_host = "s3.us-west-2.amazonaws.com";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(signed_host, 443), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let set = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(signed_host, 443),
+        signer,
+    )]);
+    let mut part = InterceptedResponse::http(206, HeaderMap::new(), marked.clone());
+    set.apply_to_response(&mut part, &Target::new(signed_host, 443))
+        .unwrap();
+    assert_eq!(part.body, marked);
+    let mut whole = InterceptedResponse::http(200, HeaderMap::new(), marked);
+    assert!(
+        set.apply_to_response(&mut whole, &Target::new(signed_host, 443))
+            .unwrap_err()
+            .contains("byte-order mark")
     );
 }
 

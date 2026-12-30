@@ -133,6 +133,8 @@ impl ExchangeResponse {
             .collect();
         let requires_empty_body = credential::content_encoding(headers).is_some()
             || credential::unread_charset(headers).is_some();
+        // A part of a body starts anywhere in it, so its first bytes are not a byte-order mark.
+        let refuses_wide_mark = credential::partial_response(status, headers).is_none();
         let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);
         for mutation in fold(vec![Ok(edits)]).map_err(ResponseRefusal::Edit)? {
@@ -141,7 +143,7 @@ impl ExchangeResponse {
         Ok(ResponseControls {
             redactors,
             requires_empty_body,
-            refuses_wide_mark: true,
+            refuses_wide_mark,
         })
     }
 }
@@ -2020,6 +2022,23 @@ mod tests {
                 assert!(!off_route.requires_empty_body, "{content_types:?}");
                 assert!(!off_route.refuses_wide_mark);
             }
+        }
+
+        /// A reply to a request that an optional credential skips is checked like any other
+        /// reply on the route.
+        #[test]
+        fn a_reply_to_a_request_an_optional_credential_skips_is_checked_too() {
+            let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
+            let set = CapabilitySet::new(vec![app]);
+            let mut headers = HeaderMap::new();
+            headers.append("Content-Type", "application/json; charset=utf-16");
+            let controls = set
+                .apply_exchange_request(&mut request("api.datadoghq.com", HeaderMap::new()))
+                .unwrap()
+                .controls(200, &mut headers)
+                .unwrap();
+            assert!(controls.requires_empty_body);
+            assert!(controls.refuses_wide_mark);
         }
 
         /// The exchange request leaves without `Accept-Charset` on a route, in any letter case,

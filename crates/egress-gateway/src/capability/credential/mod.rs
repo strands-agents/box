@@ -297,16 +297,13 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
-        if !res.body.is_empty()
-            && let Some(charset) = unread_charset(&res.headers)
-        {
-            return Err(format!(
-                "the response to a credentialed request arrived with the Content-Type charset \
-                 {charset}, which the response scan cannot read; it is refused rather than \
-                 delivered unscanned"
-            ));
+        if !res.body.is_empty() && unread_charset(&res.headers).is_some() {
+            return Err(UNREAD_CHARSET_REASON.to_string());
         }
-        if crate::charset::starts_with_wide_mark(&res.body) {
+        // A part of a body starts anywhere in it, so its first bytes are not a byte-order mark.
+        if partial_response(res.status, &res.headers).is_none()
+            && crate::charset::starts_with_wide_mark(&res.body)
+        {
             return Err(WIDE_MARK_REASON.to_string());
         }
         // A partial response on this route is refused, unless the request was signed. A signed
@@ -411,6 +408,12 @@ pub(super) fn unread_charset(headers: &crate::boundary::HeaderMap) -> Option<&st
         .flat_map(|(_, value)| crate::charset::named_in(value))
         .find(|charset| !crate::charset::reads_as_ascii(charset))
 }
+
+/// Why a response with a body in a charset the scan cannot read is refused, in fixed words: the
+/// name a `Content-Type` gives is the server's text, and stays out of the reason.
+pub(super) const UNREAD_CHARSET_REASON: &str = "the response to a credentialed request arrived \
+     with a Content-Type charset that the response scan cannot read; it is refused rather than \
+     delivered unscanned";
 
 /// Why a response whose body starts with a UTF-16 or UTF-32 byte-order mark is refused.
 pub(super) const WIDE_MARK_REASON: &str = "the response to a credentialed request starts with a \
@@ -1168,9 +1171,7 @@ pub(super) mod tests {
     fn a_response_in_a_charset_the_scan_does_not_read_is_refused() {
         let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
         let on_route = Target::new("api.github.com", 443);
-        let named = "the response to a credentialed request arrived with the Content-Type charset \
-                     utf-16, which the response scan cannot read; it is refused rather than \
-                     delivered unscanned";
+        let named = UNREAD_CHARSET_REASON;
         for (pairs, body, reason) in [
             (
                 vec![("Content-Type", "application/json; charset=utf-16")],
@@ -1214,6 +1215,46 @@ pub(super) mod tests {
             capability.on_response(&mut read, &on_route).unwrap();
             assert_eq!(read.body, b"Bearer [REDACTED]", "{charset}");
         }
+    }
+
+    /// The reason a charset is refused is the same fixed words whatever the `Content-Type` holds.
+    #[test]
+    fn the_reason_a_charset_is_refused_holds_no_text_of_the_reply() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        for value in [
+            "text/plain; charset=fake-value-0001",
+            "text/plain; charset=some text a server wrote here",
+            "text/plain; charset=utf-16",
+        ] {
+            let mut res = InterceptedResponse::http(
+                200,
+                headers_of(&[("Content-Type", value)]),
+                b"body".to_vec(),
+            );
+            let reason = capability.on_response(&mut res, &on_route).unwrap_err();
+            assert_eq!(reason, UNREAD_CHARSET_REASON, "{value}");
+            assert!(!reason.contains("fake-value-0001"), "{value}");
+        }
+    }
+
+    /// A part of a body is not checked for a byte-order mark: on a credential route it is refused
+    /// as a part, whatever bytes it starts with.
+    #[test]
+    fn a_part_of_a_body_is_not_checked_for_a_byte_order_mark() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        let part = vec![0xff, 0xfe, 0x10, 0x20];
+        for pairs in [vec![("Content-Range", "bytes 8-11/100")], vec![]] {
+            let mut res = InterceptedResponse::http(206, headers_of(&pairs), part.clone());
+            let reason = capability.on_response(&mut res, &on_route).unwrap_err();
+            assert!(reason.contains("is partial"), "{pairs:?}: {reason}");
+        }
+        let mut whole = InterceptedResponse::http(200, headers_of(&[]), part);
+        assert_eq!(
+            capability.on_response(&mut whole, &on_route).unwrap_err(),
+            WIDE_MARK_REASON
+        );
     }
 
     /// A compressed body on a credentialed route is refused, because the scrub cannot read it.
