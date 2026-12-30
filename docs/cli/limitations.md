@@ -179,6 +179,13 @@ refuse or ask first, and some allow it once you turn it on. Keep that setting of
 when you run an agent: a clipboard read sends what you last copied, such as a password, to the
 agent.
 
+## `kill -9` of a paused run on macOS
+
+End a [paused run](cli.md#pause-a-run) with `kill %1`, which ends the agent too. After `kill -9`, macOS
+leaves an agent stopped for good when it does its own cleanup for a closed terminal, because `box` is no
+longer there to continue it. That agent runs nothing, but it keeps its memory. Find its process with
+`ps -A`, and end it with `kill -9 <pid>`. On Linux, the agent ends with `box`.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
