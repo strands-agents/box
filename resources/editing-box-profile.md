@@ -808,8 +808,8 @@ An agent pack's `[[model-providers]]` rows bring in the providers that the opera
 settings on the host, such as a company's gateway. Each one that comes in has an `[egress.own-<name>]` route
 to the address in those settings, with its path. Its key is the one that the agent saved for that name, or a
 variable that the settings name; a key as text keeps it out. To change one, tell the operator to edit the
-agent's settings on the host. `box profile show` prints an `optional` line for each provider, with the reason
-when it stays out.
+agent's settings on the host. The `optional` line of `box profile show` lists each provider in the box, and one
+more line for each that stays out gives the reason.
 
 | `[[model-providers]]` key | Meaning |
 | --- | --- |
@@ -820,6 +820,7 @@ when it stays out.
 | `api-key` | Key path to the text of the key, which must name a variable |
 | `headers` | Key path to the provider's headers; each one must name a variable unless `plain` lists it |
 | `package`, `key-headers` | Key path to the field that picks the API, and a map from its values to the header that takes the key; `Authorization` without them |
+| `canonical` | Key path to the name of the provider that one without a package stands for; `key-headers` then takes a provider's name, or `""` for one that the agent does not know |
 | `env-var-syntax` | How a text names a variable, with `NAME`; without it, a text is a variable's name |
 | `plain` | Fields and headers whose text is never a key; any other text keeps the provider out |
 | `when` | Read the files only when the condition holds |

@@ -35,7 +35,7 @@ canonical = ["like"]
 key-headers = { bearer-api = "Authorization", header-api = "x-key" }
 headers = ["at", "headers"]
 env-var-syntax = "{env:NAME}"
-plain = ["name", "like", "X-Title"]
+plain = ["name", "X-Title"]
 "#;
 
 /// An agent, bash.

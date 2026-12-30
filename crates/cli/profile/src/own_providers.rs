@@ -125,7 +125,9 @@ impl Row {
         }
         let mut own = vec![&self.api_key, &self.headers];
         own.extend(&self.address);
-        own.extend((!self.key_headers.is_empty()).then_some(&self.package));
+        if !self.key_headers.is_empty() {
+            own.extend([&self.package, &self.canonical]);
+        }
         if own.iter().any(|own| is_here(own)) {
             return None;
         }
