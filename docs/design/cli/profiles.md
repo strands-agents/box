@@ -600,8 +600,10 @@ work in this order:
    gateway adds the key only to a request that carries the agent's placeholder, and a harness
    that withholds a variable from a remote server withholds the key too. These servers are
    skipped: a server with two variables, or with one variable in two places; a server whose
-   variable a route binds (`env://<VAR>` or `secret.env`, `mcp::key_variable`); a server whose
-   variable the profile's `[agent.env]` sets (Box Core writes the agent's variables over the
+   variable a route binds (`env://<VAR>` or `secret.env`, or the `env://<VAR>` of the `auth` of
+   one of its backends, `mcp::key_variables`); a server whose variable the `secret.ref` of a
+   telemetry target reads, as `env://<VAR>` or `secret://<VAR>` (`mcp::telemetry_variable`); a
+   server whose variable the profile's `[agent.env]` sets (Box Core writes the agent's variables over the
    placeholders); and a server whose variable a `pass-secret-env` entry of a declared source
    covers (Box Core refuses that `env://` reference), or whose variable holds the operator's
    value of one, alone or with the header text before it, `Bearer ` included. So is
@@ -609,7 +611,9 @@ work in this order:
    detected one, because a profile key goes only to the `destinations` of a server the profile
    declares, and a detected server's host comes from the agent's settings. So is a later server whose variable an
    earlier one or a profile table with `type = "http"` takes, by `env://` or `secret.env`, because
-   Box Core gives each binding its own placeholder under the one variable.
+   Box Core gives each binding its own placeholder under the one variable, or whose variable the
+   `auth` of a backend of that table reads. Box Core does not compare a server's variable with a
+   backend's `auth` or with a telemetry target's `secret`, so `box` does.
 5. **Name.** A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
    ([decisions.md](decisions.md#a-server-name-is-renamed-and-a-collision-is-skipped)). A server
    whose name a profile table with a `type` holds keeps that table and is skipped. A table with no
