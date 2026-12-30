@@ -869,19 +869,17 @@ const NOT_SIGNED_REPLY: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx
 /// The reason the gateway records, and the library returns, for such a request.
 const NOT_SIGNED_REASON: &str = "credential denied: a TRACE or TRACK request is not signed: the reply to one repeats the request, signature included";
 
-/// Assert that the newest decision record refuses `method` on `host` and says why.
-fn assert_refused_as_not_signed(host: &str, method: &str) {
+/// Assert that the newest decision record, made after the first `earlier` ones, refuses `method`
+/// on `host` and says why. The record may hold the method in another letter case.
+fn assert_refused_as_not_signed(host: &str, method: &str, earlier: usize) {
     let all = records();
-    let record = all.last().expect("the refusal is recorded");
+    let record = all[earlier..].last().expect("the refusal is recorded");
     assert_eq!(
-        (
-            record.host.as_str(),
-            record.method.as_str(),
-            record.decision
-        ),
-        (host, method, AuditDecision::Deny),
+        (record.host.as_str(), record.decision),
+        (host, AuditDecision::Deny),
         "{record:?}"
     );
+    assert!(record.method.eq_ignore_ascii_case(method), "{record:?}");
     assert_eq!(record.reason, NOT_SIGNED_REASON);
 }
 
@@ -902,12 +900,13 @@ fn a_trace_request_on_a_signed_route_is_refused_and_reaches_no_server() {
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
     for method in ECHO_METHOD_SPELLINGS {
+        let earlier = records().len();
         let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
         client.send_request(method, "/prod/items", &[], b"");
 
         assert_eq!(client.read_response(), NOT_SIGNED_REPLY, "{method}");
         assert_eq!(upstream.request_count(), 0, "{method} reached the server");
-        assert_refused_as_not_signed(host, method);
+        assert_refused_as_not_signed(host, method, earlier);
     }
 
     for method in ["GET", "TRACER"] {
@@ -985,12 +984,13 @@ fn a_trace_request_to_a_backend_signed_with_aws_is_refused_and_reaches_no_backen
     .unwrap();
 
     for method in ECHO_METHOD_SPELLINGS {
+        let earlier = records().len();
         let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
         client.send_request(method, "/zen", &[], b"");
 
         assert_eq!(client.read_response(), NOT_SIGNED_REPLY, "{method}");
         assert_eq!(upstream.request_count(), 0, "{method} reached the backend");
-        assert_refused_as_not_signed(original, method);
+        assert_refused_as_not_signed(original, method, earlier);
     }
 
     let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
