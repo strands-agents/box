@@ -200,8 +200,8 @@ impl<'a> Run<'a> {
             match words.next() {
             // `box` writes `*` for a word with a variable
             Some("*") => Err(
-                "lets the agent choose what `npx` runs, through a variable; write out that word and \
-                 each one before it, or declare the server in your profile"
+                "lets the agent choose what `npx` runs, through a variable; write out that word \
+                 and each one before it, or declare the server in your profile"
                     .to_string(),
             ),
             Some(word) => Ok(word),
