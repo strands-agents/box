@@ -76,6 +76,9 @@ Don't sign in with `opencode auth login` in the box: it saves the key where the 
 - OpenCode can start git itself, because undo needs it. So a policy rule about `git`, such as one that
   forbids `git push`, holds for the box's shell, and not for a git that OpenCode or a plugin starts.
   Policy still decides each web request of that git.
+- A dev server doesn't start: no program in the box can listen on a port, not even on `127.0.0.1`, and no
+  setting changes that yet. Run it in a terminal outside the box. See
+  [Servers in the box](../../../docs/cli/limitations.md#servers-in-the-box).
 - OpenCode's terminal panel doesn't open a shell. Shell commands that you start with `!` work.
 - `/editor` finds no editor, and Ctrl+Z doesn't suspend OpenCode.
 - OpenCode doesn't notice a settings file that changes while it runs. Start the box again after a

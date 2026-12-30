@@ -22,6 +22,11 @@ and `$TMPDIR`, use the shell first, so that the box's policy decides and records
   storage for you, not the user's home folder. The user's home folder is refused unless the
   profile adds parts of it.
 
+No program that you start can listen on a port, not even on `127.0.0.1`. A dev server such as `npm run
+dev` stops with an error such as `listen EPERM` or `Operation not permitted`. No profile setting and no
+policy rule changes that, so do not suggest one. Ask the user to run the server in a terminal outside
+the box.
+
 API keys and tokens in your environment, such as `OPENAI_API_KEY` or `GITHUB_TOKEN`, are stand-ins.
 The box swaps in the real value on each request to the host the key is for. Do not report a
 stand-in as a wrong or fake key.
@@ -35,9 +40,10 @@ install succeeds. It fails with `command not found` or `no tool runs`.
 - Do not install a command-line program globally, with `npm i -g`, `pip install --user`,
   `cargo install`, `go install`, or `nvm install`. Such an install often fails too, because the
   box refuses writes to the folders those commands use.
-- Run a package's command through a package runner that the profile names: `npx`, `pnpx`,
-  `bunx`, or `uvx`. For example, `npx tsx report.ts` runs tsx without an install. To pin a
-  Node.js package, first add it to the project with `npm i -D tsx`, then run `npx tsx`.
+- Run a package's command through a package runner: `npx`, `pnpx`, `bunx`, or `uvx`. For example,
+  `npx tsx report.ts` runs tsx without an install. To pin a Node.js package, first add it to the
+  project with `npm i -D tsx`, then run `npx tsx`. A new profile has no package runner. If one does not
+  start, ask the user to add its pack, such as `"@box/npx"`, to `packs`.
 - After `uv tool install`, run the command through uv: `uv tool run greet`.
 - When no runner fits, tell the user what to add for the next run (see below).
 
