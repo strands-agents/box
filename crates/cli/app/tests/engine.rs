@@ -1453,9 +1453,15 @@ const ONLY_THESE: &str = "\n  Check each file first, and what it loads: a yes co
 const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
                       [project]\naccess = \"read\"\n";
 
-/// The screen of `command`, whose question about a run of `profile` gets the answer `keys` and which
-/// exits with `code`.
-fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
+/// The screen of `command`, whose question about a run of `profile` waits for `meanwhile` and then gets
+/// the answer `keys`, and which exits with `code`.
+fn answered(
+    command: Command,
+    profile: &str,
+    meanwhile: impl FnOnce(),
+    keys: &str,
+    code: i32,
+) -> String {
     use std::io::{Read as _, Write as _};
 
     // `box` drops a yes that is typed before its question
@@ -1467,6 +1473,7 @@ fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
         assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
         screen.extend_from_slice(&bytes[..count]);
     }
+    meanwhile();
     terminal.write_all(keys.as_bytes()).expect("an answer");
     // A closed terminal can end with EIO.
     let _ = terminal.read_to_end(&mut screen);
@@ -1494,7 +1501,7 @@ fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
     let before = scene.runs().len();
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
         let command = run(&[]);
-        let screen = answered(command, "cloned", keys, code);
+        let screen = answered(command, "cloned", || (), keys, code);
         assert!(screen.contains(last), "{screen}");
         let ran = scene.runs().len() - before;
         assert_eq!(ran, usize::from(code == 0), "{screen}");
@@ -1522,7 +1529,7 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     stopped_to_ask(&run(), question);
     for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
         assert_eq!(scene.runs(), before);
-        let screen = answered(command(), "release", keys, code);
+        let screen = answered(command(), "release", || (), keys, code);
         for text in [ONLY_THESE, last] {
             assert!(screen.contains(text), "{screen}");
         }
@@ -1533,6 +1540,28 @@ fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
     stopped_to_ask(&run(), &changed);
     writes("v1");
     assert_eq!(stdout(&run()), "released v1\n");
+}
+
+/// **A run works in the project that it asked about**, and not in one that another box puts at its path
+/// while the question waits.
+#[test]
+fn a_project_that_another_one_replaces_during_the_question_stops_the_run() {
+    let scene = Scene::new();
+    let project = scene.workspace();
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    succeeded(&scene.probe(&project, "echo 'echo released' > release.sh"));
+    let before = scene.runs();
+    let replace = || {
+        let moved = scene.home().join("moved");
+        std::fs::rename(&project, &moved).expect("the project moves");
+        std::fs::create_dir(&project).expect("another project");
+        std::fs::copy(moved.join("release.sh"), project.join("release.sh")).expect("a script");
+    };
+    let command = scene.command(&project, "release", &["release.sh"]);
+    let screen = answered(command, "release", replace, "2\r", 1);
+    assert!(screen.contains("it was moved or replaced"), "{screen}");
+    assert_eq!(scene.runs(), before);
 }
 
 #[test]

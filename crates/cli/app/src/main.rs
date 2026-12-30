@@ -1060,12 +1060,18 @@ fn prepare_run(
             create_profile(name)?;
         }
         workspace.refuse_replaced()?;
-        Ok(workspace.path)
+        Ok(workspace)
     })();
     capture_preparation(
         || {
             workspace
-                .map(|workspace| launcher.prepare_asking(name, &workspace, box_id, ask_shared))
+                .map(|workspace| {
+                    // while the question waits, a box can put another folder at the path
+                    let ask = |shared: &SharedFiles| {
+                        ask_shared(shared).and_then(|()| workspace.refuse_replaced())
+                    };
+                    launcher.prepare_asking(name, &workspace.path, box_id, ask)
+                })
                 .unwrap_or_else(|error| launcher.failed_preparation(error))
         },
         started,
