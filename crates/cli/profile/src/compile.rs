@@ -11,7 +11,6 @@ use crate::host::{
 };
 use crate::lang::Storage;
 use crate::mcp::Servers;
-use crate::npx;
 use crate::profile::{
     Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
 };
@@ -285,13 +284,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
                      absolute executable path"
                 ),
             });
-        }
-        // the checks of the server's package have read the project from it by now
-        if let Some(folder) = entry
-            .get_mut("env")
-            .and_then(|env| env.get_mut(npx::PROJECT))
-        {
-            *folder = utf8(run.start())?.into();
         }
         let filesystem = entry
             .entry("filesystem")

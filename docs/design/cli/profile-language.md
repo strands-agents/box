@@ -1608,12 +1608,14 @@ above it, before its own cache. The agent can write the project, so a detected `
 access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server itself still runs in
 the project. npm starts a package's program through its `script-shell` setting, and `box` points
 that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
-project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
+folder of the project where the agent starts, and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
 process in the box can write. It is not a file in the pack, because the installer removes the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
 an npm script that the server runs later keeps its own folder. npm then downloads each package that
 the command names, so `box` skips a server that would get another package than the project has
-(`npx::unclear_package`). It does so for a package with no version in three cases:
+(`npx::unclear_package`). It looks in the folder where the server starts and in each folder above it in the
+project. `npx` looks for a program in each of them too, but npm reads one `package.json` and one `.npmrc`, so
+`box` can skip a server for a file that npm would not read. It does so for a package with no version in three cases:
 
 - The project's `package.json` has that `name`, or the command has no `-p` and the file has a program
   of that name in `bin`, which `npx` runs from there outside the box.
@@ -1633,7 +1635,7 @@ because the agent can change that code. It also skips a relative path that leads
 because npm would look for it below the cache.
 
 An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc`
+skips a server when only a `.npmrc` in one of those folders
 names the registry of its package (`npx::project_registry`), because npm would ask the public
 registry for a private name. The `env` and the options of the entry can name the registry, and so can
 a `.npmrc` that the server has a grant to read. `box` reads both files as lines of `key = value`. The

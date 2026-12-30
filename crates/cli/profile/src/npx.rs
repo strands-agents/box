@@ -12,8 +12,8 @@ use crate::storage_files::write_beside;
 /// The launcher that npm brings.
 pub(crate) const PROGRAM: &str = "npx";
 
-/// The variable that holds the project's folder, and in a run the folder of it where the agent starts.
-pub(crate) const PROJECT: &str = "BOX_NPX_PROJECT";
+/// The variable that holds the folder of the project where the agent starts.
+const PROJECT: &str = "BOX_NPX_PROJECT";
 
 /// npm's settings file.
 const NPMRC: &str = ".npmrc";
@@ -39,20 +39,31 @@ pub(crate) fn script_shell(cache: &Path) -> PathBuf {
     cache.with_file_name(FILE)
 }
 
-/// The variables that `npx` and `SCRIPT_SHELL` read to run a server in `project`.
-pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, String); 2], String> {
+/// The variables that `npx` and `SCRIPT_SHELL` read to run a server in `start`.
+pub(crate) fn env(script_shell: &Path, start: &Path) -> Result<[(String, String); 2], String> {
     let text = |path| utf8(path).map_err(|error| error.to_string());
     Ok([
         ("npm_config_script_shell".into(), text(script_shell)?),
-        (PROJECT.into(), text(project)?),
+        (PROJECT.into(), text(start)?),
     ])
+}
+
+/// The folder where the server `table` starts, then each folder above it in `project`, where `npx` finds
+/// packages and settings outside a box.
+fn folders<'a>(table: &'a toml::Table, project: &Path) -> Option<impl Iterator<Item = &'a Path>> {
+    let start = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
+    Some(
+        start
+            .ancestors()
+            .take_while(move |folder| folder.starts_with(project)),
+    )
 }
 
 /// Why `box` doesn't start the server `table` with `npx`: the agent fills in a word that npx reads, or
 /// its package is a path into the project or from it, or, without a version, the command names a local
 /// package of the project, or a program that the project has from another package, and anyone can
 /// publish a package of that name.
-pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String> {
+pub(crate) fn unclear_package(table: &toml::Table, project: &Path, home: &Path) -> Option<String> {
     let (options, packages, has_variable) = options_and_packages(table)?;
     if has_variable {
         return Some(
@@ -61,14 +72,16 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                 .into(),
         );
     }
-    let project = Path::new(table.get("env")?.get(PROJECT)?.as_str()?);
-    let named = |option: &&str| matches!(*option, "p" | "package");
-    let installed = project.join("node_modules");
-    let (name, programs) = own_package(project);
+    let folders: Vec<&Path> = folders(table, project)?.collect();
+    let start = folders.first()?;
+    let is_named = options.iter().any(|it| matches!(*it, "p" | "package"));
+    let own: Vec<_> = folders.iter().map(|folder| own_package(folder)).collect();
+    let modules = folders.iter().map(|folder| folder.join("node_modules"));
+    let modules: Vec<PathBuf> = modules.collect();
     packages.into_iter().find_map(|package| {
         if let Some(path) = path_of(package) {
             let path = expand_home(home, Path::new(path));
-            let full = without_parent_steps(&project.join(&path).display().to_string());
+            let full = without_parent_steps(&start.join(&path).display().to_string());
             let why = if lies_under(Path::new(&full), project) {
                 "and that path leads into the project, where the agent can change it; declare the \
                  server in your profile"
@@ -83,15 +96,17 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         if package.trim_start_matches('@').contains('@') {
             return None;
         }
-        let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
+        let mut real = modules.iter().filter_map(|it| canonical(&it.join(package)));
         // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
-        let linked = real.as_ref().is_some_and(|real| {
-            let mut below = real.strip_prefix(project).unwrap_or(real).iter();
-            !below.any(|part| part == "node_modules")
+        let linked = real.any(|real| {
+            let mut below = real.strip_prefix(project).unwrap_or(&real).iter();
+            real.is_dir() && !below.any(|part| part == "node_modules")
         });
         let local = linked
-            || name.as_deref() == Some(package)
-            || !options.iter().any(named) && programs.iter().any(|program| program == package);
+            || own.iter().any(|(name, programs)| {
+                name.as_deref() == Some(package)
+                    || !is_named && programs.iter().any(|program| program == package)
+            });
         if local {
             return Some(format!(
                 "runs {package} with `npx`, and the project has a local package of that name, so npx \
@@ -99,10 +114,11 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  download it, or declare the server in your profile"
             ));
         }
-        let program = !options.iter().any(named)
+        let has = |file: &str| modules.iter().any(|modules| modules.join(file).exists());
+        let program = !is_named
             && !package.contains('/')
-            && installed.join(".bin").join(package).exists()
-            && !installed.join(package).join("package.json").exists();
+            && has(&format!(".bin/{package}"))
+            && !has(&format!("{package}/package.json"));
         program.then(|| {
             format!(
                 "runs `npx {package}`, and the project has a program of that name but no package \
@@ -141,13 +157,14 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
 
 /// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
 /// can change, names the registry of its package, so npm would ask the public one for that name.
-pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<String> {
+pub(crate) fn project_registry(table: &toml::Table, project: &Path, home: &Path) -> Option<String> {
     let env = |name: &str| {
         let mut set = table.get("env")?.as_table()?.iter();
         let (_, value) = set.find(|(own, _)| own.eq_ignore_ascii_case(name))?;
         value.as_str().filter(|value| !value.is_empty())
     };
-    let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
+    let settings = folders(table, project)?.map(|folder| read_small(&folder.join(NPMRC)));
+    let settings: Vec<String> = settings.flatten().collect();
     let (options, packages, _) = options_and_packages(table)?;
     // `--registry`, or `--@acme:registry`
     if options.iter().any(|option| option.ends_with(REGISTRY)) {
@@ -168,17 +185,19 @@ pub(crate) fn project_registry(table: &toml::Table, home: &Path) -> Option<Strin
         .flatten()
         .unwrap_or_default();
     packages.into_iter().find_map(|package| {
-        let (key, registry) = registry_of(&project, package)?;
-        let own = env("npm_config_registry").filter(|own| key == REGISTRY || !is_public(own));
-        let own =
-            own.is_some() || registry_of(&user, package).is_some_and(|(_, own)| !is_public(own));
-        (!is_public(registry) && !own).then(|| {
-            format!(
-                "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, \
-                 which the agent can change; set `npm_config_registry` in the server's `env`, or \
-                 put the line in ~/{NPMRC} and give the server `read_file = [\"~/{NPMRC}\"]`"
-            )
-        })
+        let user_names_one = registry_of(&user, package).is_some_and(|(_, own)| !is_public(own));
+        let is_named = |key: &str| {
+            let own = env("npm_config_registry");
+            user_names_one || own.is_some_and(|own| key == REGISTRY || !is_public(own))
+        };
+        let mut registries = settings.iter().filter_map(|it| registry_of(it, package));
+        let (key, _) =
+            registries.find(|(key, registry)| !is_public(registry) && !is_named(key))?;
+        Some(format!(
+            "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, which the \
+             agent can change; set `npm_config_registry` in the server's `env`, or put the line in \
+             ~/{NPMRC} and give the server `read_file = [\"~/{NPMRC}\"]`"
+        ))
     })
 }
 

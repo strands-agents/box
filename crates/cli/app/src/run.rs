@@ -427,11 +427,13 @@ pub(crate) fn compile_run(
         .unwrap_or_default();
     let storage = lang::storage_root(&host.box_home, source.name);
     let packs_at = lookup(host)?;
+    let start = settings.start.unwrap_or(workspace);
     let inputs = Inputs {
         tool_cache: None,
         home: &host.home,
         box_home: &host.box_home,
         workspace,
+        start,
         profile: &profile_folder,
         profile_file: &source.profile.path,
         box_dir: &instance.box_directory,
@@ -509,7 +511,6 @@ pub(crate) fn compile_run(
         let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
         let mut started = resolved.clone();
         started.agent.command.extend_from_slice(&shared.arguments);
-        let start = settings.start.unwrap_or(workspace);
         let used = used_files(started, start, &host.home, &host.search_path, &own);
         let policies = source.profile.policy_files()?.into_iter();
         let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))

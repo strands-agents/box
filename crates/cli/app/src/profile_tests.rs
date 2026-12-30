@@ -159,6 +159,7 @@ impl Scene {
                 home: &home,
                 box_home: &home.join(".strands/box"),
                 workspace: &context.workspace,
+                start: &context.workspace,
                 profile: &folder,
                 profile_file: &folder.join("profile.toml"),
                 box_dir: &instance.box_directory,
