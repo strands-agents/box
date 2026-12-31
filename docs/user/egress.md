@@ -150,8 +150,8 @@ credential that a server:
   `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as they are.
 - writes some spaces as `%20` and others as `+`.
 - encodes three or more times, or encodes once more after writing a space as `+`.
-- decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
-  `&amp;`). This applies to every placement.
+- decodes and then writes in another notation. See
+  [a credential that a response writes another way](#a-credential-that-a-response-writes-another-way).
 
 The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
 whenever it takes over the request's `Cookie` header. That is a route with
