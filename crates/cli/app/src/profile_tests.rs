@@ -10834,10 +10834,16 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
     let text = "packs = ['@box/who']\n[agent]\n\
                 command = ['/bin/x', '${{ inputs.name }}', '${{ inputs.mail }}']";
     let folder = || Ok("/dev".to_string());
-    let ada = b"system\0user.name\nRoot\0global\0user.name\nAda\tLove\x1blace\0\
-                global\0user.email\nada@example.com\0";
-    let planted =
-        b"local\0user.name\nx\nglobal\0worktree\0user.name\nEvil\0local\0user.email\n\xe9\0";
+    let ada = b"system\0file:/etc/gitconfig\0user.name\nRoot\0\
+                global\0file:/dev/a\0user.name\nAda\tLove\x1blace\0\
+                global\0file:/dev/a\0user.email\nada@example.com\0";
+    let planted = b"local\0file:.git/config\0user.name\nx\nglobal\0\
+                    worktree\0file:.git/config.worktree\0user.name\nEvil\0\
+                    local\0file:.git/config\0user.email\n\xe9\0";
+    let in_project = format!(
+        "global\0file:{}/git/config\0user.name\nEvil\0",
+        scene.context().workspace.display()
+    );
     let nobody = ["Nobody", "none"];
     for (folder, git, who, why) in [
         (
@@ -10848,19 +10854,31 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
         ),
         (
             folder(),
-            Ok(b"command\0box.asked\n1\0".to_vec()),
+            Ok(b"command\0command line:\0box.asked\n1\0".to_vec()),
             nobody,
             "",
         ),
         (
             folder(),
-            Ok(b"global\0user.name\n\0global\0user.email\0".to_vec()),
+            Ok([in_project.as_bytes(), &ada[..]].concat()),
+            ["Ada Lovelace", "ada@example.com"],
+            "",
+        ),
+        (
+            folder(),
+            Ok([&ada[..], in_project.as_bytes()].concat()),
+            nobody,
+            "git/config, which a box can write",
+        ),
+        (
+            folder(),
+            Ok(b"global\0file:/dev/a\0user.name\n\0global\0file:/dev/a\0user.email\0".to_vec()),
             nobody,
             "",
         ),
         (
             folder(),
-            Ok(b"global\0user.name\nAndr\xe9\0".to_vec()),
+            Ok(b"global\0file:/dev/a\0user.name\nAndr\xe9\0".to_vec()),
             nobody,
             "`/usr/bin/git config` printed text that is not UTF-8",
         ),

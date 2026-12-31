@@ -1,6 +1,8 @@
 //! The profile language: `${{ name }}` placeholders, declarations, and `extend`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 pub use strands_box_cli_telemetry::PackLocation;
@@ -7117,10 +7119,21 @@ impl<S: Sources> Resolver<'_, S> {
         let query = format!("^({names}|box.asked)$");
         // a project can name a pager
         let command = [GIT, "--no-pager", "-C", &project, "-c", "box.asked=1"];
-        let how = ["config", "--show-scope", "-z", "--get-regexp", &query];
+        let how = [
+            "config",
+            "--show-scope",
+            "--show-origin",
+            "-z",
+            "--get-regexp",
+            &query,
+        ];
         let printed = self.sources.command(&[&command[..], &how].concat());
+        let planted = |file: &Path| {
+            self.writable_root(&self.inputs.workspace.join(file))
+                .is_some()
+        };
         printed
-            .and_then(|printed| operators_settings(&printed))
+            .and_then(|printed| operators_settings(&printed, planted))
             .map_err(|why| format!("`{GIT} config` {why}"))
     }
 
@@ -7399,24 +7412,38 @@ const GIT: &str = "/usr/bin/git";
 /// Each git setting that an input reads: none that can hold a login.
 const GIT_SOURCES: &[&str] = &["git:user.name", "git:user.email"];
 
-/// The last value of each setting that `git config --show-scope -z` printed, except the values of the
-/// project's own files, which a box can write. A tab is a space, each other control character is
-/// dropped, as git drops a line end, and an empty value is none.
-fn operators_settings(printed: &[u8]) -> Result<BTreeMap<String, String>, String> {
+/// The last value of each setting that `git config --show-scope --show-origin -z` printed, except the
+/// values of the project's own files, which a box can write. No value counts when one of them is from a
+/// `planted` file. A tab is a space, each other control character is dropped, as git drops a line end,
+/// and an empty value is none.
+fn operators_settings(
+    printed: &[u8],
+    planted: impl Fn(&Path) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
     let mut settings = BTreeMap::new();
     let mut fields = printed.split(|byte| *byte == 0);
-    while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
+    while let (Some(scope), Some(origin), Some(setting)) =
+        (fields.next(), fields.next(), fields.next())
+    {
         if !matches!(scope, b"system" | b"global" | b"command") {
             continue;
         }
         let setting = std::str::from_utf8(setting).map_err(|_| "printed text that is not UTF-8")?;
         if let Some((name, value)) = setting.split_once('\n') {
             let value = value.replace('\t', " ").replace(char::is_control, "");
-            settings.insert(name.to_string(), value);
+            settings.insert(name.to_string(), (origin, value));
         }
     }
-    settings.retain(|_, value| !value.is_empty());
-    Ok(settings)
+    settings.retain(|_, (_, value)| !value.is_empty());
+    for (origin, _) in settings.values() {
+        let file = origin.strip_prefix(b"file:").map(OsStr::from_bytes);
+        if let Some(file) = file.map(Path::new).filter(|file| planted(file)) {
+            let file = file.display();
+            return Err(format!("found one in {file}, which a box can write"));
+        }
+    }
+    let values = settings.into_iter().map(|(name, (_, value))| (name, value));
+    Ok(values.collect())
 }
 
 /// Refuse `macos.developer_dir` in a value that no `when = "macos"` governs.

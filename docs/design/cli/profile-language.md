@@ -389,16 +389,19 @@ value, and its source (`your profile`, the `from` source, `search`, or `default`
 ### Git settings
 
 `from = "git:user.name"` and `from = "git:user.email"` read who the operator is, for a commit.
-`Resolver::ask_git` runs `/usr/bin/git --no-pager -C <workspace> config --show-scope -z --get-regexp
-<both>` outside the box, once per run.
+`Resolver::ask_git` runs `/usr/bin/git --no-pager -C <workspace> config --show-scope --show-origin -z
+--get-regexp <both>` outside the box, once per run.
 
 - git finds its own files, follows each include, and tests each `includeIf` for the project. `box`
   parses none of them. With `--global`, git would not test `hasconfig:remote.*.url`.
 - `operators_settings` keeps the last value of each setting whose scope is `system`, `global`, or
   `command`. It leaves out `local` and `worktree`, which are the repository's files and what they include.
   A box can write those files, and the git in the box reads them anyway, over the file that the pack gives
-  it. `-z` ends each scope and each value with a NUL, which no value holds, so no value can pass for one of
+  it. `-z` ends each scope, file, and value with a NUL, which no value holds, so no value can pass for one of
   another scope.
+- A value from any other file in the workspace, the run's storage, or `~/.strands/box` doesn't count, as
+  written or real, because an earlier box could have written it. Then the input has its `default`, and
+  the run says so. A value that a later file of the operator replaces is no reason.
 - A box can still choose which of the operator's own values an `includeIf` gives, with a remote or a
   branch name, as a commit outside the box would.
 - A tab in a value becomes a space. Each other control character is dropped, as git drops a line end from
