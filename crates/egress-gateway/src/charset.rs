@@ -50,18 +50,76 @@ pub(crate) fn named_in(content_type: &str) -> impl Iterator<Item = &str> {
     // whole parameter name: that can only find one more name to check.
     content_type.char_indices().filter_map(move |(at, _)| {
         let rest = after_the_word(&content_type[at..])?;
-        let rest = rest.split(';').next().unwrap_or(rest);
-        let (_, value) = rest.split_once('=')?;
-        // A `,` ends the name only where a second media type follows it, as in two
-        // `Content-Type` values a server or a proxy joined into one; a `charset` of the second is
-        // read on its own. Any other value with a `,` is kept whole, and so is not a name read.
-        let value = match value.split_once(',') {
-            Some((name, more)) if !unquoted(name).is_empty() && more.contains('/') => name,
-            _ => value,
-        };
-        let value = unquoted(value);
-        (!value.is_empty()).then_some(value)
+        let (before, value) = rest.split_once('=')?;
+        if before.contains(';') {
+            return None;
+        }
+        let value = value.trim_ascii_start();
+        match value.chars().next().filter(|first| QUOTES.contains(first)) {
+            Some(quote) => quoted_name(value, quote),
+            None => unquoted_name(value),
+        }
     })
+}
+
+/// The name a value that does not start with a quote gives: what stands before the next `;`.
+fn unquoted_name(value: &str) -> Option<&str> {
+    let value = value.split(';').next().unwrap_or(value);
+    let name = unquoted(before_a_second_media_type(value));
+    (!name.is_empty()).then_some(name)
+}
+
+/// The name a value that starts with `quote` gives: what stands between that quote and the one
+/// that closes it, whatever it holds, with each `\` and the character after it kept as written.
+// A value whose quote is never closed, or with anything but a `;` or a second media type after
+// the closing quote, is not one name that every client reads alike. It is kept whole, with its
+// opening quote, so it is never taken for no name or for a listed one.
+fn quoted_name(value: &str, quote: char) -> Option<&str> {
+    let inside = &value[quote.len_utf8()..];
+    let Some(end) = closing_quote(inside, quote) else {
+        return Some(value.trim_ascii_end());
+    };
+    let (name, after) = (&inside[..end], &inside[end + quote.len_utf8()..]);
+    let after = after.split(';').next().unwrap_or(after);
+    let whole = &value[..value.len() - (inside.len() - end - quote.len_utf8() - after.len())];
+    let after = after.trim_ascii();
+    let name = if after.is_empty() {
+        unquoted(name)
+    } else {
+        match after.strip_prefix(',') {
+            Some(more) if !unquoted(name).is_empty() && more.contains('/') => unquoted(name),
+            Some(_) => unquoted(whole),
+            None => whole.trim_ascii(),
+        }
+    };
+    (!name.is_empty()).then_some(name)
+}
+
+/// Where in `inside`, the text after an opening `quote`, the quote that closes it stands. In a
+/// value in double quotes a `\` takes the character after it with it, as in a quoted string of
+/// RFC 9110.
+fn closing_quote(inside: &str, quote: char) -> Option<usize> {
+    let mut characters = inside.char_indices();
+    while let Some((at, character)) = characters.next() {
+        if character == quote {
+            return Some(at);
+        }
+        if character == '\\' && quote == '"' {
+            characters.next();
+        }
+    }
+    None
+}
+
+/// `value` up to its first `,` where a second media type follows that `,`, and whole otherwise.
+// A `,` ends the name only where a second media type follows it, as in two `Content-Type`
+// values a server or a proxy joined into one; a `charset` of the second is read on its own. Any
+// other value with a `,` is kept whole, and so is not a name read.
+fn before_a_second_media_type(value: &str) -> &str {
+    match value.split_once(',') {
+        Some((name, more)) if !unquoted(name).is_empty() && more.contains('/') => name,
+        _ => value,
+    }
 }
 
 /// `text` without the ASCII whitespace and the quotes around it.
@@ -200,6 +258,63 @@ mod tests {
                 "text/plain; charset=charset=utf-16",
                 &["charset=utf-16", "utf-16"],
             ),
+            // A quoted value is read to its closing quote, whatever stands inside it.
+            ("application/json; charset=\";utf-7\"", &[";utf-7"]),
+            ("application/json; charset=\"utf-8;x\"", &["utf-8;x"]),
+            ("application/json; charset=\"utf-8; q=1\"", &["utf-8; q=1"]),
+            ("application/json; charset = \";\" ; x=1", &[";"]),
+            ("application/json; charset=';utf-7'", &[";utf-7"]),
+            ("application/json; charset='utf-8;x'; y=2", &["utf-8;x"]),
+            (
+                "application/json; charset=\"utf-8;charset=utf-7\"",
+                &["utf-8;charset=utf-7", "utf-7"],
+            ),
+            ("application/json; charset=\"utf-8\"; x=1", &["utf-8"]),
+            ("application/json; charset=\"utf-8\" ; x=1", &["utf-8"]),
+            (
+                "application/json; charset=\"utf-8\"; charset=\"utf-7\"",
+                &["utf-8", "utf-7"],
+            ),
+            // A `,` inside the quotes is part of the name, and one after them is read as it is
+            // after a name with no quotes.
+            (
+                "application/json; charset=\"utf-8, text/plain\"",
+                &["utf-8, text/plain"],
+            ),
+            (
+                "application/json; charset=\"utf-8\", text/plain; charset=\"utf-7\"",
+                &["utf-8", "utf-7"],
+            ),
+            ("application/json; charset=\"utf-8\",x", &["utf-8\",x"]),
+            // A `\` in double quotes takes the next character with it, and both stay in the name.
+            ("application/json; charset=\"utf-7\\\"\"", &["utf-7\\"]),
+            ("application/json; charset=\"utf\\-8\"", &["utf\\-8"]),
+            ("application/json; charset=\"\\\";utf-7\"", &["\\\";utf-7"]),
+            ("application/json; charset=\"utf-8\\\\\"", &["utf-8\\\\"]),
+            ("application/json; charset='utf-8\\'; x='", &["utf-8\\"]),
+            // Anything but a `;` or a second media type after the closing quote stays in the name,
+            // with both quotes.
+            ("application/json; charset=\"utf-8\"x", &["\"utf-8\"x"]),
+            (
+                "application/json; charset=\"utf-8\"utf-7",
+                &["\"utf-8\"utf-7"],
+            ),
+            (
+                "application/json; charset=\"utf-8\" \"utf-7\"",
+                &["\"utf-8\" \"utf-7\""],
+            ),
+            ("application/json; charset=''x", &["''x"]),
+            // A quote that is never closed is a name, with the quote, and never no name.
+            ("application/json; charset=\"", &["\""]),
+            ("application/json; charset=\"utf-8", &["\"utf-8"]),
+            ("application/json; charset=\"utf-8; x=1", &["\"utf-8; x=1"]),
+            ("application/json; charset=\"utf-8\\\"", &["\"utf-8\\\""]),
+            ("application/json; charset='", &["'"]),
+            ("application/json; charset='utf-8", &["'utf-8"]),
+            ("application/json; charset=''", &[]),
+            // A quote that is not the first character of the value does not open one.
+            ("application/json; charset=utf-8\";utf-7\"", &["utf-8"]),
+            ("application/json; charset=x\"utf-7\"", &["x\"utf-7"]),
         ] {
             assert_eq!(
                 named_in(content_type).collect::<Vec<_>>(),
