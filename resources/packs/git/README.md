@@ -77,6 +77,8 @@ The agent still types `git`.
   another repository counts only in a run that you start there.
 - `box` doesn't find a name that is only in `GIT_AUTHOR_NAME` or `author.name`, and it needs
   `/usr/bin/git`.
+- `box` doesn't use a file that a box can write. If your `~/.gitconfig` is a link into the project, as
+  with a repository of dotfiles, set the two options.
 - An SSH remote on another host than GitHub stops with `cannot run ssh`. Give the project an
   HTTPS remote for that host.
 - `[tool.git.network] contain_egress = false` in your profile does not make SSH work. `@box/git`

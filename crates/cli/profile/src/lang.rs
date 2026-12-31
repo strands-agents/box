@@ -7097,7 +7097,8 @@ impl<S: Sources> Resolver<'_, S> {
             let settings = self.ask_git().unwrap_or_else(|why| {
                 self.notices.push(format!(
                     "commits in the box may not have your name or address: {why}. To see why, run \
-                     `git config user.name` here"
+                     `git config user.name` here, or set `git.user.name` and `git.user.email` in your \
+                     profile"
                 ));
                 BTreeMap::new()
             });
