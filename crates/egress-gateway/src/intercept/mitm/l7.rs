@@ -610,7 +610,9 @@ async fn run_l7_legs(
                 }
                 Err(error) => {
                     settle(upstream, labelling, BodyContent::Unread)?;
-                    return Err(ProxyError::Io(format!("upstream body: {error}")));
+                    let kind = crate::transport::socket::error_kind(&error);
+                    return Err(ProxyError::Io(format!("upstream body: {error}"))
+                        .classified(crate::FailureCategory::of_kind(kind).mid_body()));
                 }
             },
         }

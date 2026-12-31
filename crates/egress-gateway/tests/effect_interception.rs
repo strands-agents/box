@@ -560,6 +560,7 @@ fn a_response_stating_a_length_past_the_limit_is_released_before_it_ends() {
     drop(sender);
 }
 
+/// An upstream that drops a held response mid-body is `dropped-mid-response`, as it is unheld.
 #[test]
 fn an_upstream_failure_while_a_response_is_held_reads_unread_and_releases_nothing() {
     let host = "broken-reply.test";
@@ -580,6 +581,11 @@ fn an_upstream_failure_while_a_response_is_held_reads_unread_and_releases_nothin
     drop(sender);
     let response = client.read_response();
     assert!(!response.contains("hel"), "{response}");
+    assert_gateway_failure(
+        &response,
+        FailureCategory::DroppedMidResponse,
+        "upstream body",
+    );
     assert_eq!(label_of(&events), BodySeen::Unread);
 }
 
