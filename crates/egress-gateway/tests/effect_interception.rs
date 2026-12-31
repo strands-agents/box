@@ -1759,10 +1759,19 @@ fn post_with_headers(
 }
 
 /// Each way a request can name a charset other than UTF-8, alone or beside UTF-8.
-const OTHER_CHARSETS: [&[&str]; 11] = [
+const OTHER_CHARSETS: [&[&str]; 20] = [
     &["application/json; charset=utf-7"],
     &["application/json;charset=UTF-7"],
     &["application/json; charset=\"utf-7\""],
+    &["application/json; charset=\";utf-7\""],
+    &["application/json; charset=';utf-7'"],
+    &["application/json; charset=\"utf-8;x\""],
+    &["application/json; charset=\"utf-8, text/plain\""],
+    &["application/json; charset=\"utf\\-8\""],
+    &["application/json; charset=\"utf-8\"x"],
+    &["application/json; charset=\"utf-8\"; charset=\"utf-7\""],
+    &["application/json; charset=\"utf-8"],
+    &["application/json; charset=\""],
     &["application/json; charset=utf-16"],
     &["application/json; charset=iso-8859-1"],
     &["application/json; charset=us-ascii"],
@@ -1832,6 +1841,9 @@ fn an_mcp_request_in_utf8_or_naming_no_charset_is_forwarded_as_written() {
         &["application/json; charset=utf-8"],
         &["application/json;charset=UTF-8"],
         &["application/json; charset=\"utf-8\""],
+        &["application/json; charset=\"utf-8\"; x=\"1\""],
+        &["application/json; charset='utf-8'"],
+        &["application/json; charset=\"\""],
         &["application/json; charset=utf8"],
         &["application/json; charset="],
         &["application/json; charset=utf-8", "application/json"],
