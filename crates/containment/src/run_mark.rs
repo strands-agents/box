@@ -314,28 +314,19 @@ mod ending {
 
     /// The PID of every process of this host.
     fn processes() -> Result<Vec<libc::pid_t>, ContainmentError> {
-        let mut pids: Vec<libc::pid_t> = vec![0; 4096];
-        loop {
-            // SAFETY: the buffer is writable for the length given in bytes.
-            let listed = unsafe {
-                libc::proc_listallpids(
-                    pids.as_mut_ptr().cast(),
-                    size_of_val(pids.as_slice()) as c_int,
-                )
-            };
-            if listed <= 0 {
-                return Err(failed(
-                    "box could not list this Mac's processes, so programs of this run may still be running",
-                ));
-            }
-            // A full buffer may have left some out.
-            if (listed as usize) < pids.len() {
-                pids.truncate(listed as usize);
-                pids.retain(|pid| *pid > 0);
-                return Ok(pids);
-            }
-            pids.resize(pids.len() * 2, 0);
+        // One more than macOS has PIDs, so that none is left out.
+        let mut pids: Vec<libc::pid_t> = vec![0; 100_000];
+        let size = size_of_val(pids.as_slice()) as c_int;
+        // SAFETY: the buffer is writable for `size` bytes.
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+        if listed <= 0 {
+            return Err(failed(
+                "box could not list this Mac's processes, so programs of this run may still be running",
+            ));
         }
+        pids.truncate(listed as usize);
+        pids.retain(|pid| *pid > 0);
+        Ok(pids)
     }
 
     /// The identity of process `pid`, or `None` when it is gone.
