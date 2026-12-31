@@ -230,7 +230,8 @@ starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC 
 request inside a `CONNECT` that the gateway can't read gets a 400 with the same header.
 
 A request the gateway doesn't refuse but can't complete gets a 502 with the header
-`x-strands-box-egress: failed`, and a body that says why. The header says that the gateway wrote
+`x-strands-box-egress: failed`, and a body of one word naming why, such as `did-not-resolve`, from
+`FailureCategory`. The header says that the gateway wrote
 the response. It doesn't say whether the request reached the server.
 
 ### WebSocket
@@ -312,7 +313,10 @@ One absolute upstream deadline covers request transmission and response receipt,
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome
 when the upstream response completes, fails, or is abandoned, and records delivery completion
-separately.
+separately. Gateway shutdown closes the upstream connection of an exchange whose response head has
+arrived, so a body that never ends, such as an event stream, fails at shutdown instead of at the
+deadline. An exchange still waiting for its head keeps its connection until the head or the
+deadline, because a later policy rule can read the status that the head brings.
 
 ### Re-routing to a backend
 
@@ -406,7 +410,13 @@ flowchart LR
    refuses a compressed one, so that every copy of the secret can be found. For the same reason it
    [makes a `GET` or `HEAD` ask for the whole response and refuses a partial one](../user/egress.md#ranged-requests-on-a-credential-route),
    except on a request that only a signer edits. A WebSocket's messages
-   after its `101` pass unchanged, as [WebSocket](#websocket) describes.
+   after its `101` pass unchanged, as [WebSocket](#websocket) describes. When the
+   gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
+   removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
+   these routes the gateway replaces or removes the whole `Cookie` header, or refuses the request,
+   so the process cannot send a cookie of its own there. A request that skips a credential with
+   `required = false` in `Cookie` carries no `Cookie` header, and its response keeps `Set-Cookie`.
+   [Placement](../user/egress.md#placement) states what this does not cover.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
 destination with no route. The random value reveals no real credential to the receiving server.

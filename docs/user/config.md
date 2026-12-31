@@ -122,10 +122,10 @@ its `run` is alive: on macOS, the kernel kills a shell or Python call of that bo
 loses a name during its security assessment.
 
 <a id="protect-other-boxes"></a>
-### Keep other boxes' configuration and state outside write access
+### Keep other boxes' configuration and state outside read and write access
 
 Keep each box's configuration, policy, and generated state in locations controlled by the operator.
-Do not grant a workload write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
+Do not grant a workload read or write access to another box's `box_dir`, configuration file (`box.toml`), or policy file (`policy.dw`).
 Keep each policy file outside every other box's filesystem grants.
 Review the filesystem lists for the agent, tools, and local MCP servers before starting a workload.
 
@@ -155,6 +155,7 @@ Protect each other box's `box_dir` and the directories that hold its configurati
 Cover each directory and its descendants for [`fs:read`, `fs:write`, `fs:delete`, and `fs:move`](policy/actions.md#filesystem).
 Also forbid `fs:move` on enclosing directories that could relocate these protected paths.
 
+Within the [hosted filesystem roots](#hosted-filesystem-roots), a `permit` on `fs:read` with no path condition covers reads of another box's `box_dir`, configuration, and policy by Strands Shell and Monty, and a `permit` on `fs:write` with no path condition covers changes to files there.
 A `forbid` overrides matching permits. Adding a narrower permit leaves any broader permit active.
 A native `filesystem.deny` entry does not restrict these requests through the box's trusted process.
 
@@ -944,11 +945,25 @@ exec = ["/work/project/.venv"]
 deny_write = ["/work/project/.venv"]
 ```
 
-The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with `forbid` rules on `fs:write`, `fs:delete`, and `fs:move` for the directory. A file below it that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
+The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with the `forbid` rules below. A file below the directory that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
 warn that a program below a `deny_write` directory is writable. The startup disclosure lists each
 entry as `deny_write  <path>  (read-only)`. A `[tool.<name>] command` below a `deny_write`
 directory is still refused, as every tool command inside a write grant is. The program of a local
 MCP server is [accepted there](#configured-command-integrity).
+
+These rules keep Strands Shell and Monty from changing the directory of the example. The second rule
+names each directory above it. A request that moves one takes the protected directory along, and the
+agent can then make a new directory at the old path.
+
+```text
+@id("keep_venv")
+forbid (principal, action in [Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "/work/project/.venv" || context.input.path like "/work/project/.venv/*" };
+
+@id("keep_venv_in_place")
+forbid (principal, action == Box::Action::"fs:move", resource)
+when { context.input.path == "/work/project" || context.input.path == "/work" };
+```
 
 A tool or a local MCP server that writes the directory's parent can still change the directory
 unless its own `[tool.<name>.filesystem]` or `[mcp.<name>.filesystem]` also lists it in
@@ -1216,7 +1231,10 @@ If Box reports `became a link while the path was looked up`, a file or directory
 grant. When the agent's `command` or one of its interpreters lies inside a writable grant, the
 startup disclosure carries a warning:
 `strands-box: warning[B0212]: [agent] command <path> lies inside the writable grant <path>, so the
-process can replace the program it runs`.
+process can replace the program it runs`. An `exec` entry that overlaps a `write` entry gets the same
+warning:
+`strands-box: warning[B0212]: [agent] <path> is both writable and executable: the write grant <path>
+reaches it, so the workload can replace a program it is authorized to run`.
 
 <a id="linux-writable-libraries"></a>
 
@@ -1341,9 +1359,9 @@ with these differences:
   Update it inside its folder. On Linux, `deny_write` doesn't keep a folder that is removed and made
   again during the run, so the agent can write the new one.
 - Box checks the first element of `command` only, not what that program loads: a script that a later
-  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds in the
-  server's `workspace`. Name the directory that holds such a file in `deny_write` of each table that
-  can write it, or set the server's [`workspace`](mcp.md) to a directory outside every write grant.
+  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds.
+  [Keep the server's code from the agent](mcp.md#keep-the-servers-code-from-the-agent) with
+  `deny_write`, or with a `workspace` of the server's own.
 
 | Condition | Refusal text | Next action |
 |---|---|---|
@@ -1778,7 +1796,7 @@ These limits remain:
 - Each check covers one box. Keep each program and each `reads` path outside every folder that
   any other box can write.
 - On Linux, no sandbox denies a `reads` or `deny` path that is made after the box starts, until the next start. No grant reaches such a path, so a sandbox can see it only inside a system folder that Box adds to each sandbox itself. One exception: Box makes the sandboxes after it reads the secrets. So each sandbox denies a path that appears during that read, such as a folder that the program of the source makes on its first run, though the line says that no sandbox denies it. A path that goes away during that read gets no line, and no sandbox denies it. Start the vault's app before the box, or name a folder that exists.
-- On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file. A tool can read one the same way through `/etc/ssl/cert.pem` or `/etc/ssl/openssl.cnf`, and only that one file.
+- On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file. A tool can read one the same way through a linked file that [Box adds for TLS](./egress.md), and only that one file.
 
 ## `[mcp.<name>]`
 
@@ -1815,7 +1833,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `env` | table | For `stdio`: the literal environment the server receives. `HOME` and `PATH` default to the operator's own, as for `[agent]`. |
 | `filesystem` | table | For `stdio`: the six lists the server's own syscalls reach, the same six a `[tool.<name>.filesystem]` takes; a `metadata` or `exec` list is refused by name. An absent table grants nothing, so the server's sandbox has the runtime minimum and the reach that [a local MCP server's sandbox](../design/containment.md#local-mcp-servers) states. |
 | `argument_wildcards` | bool | For `stdio`: `false` by default. `true` lets this server's whole-argument `*` entries match and forward caller-supplied values. See [argument wildcards](mcp.md#argument-wildcards). |
-| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |
+| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. On Linux, the server then also reads the host's resolver files; see [network](mcp.md#network). |
 | `native-filesystem-policy` | boolean | For `stdio`: override the global experimental filesystem policy setting. Remote `http` entries refuse this field. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `mach` | table | For `stdio`: empty by default. The macOS Mach services the server may register and look up. See [Mach services](#mach-services). Linux ignores this setting. Remote `http` entries refuse this field. |

@@ -188,14 +188,12 @@ fn installed_image_for(current: &Path) -> Result<PathBuf, BoxError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(ShellError::NotExecutable { path: installed }.into());
     }
-    #[cfg(unix)]
     if metadata.mode() & 0o111 == 0 {
         return Err(ShellError::NotExecutable { path: installed }.into());
     }
     Ok(installed)
 }
 
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 
 #[cfg(test)]

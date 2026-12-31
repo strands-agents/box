@@ -16,6 +16,10 @@ mod grant_identity_tests;
 #[cfg(test)]
 mod failure_tests;
 
+#[cfg(test)]
+#[path = "../../../../tests/support/host_view.rs"]
+mod host_view;
+
 use crate::ContainmentConfig;
 use crate::backend::{ContainmentBackend, SupportInfo};
 use crate::error::ContainmentError;
@@ -648,6 +652,7 @@ fn apply_failure(reason: String) -> ContainmentError {
 mod tests {
     mod terminal;
 
+    use super::host_view::the_host_can_build_a_view;
     use super::*;
 
     /// The most `/proc` entries a fresh PID namespace shows before host processes count as visible.
@@ -1100,7 +1105,6 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
 
             if !the_host_can_build_a_view() {
-                println!("skipping: this host cannot build a namespace mount view");
                 return;
             }
             let directory = tempfile::tempdir().expect("tempdir");
@@ -1171,7 +1175,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
         let directory = tempfile::tempdir().expect("tempdir");
@@ -1295,7 +1298,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
         let directory = tempfile::tempdir().expect("tempdir");
@@ -1376,7 +1378,6 @@ mod tests {
     #[test]
     fn a_refused_file_reads_empty_and_refuses_a_write() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
         let directory = tempfile::tempdir().expect("tempdir");
@@ -2454,51 +2455,58 @@ mod tests {
         }
     }
 
-    /// Whether this host lets the launcher build a mount view at all, measured once.
-    fn the_host_can_build_a_view() -> bool {
-        static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *USABLE.get_or_init(|| {
-            // SAFETY: the child makes syscalls and `_exit`s only — no allocation, no
-            // formatting, no panic — per this module's post-fork rule.
-            let child = unsafe { libc::fork() };
-            if child < 0 {
-                // Unmeasurable rather than refused. Let the test run and report its own
-                // failure instead of skipping on a probe that never happened.
-                return true;
-            }
-
-            if child == 0 {
-                // SAFETY: syscall-only child.
-                unsafe {
-                    let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-                    if libc::unshare(namespaces) != 0 {
-                        libc::_exit(10);
-                    }
-                    let inner = libc::fork();
-                    if inner < 0 {
-                        libc::_exit(12);
-                    }
-                    if inner == 0 {
-                        let fstype = c"proc".as_ptr();
-                        let target = c"/proc".as_ptr();
-                        if libc::mount(fstype, target, fstype, 0, std::ptr::null()) != 0 {
-                            libc::_exit(11);
-                        }
-                        libc::_exit(0);
-                    }
-                    let mut inner_status = 0;
-                    libc::waitpid(inner, &mut inner_status, 0);
-                    let mounted =
-                        libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-                    libc::_exit(if mounted { 0 } else { 11 });
+    /// **Only a sandbox on the surrounding OS's network is permitted `sendmmsg`**, and every
+    /// network mode refuses `recvmmsg`.
+    #[test]
+    fn only_the_surrounding_network_mode_permits_sendmmsg() {
+        for (network, permitted) in [
+            (Network::Blocked, false),
+            (
+                Network::Localhost {
+                    connect: vec![8080],
+                    listen: Vec::new(),
+                },
+                false,
+            ),
+            (Network::AllowAll, true),
+        ] {
+            let filters = syscall::SyscallPolicy::for_config(&network)
+                .compile()
+                .expect("the filters compile");
+            // SAFETY: each call acts on a socket this child makes, and passes no message to read.
+            let outcome = in_filtered_child(&filters, || unsafe {
+                let refused = |answer: libc::c_int| {
+                    answer == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                };
+                let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+                if socket == -1 {
+                    return 10;
                 }
-            }
-
-            let mut status = 0;
-            // SAFETY: waiting on this process's own child.
-            unsafe { libc::waitpid(child, &mut status, 0) };
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
-        })
+                // No message: a permitted call sends nothing and answers 0, and the filter
+                // answers a refused one before the kernel reads the arguments.
+                let sent = libc::sendmmsg(socket, std::ptr::null_mut(), 0, 0);
+                if permitted && sent != 0 || !permitted && !refused(sent) {
+                    return 11;
+                }
+                let received = libc::recvmmsg(
+                    socket,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                );
+                if !refused(received) {
+                    return 12;
+                }
+                0
+            });
+            assert_eq!(
+                outcome, 0,
+                "{network:?}: 10 = AF_INET socket refused, 11 = sendmmsg answered against the \
+                 mode, 12 = recvmmsg passed"
+            );
+        }
     }
 
     /// **Writable memory can become executable, so a JIT runtime runs.** A kernel-level check,
@@ -2550,7 +2558,6 @@ mod tests {
     #[test]
     fn blocked_mode_leaves_no_route_at_all() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
 
@@ -2616,7 +2623,6 @@ mod tests {
     #[test]
     fn allow_all_joins_the_host_network_and_keeps_the_other_namespaces() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
 
@@ -2733,7 +2739,6 @@ mod tests {
         use std::os::fd::AsRawFd as _;
 
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
 
@@ -2811,7 +2816,6 @@ mod tests {
     #[test]
     fn apply_delivers_every_property_it_claims() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
 
@@ -2939,7 +2943,6 @@ mod tests {
     #[test]
     fn a_refusal_beneath_a_metadata_only_directory_establishes() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
         let directory = tempfile::Builder::new()
@@ -3145,7 +3148,6 @@ mod tests {
     #[test]
     fn the_workload_retains_the_status_writer_and_the_reaper_reports_failures() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
         assert_eq!(
@@ -3233,7 +3235,6 @@ mod tests {
     #[test]
     fn the_workload_retains_the_setup_writer_until_executable_launch() {
         if !the_host_can_build_a_view() {
-            println!("skipping: this host cannot build a namespace mount view");
             return;
         }
 

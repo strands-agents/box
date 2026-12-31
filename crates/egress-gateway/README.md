@@ -27,7 +27,7 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
-| Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
+| Errors | `FailureCategory`, `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
@@ -141,6 +141,8 @@ signed AWS request carried, with the request through response delivery. The sepa
 `apply_to_request` and `apply_to_response` calls cannot carry that state.
 `apply_to_request` refuses rotating credentials before applying any edits. It still signs an AWS
 request, but `apply_to_response` does not scan its response for the signing credentials.
+The gateway also removes `Set-Cookie` from the response to a request whose `Cookie` header a
+credential took over, and `apply_to_response` keeps it.
 
 Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
@@ -298,6 +300,8 @@ body; a chunked body over it is refused. Catalog pages retain the existing captu
 The request outcome is recorded when the upstream response completes, fails, or reaches its deadline.
 After a workload disconnect or a response refusal, the connection discards the remaining upstream
 body under the same deadline and connection limit before recording the request outcome.
+`shutdown()` interrupts the upstream socket once the response head has arrived, so a body that never
+ends fails at once; a request still awaiting its head keeps the deadline.
 A received status is retained even if the body fails. HTTP MCP calls use this same timing; their
 recorded outcome does not prove tool success. A framing error or unsupported trailer closes the
 response, which may already have delivered a processed prefix.
@@ -342,6 +346,11 @@ can still block shutdown.
 | `403` | `ControlDenied` |
 | `502` | `UpstreamConnect`, `Intercept`, `ResponseLimit`, `Io` |
 | `503` | `Config`, `Bind` |
+| its inner error's | `Classified` |
+
+A failure the gateway answers itself carries `x-strands-box-egress: failed` and a body of one
+`FailureCategory` word, never the error's text. `Classified` records the category where the
+failure happened; `ProxyError::category` gives `could-not-complete` for any other variant.
 
 `ProxyError` is `#[non_exhaustive]`. `Result<T>` is the crate alias for
 `std::result::Result<T, ProxyError>`.
