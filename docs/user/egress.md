@@ -316,11 +316,11 @@ letter case, so `UTF-7`, `utf7`, and `utf_7` are one name:
   `utf-7`, `unicode-1-1-utf-7`, and `x-imap4-modified-utf7`, and `x-imap-mailbox-name`.
 - EBCDIC, which writes every ASCII character as another byte: every name that holds `ebcdic`,
   such as `ebcdic-cp-us`, and these IBM code pages after `ibm`, `cp`, `csibm`, or `ccsid`, or as
-  a number alone, with or without zeros before the number: 37, 38, 256, 273, 274, 275, 277, 278,
+  a number alone, with or without zeros before the number: 37, 38, 39, 256, 273, 274, 275, 277, 278,
   280, 281, 282, 284, 285, 290, 297, 420, 423, 424, 500, 803, 870, 871, 875, 880, 905, 918, 924,
   930, 933, 935, 937, 939, 1025, 1026, 1047, 1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123,
   1130, 1132, 1137, 1140 to 1149, 1153 to 1158, 1160, 1164, 1166, 1364, 1371, 1388, 1390, 1399,
-  4517, 4899, 4971, 9030, 12712, and 16804.
+  4517, 4899, 4971, 9030, 12712, and 16804, and `500V1`.
 - ISO-2022 and HZ, which can put a shift sequence between two characters: every name that holds
   `iso-2022`, such as `iso-2022-jp`, `iso-2022-kr`, and `iso-2022-cn`, and `hz`, `hz-gb`,
   `hz-gb-2312`, and `replacement`.
@@ -346,7 +346,8 @@ What this does not cover:
 - A credential with a character at or above U+0100, or one of a single character, in a body in
   UTF-16 or UTF-32. The gateway looks for a credential with zero bytes between its characters
   only when each of its characters is below U+0100.
-- A body in a charset the gateway can't read that names another charset or none.
+- A body in a charset the gateway can't read that names another charset or none, or that names
+  that charset by a name not listed above.
 - A charset that only the body names, such as an HTML `<meta charset>` tag or an XML declaration,
   or one that a part of a `multipart` body names.
 - A credential that holds a character outside ASCII, in a body in a single-byte or East Asian

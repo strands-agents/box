@@ -210,8 +210,7 @@ impl Redactions {
     /// Scan `res` for every form of each group, returning `None` when none appears. Headers are
     /// masked against all forms at once; the body is scanned one group after another, each over
     /// the bytes the groups before left: in one pass when the group's flag is set, and one pass
-    /// per form otherwise. The body is scanned for each form in every [`Wide`] encoding too, as
-    /// a streamed body is.
+    /// per form otherwise, and for each form as each [`Wide`] writes it too, as a streamed body is.
     pub(crate) fn scan_all(
         res: &Inbound<'_>,
         groups: impl IntoIterator<Item = (Vec<crate::legs::Spelling>, bool)>,

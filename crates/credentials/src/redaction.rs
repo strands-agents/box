@@ -66,10 +66,8 @@ impl Rotation {
     }
 }
 
-/// A way a UTF-16 or UTF-32 body writes a form: its characters with zero bytes between them.
-///
-/// The zero bytes before the first character or after the last are not part of it, so one search
-/// finds the form in either byte order and leaves each character around it whole.
+/// A way a UTF-16 or UTF-32 body writes a form, in either byte order: its characters with zero
+/// bytes between them, and none before the first or after the last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Wide {
     /// One zero byte between two characters, as UTF-16 writes them.
@@ -804,12 +802,12 @@ impl ResponseRedactor {
 
     /// Scan `chunk` for this scrubber's forms and pass what it releases to the scrubbers it feeds.
     fn scan(&mut self, chunk: &[u8]) -> Vec<u8> {
-        // Each scrubber after this one starts before it gets the byte before this zero byte,
-        // which a scrubber before it still holds.
+        // The scrubbers for this form between zero bytes come right after this one. They start
+        // before they get the byte before this zero byte, which this one still holds.
         if chunk.contains(&0) {
             self.asleep = false;
             let mut later = self.next.as_deref_mut();
-            while let Some(node) = later {
+            while let Some(node) = later.filter(|node| node.wide.is_some()) {
                 node.asleep = false;
                 later = node.next.as_deref_mut();
             }
@@ -1091,8 +1089,8 @@ mod tests {
         }
     }
 
-    /// A stream with no zero byte is held back by the credential's length less one byte, as
-    /// before; from its first zero byte it is held back by the longer forms too.
+    /// A stream with no zero byte is held back by the credential's length less one byte alone;
+    /// from its first zero byte it is held back by the longer forms too.
     #[test]
     fn only_a_stream_with_a_zero_byte_is_held_back_for_the_longer_forms() {
         let value = "fake-key-0123";

@@ -13,9 +13,9 @@ const HIDING_PARTS: [&str; 3] = ["utf7", "ebcdic", "iso2022"];
 
 /// Whole names, as letters and digits in lower case, of other charsets the scan cannot read: HZ
 /// can put a shift sequence between two characters, SCSU and BOCU-1 write ASCII characters as
-/// other bytes, a mailbox name is UTF-7 with another shift character, and `replacement` is what
-/// the WHATWG Encoding Standard decodes HZ and ISO-2022-KR and -CN as.
-const HIDING_NAMES: [&str; 9] = [
+/// other bytes, a mailbox name is UTF-7 with another shift character, `replacement` is what the
+/// WHATWG Encoding Standard decodes HZ and ISO-2022-KR and -CN as, and `500V1` is EBCDIC page 500.
+const HIDING_NAMES: [&str; 10] = [
     "hz",
     "hzgb",
     "hzgb2312",
@@ -25,6 +25,7 @@ const HIDING_NAMES: [&str; 9] = [
     "csbocu1",
     "ximapmailboxname",
     "replacement",
+    "500v1",
 ];
 
 /// What stands before an IBM code page number in a charset name, an empty prefix last for a
@@ -32,13 +33,14 @@ const HIDING_NAMES: [&str; 9] = [
 const PAGE_PREFIXES: [&str; 5] = ["csibm", "ibm", "ccsid", "cp", ""];
 
 /// The IBM code pages that are EBCDIC, which a name gives after one of [`PAGE_PREFIXES`]: those
-/// glibc converts ASCII to as other bytes or cannot hold all of ASCII in, and IBM00924.
-const EBCDIC_PAGES: [u32; 76] = [
-    37, 38, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423, 424, 500,
-    803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026, 1047, 1070, 1079,
-    1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142, 1143, 1144, 1145, 1146,
-    1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160, 1164, 1166, 1364, 1371, 1388, 1390,
-    1399, 4517, 4899, 4971, 9030, 12712, 16804,
+/// glibc converts ASCII to as other bytes or cannot hold all of ASCII in, IBM00924, and 39, which
+/// some libraries read as 37.
+const EBCDIC_PAGES: [u32; 77] = [
+    37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423, 424,
+    500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026, 1047, 1070,
+    1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142, 1143, 1144, 1145,
+    1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160, 1164, 1166, 1364, 1371, 1388,
+    1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
 ];
 
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
@@ -87,11 +89,8 @@ fn after_letters<'a>(text: &'a str, letters: &str) -> Option<&'a str> {
         .then(|| &text[letters.len()..])
 }
 
-/// Whether `charset` names a charset in which a scan of a body's bytes cannot find a value: one
-/// that writes ASCII characters as other bytes than their own, or puts bytes between two of them.
-///
-/// Only the letters and digits of the name count, in any letter case, so `UTF-7`, `utf7` and
-/// `"utf_7"` are one name, and a zero before a code page number is not counted.
+/// Whether `charset` names a charset in which a scan of a body's bytes cannot find a value, by
+/// the letters and digits of the name alone, in any letter case.
 pub(crate) fn hides_ascii(charset: &str) -> bool {
     let name: String = charset
         .chars()
@@ -252,6 +251,8 @@ mod tests {
             "ibm1047",
             "IBM-1047",
             "1047",
+            "ibm039",
+            "500V1",
             "ibm01140",
             "ccsid01140",
             "cp01149",
@@ -290,11 +291,11 @@ mod tests {
     #[test]
     fn every_ebcdic_code_page_is_known_under_each_prefix() {
         let pages = [
-            37, 38, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423, 424,
-            500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026, 1047,
-            1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142,
-            1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160,
-            1164, 1166, 1364, 1371, 1388, 1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
+            37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423,
+            424, 500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026,
+            1047, 1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141,
+            1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158,
+            1160, 1164, 1166, 1364, 1371, 1388, 1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
         ];
         assert_eq!(EBCDIC_PAGES, pages);
         for page in pages {
