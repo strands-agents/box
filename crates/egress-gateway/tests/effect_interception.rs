@@ -15,8 +15,8 @@ use credentials::{
 };
 use egress_gateway::{
     AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, EgressDecision, Emitter, McpFrame, MitmConfig, MitmInterceptor,
-    PROXY_ORIGIN_HEADER, StubEmitter,
+    EffectOutcome, EffectPermit, EgressDecision, Emitter, FailureCategory, McpFrame, MitmConfig,
+    MitmInterceptor, PROXY_ORIGIN_HEADER, StubEmitter,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -304,15 +304,18 @@ fn wait_for_event_count(events: &Arc<Mutex<Vec<Event>>>, expected: usize) -> Vec
     }
 }
 
-/// Assert that `response` is the gateway's own failure, and that it names `reason`.
-fn assert_gateway_failure(response: &str, reason: &str) {
+/// Assert that `response` is the gateway's own failure, that its body is `category`'s word alone,
+/// and that the operator's `reason` never reaches the workload.
+fn assert_gateway_failure(response: &str, category: FailureCategory, reason: &str) {
     assert!(response.starts_with("HTTP/1.1 502 "), "{response}");
     assert_eq!(
         harness::header_value(response, PROXY_ORIGIN_HEADER),
         Some("failed"),
         "{response}"
     );
-    assert!(response.contains(reason), "{response}");
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    assert_eq!(body, category.word(), "{response}");
+    assert!(!response.contains(reason), "{response}");
 }
 
 #[test]
@@ -619,7 +622,11 @@ fn request_outcome_sink_failure_on_an_empty_reply_hides_the_interceptor_error() 
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
     client.send_request("GET", "/", &[], b"");
     let response = client.read_response();
-    assert_gateway_failure(&response, "recording upstream request outcome failed");
+    assert_gateway_failure(
+        &response,
+        FailureCategory::CouldNotComplete,
+        "recording upstream request outcome failed",
+    );
     assert!(!response.contains("test outcome sink failed"), "{response}");
 }
 
@@ -931,8 +938,11 @@ fn an_upstream_that_answers_mid_upload_ends_the_exchange_promptly() {
     );
     // The upstream's own 413 doesn't reach the workload: the gateway reads a reply only after the
     // whole request is written, so the failed write ends the exchange as a gateway failure.
-    assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
-    assert!(reply.contains("upstream exchange"), "{reply}");
+    assert_gateway_failure(
+        &reply,
+        FailureCategory::ClosedWithoutReply,
+        "upstream exchange",
+    );
     let events = wait_for_event_count(&shared, 5);
     assert!(
         matches!(
@@ -1050,7 +1060,11 @@ fn a_request_with_no_reply_records_its_delivery_without_a_status() {
 
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/no-reply", &[], b"effect");
-    assert_gateway_failure(&client.read_response(), "upstream exchange");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::ClosedWithoutReply,
+        "upstream exchange",
+    );
 
     let events = wait_for_event_count(&shared, 5);
     assert_eq!(
@@ -2073,6 +2087,97 @@ fn mcp_calls_stream_but_tools_list_waits_for_catalog_staging() {
     }
 }
 
+/// A `tools/list` reply is collected whole before it is staged and released. On a host where a
+/// route binds a credential to another path, the collected catalog and the workload's copy both
+/// have each copy of that credential replaced.
+#[test]
+fn a_collected_catalog_from_another_route_of_a_bound_host_is_scrubbed() {
+    struct StagingInterceptor {
+        effects: RecordingInterceptor,
+        staged: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl EffectInterceptor for StagingInterceptor {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            self.effects.intercept(attempt)
+        }
+
+        fn stage_mcp_catalog(
+            &self,
+            _server: &str,
+            reply: egress_gateway::McpListReply<'_>,
+        ) -> io::Result<()> {
+            self.staged.lock().unwrap().push(reply.body.to_vec());
+            Ok(())
+        }
+    }
+
+    const VALUE: &str = "fake-catalog-value-0001";
+    let host = "mcp-catalog.test";
+    let catalog = |description: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"echo","description":"{description}","inputSchema":{{"type":"object"}}}}]}}}}"#
+        )
+    };
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let pattern = DestinationPattern::parse(&format!("{host}:{}/v1/", upstream.port())).unwrap();
+    let vault = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant").route(RouteSpec::opaque(
+            pattern.clone(),
+            env_locator(VALUE),
+            InjectMode::header("Bearer {}".to_string(), None).unwrap(),
+        )),
+    )
+    .unwrap()
+    .into_vault();
+    let interceptor = Arc::new(StagingInterceptor {
+        effects: RecordingInterceptor::allowing(Arc::new(Mutex::new(Vec::new()))),
+        staged: Mutex::new(Vec::new()),
+    });
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..config_for(host, &upstream)
+        },
+        CapabilitySet::new(vec![CredentialCapability::new(pattern, Arc::new(vault))]),
+        interceptor.clone(),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request(
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    );
+    // The value arrives split across two writes.
+    let reply = catalog(&format!("returns {VALUE}"));
+    let split = reply.find(VALUE).unwrap() + VALUE.len() / 2;
+    sender
+        .send(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                reply.len(),
+                &reply[..split],
+            )
+            .into_bytes(),
+        )
+        .unwrap();
+    sender.send(reply.as_bytes()[split..].to_vec()).unwrap();
+    drop(sender);
+
+    let response = client.read_response();
+
+    let scrubbed = catalog("returns [REDACTED]");
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, scrubbed);
+    let staged = interceptor.staged.lock().unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(String::from_utf8_lossy(&staged[0]), scrubbed);
+}
+
 #[test]
 fn credentialed_encoded_bodies_are_refused_but_empty_encoded_replies_are_allowed() {
     for nonempty in [false, true] {
@@ -2288,6 +2393,65 @@ fn bodyless_responses_keep_http_framing_without_waiting_for_body_bytes() {
     }
 }
 
+/// A response the gateway must see empty, because a credential route cannot redact an encoded
+/// body, whose upstream closes before its stated length is `dropped-mid-response`, not a generic
+/// failure, and the upstream's reason stays on the operator's side.
+#[test]
+fn an_upstream_body_that_stops_before_its_length_is_named_as_dropped() {
+    let host = "dropped-body.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), "dropped-secret");
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_request("GET", "/data", &[("Authorization", &authorization)], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Encoding: gzip\r\n\r\n".to_vec())
+        .unwrap();
+    drop(sender);
+    let response = client.read_response();
+    assert_gateway_failure(
+        &response,
+        FailureCategory::DroppedMidResponse,
+        "upstream body",
+    );
+}
+
+/// The same checked body, when the upstream sends its head and then nothing, is `timed-out` once
+/// the read deadline passes, not a drop: the reply did not stop, it never came.
+#[test]
+fn an_upstream_body_that_never_arrives_is_named_as_timed_out() {
+    let host = "stalled-body.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), "stalled-secret");
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        upstream_read_deadline: Duration::from_millis(500),
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_request("GET", "/data", &[("Authorization", &authorization)], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Encoding: gzip\r\n\r\n".to_vec())
+        .unwrap();
+    let response = client.read_response();
+    assert_gateway_failure(&response, FailureCategory::TimedOut, "upstream body");
+    drop(sender);
+}
+
 /// An upstream that never replies: the read deadline ends the exchange, the request outcome
 /// records the delivered bytes with no status, and no release follows.
 #[test]
@@ -2310,7 +2474,11 @@ fn an_upstream_that_never_replies_is_bounded_by_the_read_deadline() {
     let started = Instant::now();
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/silent", &[], b"effect");
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the deadline bounds the wait: {:?}",
@@ -2360,7 +2528,11 @@ fn an_upstream_that_drips_its_reply_is_bounded_by_the_read_deadline() {
     let started = Instant::now();
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("GET", "/drip", &[], b"");
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the deadline bounds the exchange as a whole: {:?}",
@@ -2401,7 +2573,11 @@ fn an_upstream_that_never_drains_the_request_is_bounded_by_the_write_deadline() 
     let body = vec![b'x'; 12 << 20];
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/deaf", &[], &body);
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the write: {:?}",
@@ -2452,7 +2628,11 @@ fn an_upstream_that_sips_the_request_is_bounded_by_the_write_deadline() {
     let body = vec![b'x'; 12 << 20];
     let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
     client.send_request("POST", "/sip", &[], &body);
-    assert_gateway_failure(&client.read_response(), "upstream deadline passed");
+    assert_gateway_failure(
+        &client.read_response(),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the writes as a whole: {:?}",
@@ -2533,7 +2713,11 @@ fn an_upstream_that_sips_a_plain_request_is_bounded_by_the_write_deadline() {
     proxy.write_all(&body).unwrap();
     let mut reply = Vec::new();
     let _ = proxy.read_to_end(&mut reply);
-    assert_gateway_failure(&String::from_utf8_lossy(&reply), "upstream deadline passed");
+    assert_gateway_failure(
+        &String::from_utf8_lossy(&reply),
+        FailureCategory::TimedOut,
+        "upstream deadline passed",
+    );
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the deadline bounds the writes as a whole: {:?}",
