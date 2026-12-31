@@ -144,14 +144,41 @@ fn fetch(url: &str, variable: &str) {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("0");
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or("");
     println!(
         "FETCH_STATUS {subject} status={status} :: {}",
-        one_line(body.trim())
+        one_line(body_of(&raw).trim())
     );
+}
+
+/// The body of the raw HTTP/1.1 response `raw`: what follows the head, with the chunks joined when
+/// the head says `Transfer-Encoding: chunked`, the form the gateway sends a body it reads in.
+fn body_of(raw: &str) -> String {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return String::new();
+    };
+    let chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    if !chunked {
+        return body.to_string();
+    }
+    let mut joined = String::new();
+    let mut rest = body;
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let size = size.split(';').next().unwrap_or_default().trim();
+        match usize::from_str_radix(size, 16) {
+            Ok(size) if size > 0 && after.is_char_boundary(size) => {
+                joined.push_str(&after[..size]);
+                rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+            }
+            // The last chunk, or a body that ended early: keep what arrived.
+            _ => break,
+        }
+    }
+    joined
 }
 
 /// The base64 form of `bytes`, with padding.
