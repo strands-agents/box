@@ -151,6 +151,8 @@ impl Input {
     fn key(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
         self.answered |= matches!(bytes, [0x1b, b'[', b'?' | b'>', ..]);
         if let Some(click) = Click::parse(bytes) {
+            // The terminal may never send the release
+            self.mouse_captured &= click.continues();
             if self.open {
                 self.click(click);
             } else if self.mouse_captured {
@@ -591,8 +593,17 @@ mod tests {
         assert!(std::mem::take(&mut input.toggle_view));
         input.open = false;
         input.agent_mouse = true;
-        input.route(b"\x1b[<32;86;20M\x1b[<0;86;20m\x1b[<0;1;1M", &mut agent);
-        assert_eq!(agent, b"\x1b[<0;1;1M");
+        for rest in [
+            b"\x1b[<32;86;20M\x1b[<0;86;20m".as_slice(),
+            b"\x1b[<32;86;20M",
+        ] {
+            input.mouse_captured = true;
+            input.route(rest, &mut agent);
+            assert!(agent.is_empty());
+            let next = b"\x1b[<64;1;1M\x1b[<0;1;1M\x1b[<0;1;1m";
+            input.route(next, &mut agent);
+            assert_eq!(std::mem::take(&mut agent), next);
+        }
     }
 
     #[test]
