@@ -3152,12 +3152,7 @@ fn a_signed_backend_reroute_keeps_set_cookie() {
     let port = upstream.port();
     let original = "api.cookie.test";
 
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "tenant").route(
