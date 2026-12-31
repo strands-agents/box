@@ -44,6 +44,15 @@ A plugin of kind `"enrichment"` names a helper program that labels what its `sub
 box profile create claude --with claude,bedrock,blocklist
 ```
 
+Install the helper in `~/.strands/box/helpers/<entry>/`, named for the entry its rules read, such as `~/.strands/box/helpers/threat/`, and keep everything it runs on there too: its environment, model, data, and settings. Then point the plugin's program input at it in your profile:
+
+```toml
+[options]
+blocklist.path = "/Users/you/.strands/box/helpers/threat/blocklist-helper"
+```
+
+`box` stops the run when the helper's program is anywhere else, and while your profile lists the plugin, no box reaches `helpers/`. The plugin's own `plugin.toml` stays where plugins live. Box can't protect what the helper relies on outside `helpers/` and the plugin's `[protect] paths`, so keep that out of every grant of the agent, its tools, and its MCP servers. That part is your configuration. [Enrichment helpers](files.md#enrichment-helpers) has the rest.
+
 Box asks the helper about each host before your policy decides the connection, and your rules read the answer. This pair refuses a host the helper labels `malware`, and a host it gave no answer about:
 
 ```text

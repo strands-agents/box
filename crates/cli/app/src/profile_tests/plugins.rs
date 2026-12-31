@@ -990,8 +990,8 @@ fn a_part_of_a_source_in_a_place_that_a_box_can_write_is_refused() {
         .expect("a program outside every place that a box can write");
 }
 
-/// An enrichment helper runs outside every sandbox, so a helper whose interpreter a box can write
-/// is refused, and one outside every such place compiles.
+/// An enrichment helper runs outside every sandbox, so a helper outside `helpers/` of the box
+/// home, or whose interpreter a box can write, is refused, and one in `helpers/` compiles.
 #[test]
 fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
     let (scene, mut host) = plugins_scene();
@@ -1003,13 +1003,16 @@ fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
+    let helpers = scene.home().join(".strands/box/helpers/dns");
     let in_workspace = scene.workspace().join("interpreter");
     binary(&in_workspace);
-    let script = scene.root.join("tools/blocklist");
+    let script = helpers.join("blocklist");
     crate::fixtures::write(&script, &format!("#!{}\nexit 0\n", in_workspace.display()));
     crate::fixtures::executable(&script);
-    let outside = scene.root.join("tools/blocklist-native");
-    binary(&outside);
+    let native = helpers.join("blocklist-native");
+    binary(&native);
+    let elsewhere = scene.root.join("tools/blocklist-native");
+    binary(&elsewhere);
     let text = |program: &Path| {
         format!(
             "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
@@ -1033,9 +1036,120 @@ fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
         ),
         other => panic!("a helper whose interpreter a box can plant, not {other:?}"),
     }
+    match scene.compile_using(&profile(&text(&elsewhere)), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[run] command of the plugin @box/blocklist".to_string(),
+                format!(
+                    "its program {} is outside ~/.strands/box/helpers; install the helper in \
+                     ~/.strands/box/helpers/dns/, where no box reaches, and name its program there",
+                    elsewhere.display()
+                )
+            )
+        ),
+        other => panic!("a helper outside the helpers folder, not {other:?}"),
+    }
+    let (_, compiled) = scene
+        .compile_using(&profile(&text(&native)), &mut host, "/usr/bin:/bin")
+        .expect("a helper in the helpers folder");
+    let file: toml::Value = toml::from_str(&compiled.box_toml).expect("TOML");
+    assert_eq!(
+        file["enrichment"]["root"].as_str(),
+        scene.home().join(".strands/box/helpers").to_str(),
+        "the run names the helpers folder as its root"
+    );
+}
+
+/// A `helpers/` that is a link to another folder is refused, even for a program named at the
+/// link's target, because the folder Box keeps from every box is the box home's own.
+#[test]
+fn a_helpers_folder_that_is_a_link_is_refused() {
+    let (scene, mut host) = plugins_scene();
+    plugin(
+        &scene,
+        "blocklist",
+        "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    let elsewhere = scene.root.join("elsewhere");
+    let program = elsewhere.join("dns/blocklist");
+    binary(&program);
+    let box_home = scene.home().join(".strands/box");
+    std::fs::create_dir_all(&box_home).expect("the box home");
+    std::os::unix::fs::symlink(&elsewhere, box_home.join("helpers")).expect("a link");
+    let text = format!(
+        "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
+         [agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [options]\nblocklist.path = {:?}\n",
+        program.display().to_string()
+    );
+    let reason = refused(&scene, &text, &mut host);
+    assert!(
+        reason.starts_with("is a link; make it a folder of its own"),
+        "the refusal names the link: {reason}"
+    );
+}
+
+/// While a profile lists an enrichment helper, a grant into `helpers/` of the box home, or a
+/// folder grant that holds it, is refused, and a grant beside it compiles.
+#[test]
+fn a_grant_over_the_helpers_folder_is_refused() {
+    let (scene, mut host) = plugins_scene();
+    plugin(
+        &scene,
+        "blocklist",
+        "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    let helpers = scene.home().join(".strands/box/helpers");
+    let program = helpers.join("dns/blocklist");
+    binary(&program);
+    let beside = scene.home().join("models");
+    std::fs::create_dir_all(&beside).expect("a folder beside the helpers");
+    // A link beside the helpers folder that leads into it.
+    std::os::unix::fs::symlink(&helpers, scene.home().join("to-helpers")).expect("a link in");
+    let text = |key: &str, grant: &str| {
+        format!(
+            "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
+             [agent]\ncommand = [\"/usr/bin/true\"]\n[agent.filesystem]\n{key} = [{grant:?}]\n\
+             [options]\nblocklist.path = {:?}\n",
+            program.display().to_string()
+        )
+    };
+    for (key, grant) in [
+        ("read", "~/.strands/box/helpers/dns"),
+        ("read", "~/.strands/box"),
+        ("list", "~/.strands/box"),
+    ] {
+        let reason = refused(&scene, &text(key, grant), &mut host);
+        assert_eq!(
+            reason,
+            format!(
+                "{grant} reaches ~/.strands/box/helpers, the folder of the enrichment helpers, \
+                 which no box reaches while the profile lists one; remove the entry or the helper"
+            )
+        );
+    }
+    assert_eq!(
+        refused(&scene, &text("read", "~/to-helpers"), &mut host),
+        "~/.strands/box/helpers reaches ~/.strands/box/helpers, the folder of the enrichment \
+         helpers, which no box reaches while the profile lists one; remove the entry or the helper",
+        "a grant through a link is judged where it leads"
+    );
     scene
-        .compile_using(&profile(&text(&outside)), &mut host, "/usr/bin:/bin")
-        .expect("a helper outside every place that a box can write");
+        .compile_using(
+            &profile(&text("read", "~/models")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect("a grant beside the helpers folder");
 }
 
 /// An enrichment helper whose `#!` interpreter a write grant of the agent reaches is refused,

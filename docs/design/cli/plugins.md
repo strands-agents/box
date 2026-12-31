@@ -119,6 +119,18 @@ instead. Its `[run]` keys keep their names; `min_confidence`, in lowercase, is `
 `pass-env`; `[protect] paths` is `reads`; and `protocol = "box.enrichment.v1"`. An enrichment
 plugin holds no `[protect] env`.
 
+Box Core requires an `[enrichment] root` beside the tables, a folder that holds each helper's
+program and that no workload reaches. `compile::rooted` writes `root` as `helpers/` of the box
+home (`host::HELPERS`), resolved, whenever the profile lists an enrichment plugin; the operator
+has no way to name another. `compile::refuse_helper_root` then refuses at compile a `helpers/`
+that is a link, the program of an entry that lies outside that folder, naming `helpers/<entry>/`
+as the place to install it, and a grant of the agent, a tool, or a stdio MCP server that reaches
+into the folder where it resolves, or a `read`, `write`, `exec`, or `list` folder that holds it.
+An entry cannot be named `root`, the key that names the folder. So the profile fails at compile with its own words, before
+Box Core refuses the same box at startup. `plugin.toml` stays in `plugins/`, so a plugin is named
+and found as before; only the helper's program moves. A path in `[protect] paths` still becomes
+`reads`, for what a helper needs outside `helpers/`, such as a sign-in folder.
+
 Each pass list keeps the order of `[env]` in the file. The
 layer keeps no `run`, `env`, or `protect`, so
 no step after the load can read a plugin's variable or path as the agent's. Each later step reads
@@ -159,8 +171,8 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   program's own arguments after it, or a program that `env` does not find on `/usr/bin:/bin`,
   stops the load, and so does a chain of more than 8 `#!` lines. A `deny_write` of the writer does not exempt any of them,
   because the program runs outside every sandbox (`Error::SourceProgramUnderWrite`). Each of them
-  that lies in the workspace, the run's storage, or a box home, as written or real, stops the
-  compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
+  that lies in the workspace, the run's storage, or a box home outside its `helpers/`
+  (`host::in_helpers`), as written or real, stops the compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
   An element under `~` is read under the home for this check too, and so is a path that a
   reference completes.
   `mcp::check_links` then refuses each of them that reaches its file through a

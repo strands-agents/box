@@ -252,6 +252,19 @@ pub fn box_homes(home: &Path, box_home: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// The folder of a box home that holds the program of each enrichment helper and what it runs
+/// on. A box that lists a helper reaches nothing in it, and no box writes it.
+pub const HELPERS: &str = "helpers";
+
+/// Whether `path`, as written and as it resolves, lies in [`HELPERS`] of `box_home`; a path
+/// through a `helpers` that links elsewhere resolves outside it.
+pub(crate) fn in_helpers(path: &Path, box_home: &Path) -> bool {
+    let helpers = box_home.join(HELPERS);
+    let real_helpers = resolved(box_home).join(HELPERS);
+    (within(path, &helpers) || within(path, &real_helpers))
+        && within(&resolved(path), &real_helpers)
+}
+
 /// Check `BOX_HOME` before a command reads it.
 pub fn check_box_home() -> Result<(), Error> {
     box_home(std::env::var_os(BOX_HOME_VARIABLE), Path::new("")).map(|_| ())

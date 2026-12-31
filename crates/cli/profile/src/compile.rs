@@ -351,6 +351,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         }
     }
     refuse_reach(&profile, run)?;
+    refuse_helper_root(&profile, run)?;
     let journal = run.instance.directory.join("records.jsonl");
     let mut telemetry = profile.telemetry.clone();
     telemetry.insert(
@@ -444,7 +445,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         gateway,
         telemetry,
         secret_source: profile.secret_source,
-        enrichment: profile.enrichment,
+        enrichment: rooted(profile.enrichment, run),
         experimental_features,
     };
     let tool_text = run.tool_rules.text();
@@ -1431,6 +1432,120 @@ pub(crate) fn argument_files(arguments: &[String], workspace: &Path, home: &Path
         .collect()
 }
 
+/// The folder of the box home that holds the program of each enrichment helper and what it runs
+/// on, which no process of a box reaches: `helpers/` of the box home.
+pub(crate) fn helper_root(run: &Run<'_>) -> Option<PathBuf> {
+    run.box_homes
+        .first()
+        .map(|box_home| (run.resolve)(box_home).join(crate::host::HELPERS))
+}
+
+/// `enrichment` with the `root` that Box Core requires beside its entries, when it has any.
+fn rooted(mut enrichment: toml::Table, run: &Run<'_>) -> toml::Table {
+    if let Some(root) = helper_root(run).filter(|_| !enrichment.is_empty()) {
+        enrichment.insert("root".into(), root.to_string_lossy().into_owned().into());
+    }
+    enrichment
+}
+
+/// Refuse the program of an enrichment helper outside [`helper_root`], and a grant of the agent, a
+/// tool, or an MCP server that reaches into that folder or, for a folder grant, holds it.
+fn refuse_helper_root(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
+    if profile.enrichment.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = helper_root(run) else {
+        return Ok(());
+    };
+    let shown = tilde(run.home, &root);
+    if root.is_symlink() {
+        return Err(Error::Profile {
+            path: PathBuf::from(shown.clone()),
+            line: None,
+            reason: "is a link; make it a folder of its own and install each enrichment helper \
+                     in it"
+                .to_string(),
+        });
+    }
+    let inside = |path: &Path| {
+        path != root
+            && within(path, &root)
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    };
+    for (entry, table) in &profile.enrichment {
+        let owner = match profile.enrichment_owners.get(entry) {
+            Some(plugin) => format!("[run] command of the plugin {plugin}"),
+            None => format!("[{}.{entry}] command", crate::plugin::ENRICHMENT),
+        };
+        if let Some(program) = strings_in(table.get("command")).first()
+            && !inside(&expand_home(run.home, Path::new(program)))
+        {
+            return Err(Error::Profile {
+                path: PathBuf::from(owner),
+                line: None,
+                reason: format!(
+                    "its program {program} is outside {shown}; install the helper in \
+                     {shown}/{entry}/, where no box reaches, and name its program there"
+                ),
+            });
+        }
+    }
+    let expand = |entry: &str| (run.resolve)(&expand_home(run.home, Path::new(entry)));
+    let folder_lists = ["read", "write", "exec", "list"];
+    let mut grants: Vec<(String, &'static str, String)> = Vec::new();
+    for (table, process) in profile.processes() {
+        let filesystem = &process.filesystem;
+        for (key, list) in [
+            ("read", &filesystem.read),
+            ("write", &filesystem.write),
+            ("exec", &filesystem.exec),
+            ("read_file", &filesystem.read_file),
+            ("write_file", &filesystem.write_file),
+            ("list", &filesystem.list),
+            ("metadata", &filesystem.metadata),
+        ] {
+            grants.extend(list.iter().map(|entry| (table.clone(), key, entry.clone())));
+        }
+    }
+    let mut mcp = profile.mcp.clone();
+    for (name, entry) in stdio_servers(&mut mcp) {
+        let filesystem = entry.get("filesystem");
+        for key in [
+            "read",
+            "write",
+            "exec",
+            "read_file",
+            "write_file",
+            "list",
+            "metadata",
+        ] {
+            grants.extend(
+                strings_in(filesystem.and_then(|filesystem| filesystem.get(key)))
+                    .into_iter()
+                    .map(|path| (format!("mcp.{name}"), key, path.to_string())),
+            );
+        }
+    }
+    for (table, key, entry) in grants {
+        // The profile's own checks have already resolved or refused a grant through a link.
+        let grant = expand(&entry);
+        if within(&grant, &root) || folder_lists.contains(&key) && within(&root, &grant) {
+            return Err(Error::Profile {
+                path: PathBuf::from(format!("[{table}.filesystem] {key}")),
+                line: None,
+                reason: format!(
+                    "{} reaches {shown}, the folder of the enrichment helpers, which no box \
+                     reaches while the profile lists one; remove the entry or the helper",
+                    tilde(run.home, Path::new(&entry))
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a write grant over a protected directory, a write grant in a launcher cache from any
 /// process but the servers that its launcher starts, a program under any write grant, an `exec`
 /// folder that holds one, and a part of a secret source in a place that a box can write.
@@ -1728,7 +1843,7 @@ fn refuse_outside_program(
 }
 
 /// The place that a box can write on any run that `path`, as written or real, lies in: the
-/// workspace, the run's storage, or a box home.
+/// workspace, the run's storage, or a box home outside its [`crate::host::HELPERS`].
 fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'static str> {
     [
         (run.workspace, "the workspace"),
@@ -1741,7 +1856,10 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
             .map(|box_home| (box_home.as_path(), "the box home")),
     )
     .filter(|(root, _)| !root.as_os_str().is_empty())
-    .find(|(root, _)| crate::lang::lies_under(path, root))
+    .find(|(root, what)| {
+        crate::lang::lies_under(path, root)
+            && !(*what == "the box home" && crate::host::in_helpers(path, root))
+    })
     .map(|(_, what)| what)
 }
 

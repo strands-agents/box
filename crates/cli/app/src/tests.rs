@@ -3123,7 +3123,7 @@ fn a_profile_argument_is_a_path_when_it_holds_a_slash_or_ends_in_toml() {
 /// Writes an operator plugin of kind "enrichment" named `blocklist`, whose helper is the program
 /// `blocklist` on the host's search path, and returns that program.
 fn blocklist_plugin(host: &FakeHost) -> PathBuf {
-    let program = host.brew().join("bin/blocklist");
+    let program = host.home().join(".strands/box/helpers/dns/blocklist");
     crate::fixtures::binary(&program);
     crate::test_support::write(
         &host
@@ -3132,6 +3132,7 @@ fn blocklist_plugin(host: &FakeHost) -> PathBuf {
         "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
          entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
          [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         search = [\"${{ home }}/.strands/box/helpers/dns\"]\n\
          [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
     );
     program
@@ -3271,6 +3272,47 @@ fn with_names_an_enrichment_plugin_and_the_run_reads_its_table() {
     );
 }
 
+/// A collection's agent pack that grants its own folder runs beside an enrichment plugin whose
+/// helper is in `helpers/`, because only that folder is beneath the floor; the run names it as the
+/// enrichment root.
+#[test]
+fn a_collection_pack_that_grants_its_folder_runs_beside_an_enrichment_helper() {
+    let host = FakeHost::new();
+    let program = blocklist_plugin(&host);
+    let pack = host.home().join(".strands/box/external/team/packs/agent");
+    crate::test_support::write(
+        &pack.join("pack.toml"),
+        "[pack]\nname = \"@team/agent\"\nversion = 1\nkind = \"agent\"\n\
+         extend = [\"@box/claude\"]\n\n[filesystem]\nread = [\"${{ pack }}\"]\n",
+    );
+    let generated = host
+        .trial()
+        .with("@team/agent")
+        .with("bedrock")
+        .with("blocklist")
+        .generate()
+        .expect("a pack that grants its folder runs beside a helper in helpers/");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let helpers = host.home().join(".strands/box/helpers");
+    assert_eq!(
+        file["enrichment"]["root"].as_str(),
+        helpers.to_str(),
+        "{}",
+        generated.box_toml()
+    );
+    assert_eq!(
+        file["enrichment"]["dns"]["command"][0].as_str(),
+        program.to_str()
+    );
+    let reads = file["agent"]["filesystem"]["read"]
+        .as_array()
+        .expect("the agent's read grants");
+    assert!(
+        reads.iter().any(|grant| grant.as_str() == pack.to_str()),
+        "the pack's folder is granted: {reads:?}"
+    );
+}
+
 /// Box Core judges what an enrichment plugin's header may hold, as it judges its own
 /// `[enrichment.<entry>]` table, and its refusal names the plugin that declares the entry.
 #[test]
@@ -3289,6 +3331,7 @@ fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugi
     let header = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
                   entry = \"dns\"\n";
     let body = "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+                search = [\"${{ home }}/.strands/box/helpers/dns\"]\n\
                 [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n";
     let preview = |values: &str| {
         crate::test_support::write(

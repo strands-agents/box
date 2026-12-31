@@ -52,7 +52,7 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 ## Inputs
 
-`[inputs]` declares the program, as an agent pack declares its agent. `box` finds the program as it finds any `program` input ([Inputs](packs-reference.md#inputs)): on your `PATH`, in the folders of its `search`, or at its `default`, and writes its full path into the command. To use another copy, set the input in your profile, such as `onepassword.path = "/opt/homebrew/bin/op"` under `[options]`. The program passes the checks of an agent's program, so it can't be in your project, in storage, or in `~/.strands/box`, and the agent can't write its folder. When the program is a script, the agent can't write the folder of its `#!` interpreter either. A path that the plugin passes to its program, such as a script in the plugin's own folder or a settings folder, follows the same rules, also when nothing is there yet, and a folder that it passes can't hold a folder that the agent can write. So keep each one outside `~/.strands/box`. `box` checks each argument as the plugin writes it. It checks an argument that holds `{ref}` once more for each reference that your profile names in the plugin's scheme, with the name of that reference in place of `{ref}`. For `/Users/you/secrets/{ref}` and `secret.ref = "vault://team"`, it stops the run when the agent can write `/Users/you/secrets/team`, a folder that holds it, or a folder in it. Box starts the program in `/`, so `box` reads a completed argument that doesn't start with `/` or `~/` as a path from `/`: for `{ref}` alone and `secret.ref = "vault://Users/you/secrets/team"`, it checks the same folder.
+`[inputs]` declares the program, as an agent pack declares its agent. `box` finds the program as it finds any `program` input ([Inputs](packs-reference.md#inputs)): on your `PATH`, in the folders of its `search`, or at its `default`, and writes its full path into the command. To use another copy, set the input in your profile, such as `onepassword.path = "/opt/homebrew/bin/op"` under `[options]`. The program passes the checks of an agent's program, so it can't be in your project, in storage, or in `~/.strands/box` outside its `helpers/` folder, and the agent can't write its folder. An [enrichment plugin](#an-enrichment-plugin)'s program must be in `~/.strands/box/helpers/`, which can't be a link. When the program is a script, the agent can't write the folder of its `#!` interpreter either. A path that the plugin passes to its program, such as a script in the plugin's own folder or a settings folder, follows the same rules, also when nothing is there yet, and a folder that it passes can't hold a folder that the agent can write. So keep each one outside `~/.strands/box`, or for an enrichment plugin in `~/.strands/box/helpers/`. `box` checks each argument as the plugin writes it. It checks an argument that holds `{ref}` once more for each reference that your profile names in the plugin's scheme, with the name of that reference in place of `{ref}`. For `/Users/you/secrets/{ref}` and `secret.ref = "vault://team"`, it stops the run when the agent can write `/Users/you/secrets/team`, a folder that holds it, or a folder in it. Box starts the program in `/`, so `box` reads a completed argument that doesn't start with `/` or `~/` as a path from `/`: for `{ref}` alone and `secret.ref = "vault://Users/you/secrets/team"`, it checks the same folder.
 
 `[run] command`, and each `default` and `search` in the plugin's `[inputs]`, reads only the plugin's own inputs, and a second plugin that declares one of them stops the run.
 
@@ -118,6 +118,8 @@ Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...
 
 An enrichment plugin names a helper program that labels each host the agent connects to, such as a program that looks the host up in a blocklist, or with `subject = "body"` each HTTP request body the agent sends. Box starts the helper once when the box starts, asks it about each host before your policy decides the connection, and gives each rule the answer as `context.input.enrichment.<entry>`. The helper runs on your machine, outside the box, as a secret source's program does, and it passes the same checks ([Inputs](#inputs)).
 
+Install the helper in `~/.strands/box/helpers/<entry>/`, such as `~/.strands/box/helpers/threat/`, with everything it runs on, and point the plugin's program input there, through `search` or the input in your profile's `[options]`. The run stops with ``its program <path> is outside ~/.strands/box/helpers`` when the program is anywhere else. The `plugin.toml` stays where plugins live: in a collection's `plugins/`, or in `~/.strands/box/plugins/<name>/`. When [`BOX_HOME`](cli.md#environment-variables) is set, the folder is `helpers/` in that folder, which the `search` below misses, so set the input in your profile instead.
+
 ```toml
 [plugin]
 name           = "blocklist"
@@ -131,6 +133,7 @@ min_confidence = "MEDIUM"
 [inputs.blocklist.path]
 type    = "program"
 program = "blocklist-helper"
+search  = ["${{ home }}/.strands/box/helpers/threat"]
 
 [run]
 command = ["${{ inputs.blocklist.path }}", "--list", "/etc/blocklist.txt"]
@@ -144,14 +147,16 @@ An enrichment plugin's `[plugin]` holds these keys, and no `scheme`:
 
 | Key | What it holds |
 | --- | --- |
-| `entry` | The name that rules read the answer under, such as `threat` for `context.input.enrichment.threat`: a lowercase letter, then at most 31 lowercase letters, digits, or `_`. Two plugins that declare the same entry stop the run. |
+| `entry` | The name that rules read the answer under, such as `threat` for `context.input.enrichment.threat`: a lowercase letter, then at most 31 lowercase letters, digits, or `_`, and not `root`. Two plugins that declare the same entry stop the run. |
 | `subject` | `"host"`: Box asks about the DNS name of each host the agent connects to. `"body"`: Box asks about the body of each HTTP request the agent sends, before your policy decides the request; the helper gets the body alone, never its host, method, path, or headers, and a rule reads the answer on `http:request`. `"response"`: Box asks about the body of each HTTP response, before the agent receives it, but only when a temporal rule reads the entry's answer from `http:request::response` history. `["body", "response"]`: both. |
 | `max_body_bytes` | Only with a `subject` of `"body"` or `"response"`: the largest body Box sends the helper, a whole number of bytes from 1 to 16777216 (16 MiB), `65536` unless you set it. A larger body reads unanswered. |
 | `skip_hosts` | Only with a `subject` of `"body"` or `"response"`: a list of distinct host names, such as your model's endpoint, whose request and response bodies Box never asks the helper about nor holds. |
 | `labels` | The labels the helper may give a host or a body, from one to eight, each lowercase and named once, and none of them `answered`. A rule reads each one as `true` or `false`, such as `context.input.enrichment.<entry>.malware`, and a rule on a label the plugin doesn't list stops the run. |
 | `min_confidence` | The least confidence of a label that reaches your policy: `"HIGH"`, `"MEDIUM"`, or `"LOW"`, the default. |
 
-Its `[run]` holds `command`, and optionally `timeout`, `start-timeout`, and `max-age`, each a string such as `"500ms"`. Box's [`[enrichment.<name>]` reference](../user/config.md#enrichmentname) says what each one means and its bounds. Its `[env]` is the helper's, as for a secret source. Its `[protect]` holds `paths`, the files the helper reads, which the box keeps from the agent; it holds no `env`.
+Its `[run]` holds `command`, and optionally `timeout`, `start-timeout`, and `max-age`, each a string such as `"500ms"`. Box's [`[enrichment.<name>]` reference](../user/config.md#enrichmentname) says what each one means and its bounds. Its `[env]` is the helper's, as for a secret source. Its `[protect]` holds `paths`, the files the helper reads outside `~/.strands/box/helpers/`, such as `/etc/blocklist.txt` here or your cloud sign-in folder, which the box keeps from the agent; it holds no `env`.
+
+While your profile lists an enrichment plugin, the box keeps all of `~/.strands/box/helpers/` from the agent, each tool, and each MCP server. A grant into it, or a `read`, `write`, `exec`, or `list` folder that holds it, stops the run with ``<grant> reaches ~/.strands/box/helpers, the folder of the enrichment helpers, which no box reaches while the profile lists one``. The box keeps only `helpers/` and `[protect] paths` from the agent. It can't protect anything else the helper relies on, so keep that out of every grant. That part is your configuration.
 
 Box asks a helper only about an entry that a rule of your policy reads. For each entry, `box profile create` and `box profile show` name the plugin whose helper Box asks.
 

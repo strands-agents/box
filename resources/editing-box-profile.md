@@ -399,7 +399,11 @@ A plugin of kind `"enrichment"` names a helper that labels each host the agent c
 request body it sends, or each response body it receives, as its `subject` says; a rule reads its
 answer as `context.input.enrichment.<entry>` on `net:connect` or `http:request`, or as
 `output.enrichment.<entry>` on `http:request::response` in a `when temporal` clause, and only a
-plugin declares an entry.
+plugin declares an entry. Its helper program must be in `~/.strands/box/helpers/`, such as in
+`helpers/<entry>/` with what it runs on, while its `plugin.toml` stays in `plugins/`; set the plugin's program input there
+in `[options]`. While the profile lists one, a grant into `helpers/`, or a `read`, `write`,
+`exec`, or `list` folder that holds it, stops the run, and Box protects nothing the helper relies on outside
+`helpers/` and `[protect] paths`, so keep that out of every grant.
 `box profile create --with <agent>,<plugin>` lists a plugin in `plugins`.
 `packs`, `extend`, and `include` refuse a plugin. One scheme has one
 declaration, from a plugin or the profile. Only the profile writes a reference in a declared

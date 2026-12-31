@@ -357,6 +357,15 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
         ));
     }
     match header.get("entry") {
+        Some(toml::Value::String(entry)) if entry == "root" => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}] entry` is \"root\", the key that names the folder of the \
+                     helpers; give the entry another name, such as \"dns\""
+                ),
+                &[HEADER, "entry"],
+            ));
+        }
         Some(toml::Value::String(_)) => {}
         Some(_) => {
             return Err(Refusal::at(
@@ -2747,6 +2756,10 @@ mod tests {
             (
                 format!("entry = 5\n{labels}"),
                 "`[plugin] entry` is a string",
+            ),
+            (
+                format!("entry = \"root\"\n{labels}"),
+                "`[plugin] entry` is \"root\", the key that names the folder of the helpers",
             ),
             (
                 "entry = \"dns\"\nlabels = [\"malware\"]\n".to_string(),
