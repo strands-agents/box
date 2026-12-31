@@ -1663,12 +1663,13 @@ which npm leaves without quotes.
 `box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
 ([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
-An installed package does not skip the server: npm downloads the package of the same name. As npm does,
-`box` looks in the project and in each folder above it, and the nearest one that knows the name decides
-(`npx::known_in`). So a package at the top of a repository counts for a project below it. `box` also
-skips a server when only an `.npmrc` in the project, or above it up to the home, names the registry of its package
-(`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
-registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
+An installed package does not skip the server: npm downloads the package of the same name. npm looks
+for a program in `node_modules/.bin` of each folder up to `/`. It takes packages and an `.npmrc` only from the
+nearest folder with a package or a `node_modules`, and from the root whose `workspaces` list that folder
+(`npx::npm_projects`). `box` doesn't compare the list: a root that doesn't list the project only skips a server
+more. The nearest folder that knows the name decides (`npx::known_in`). `box` also skips a server when only an
+`.npmrc` in one of these two names the registry of its package (`npx::project_registry`), because npm would
+ask the public registry for a private name. `box` finds the registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
 npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`
 before a `.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it
 doesn't see a registry that only a file without a grant names. `box` reads both files as lines of

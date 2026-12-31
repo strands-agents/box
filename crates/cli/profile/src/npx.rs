@@ -126,23 +126,49 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         Err(reason) => return Some(reason),
     };
     let project = project?;
+    let of_npm = npm_projects(project);
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
             return None;
         };
-        // npm looks up to `/`, and the nearest folder that knows the name decides
+        // npm looks for a program up to `/`, and the nearest folder that knows the name decides
         let mut folders = project.ancestors();
         folders
-            .find_map(|folder| known_in(folder, package, run.by_option))?
+            .find_map(|folder| known_in(folder, package, run.by_option, of_npm.contains(&folder)))?
             .err()
     });
-    unclear.or_else(|| project_registry(&run, table, home))
+    let mut settings = of_npm.iter().filter(|folder| **folder != home);
+    unclear.or_else(|| settings.find_map(|folder| project_registry(&run, table, home, folder)))
+}
+
+/// The folders whose package, installed packages, and `.npmrc` npm uses when it starts in `start`: the
+/// nearest with a package or a `node_modules`, and the root of its workspaces.
+fn npm_projects(start: &Path) -> Vec<&Path> {
+    let mut above = start.ancestors();
+    let nearest = above.find(|folder| {
+        folder.join("package.json").exists() || folder.join("node_modules").is_dir()
+    });
+    // npm also asks if the root lists the nearest; without that, `box` only skips a server more
+    let root = above.find(|folder| !manifest(folder)["workspaces"].is_null());
+    std::iter::once(nearest.unwrap_or(start))
+        .chain(root)
+        .collect()
 }
 
 /// Whether `folder` knows the npm package `package`, with the reason when npx would download another one of
-/// that name in its place.
-fn known_in(folder: &Path, package: &str, by_option: bool) -> Option<Result<(), String>> {
+/// that name in its place. Where npm doesn't look for packages, `of_npm` is false and only a program counts.
+fn known_in(
+    folder: &Path,
+    package: &str,
+    by_option: bool,
+    of_npm: bool,
+) -> Option<Result<(), String>> {
     let installed = folder.join("node_modules");
+    let program =
+        !by_option && !package.contains('/') && installed.join(".bin").join(package).exists();
+    if !program && !of_npm {
+        return None;
+    }
     let (name, programs) = own_package(folder);
     let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
     // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
@@ -160,8 +186,6 @@ fn known_in(folder: &Path, package: &str, by_option: bool) -> Option<Result<(), 
              declare the server in your profile"
         )));
     }
-    let program =
-        !by_option && !package.contains('/') && installed.join(".bin").join(package).exists();
     if program && !installed.join(package).join("package.json").exists() {
         return Some(Err(format!(
             "runs `npx {package}`, and the project has a program of that name but no package \
@@ -169,7 +193,7 @@ fn known_in(folder: &Path, package: &str, by_option: bool) -> Option<Result<(), 
              write the version, such as `{package}@1.2.3`"
         )));
     }
-    (program || real.is_some()).then_some(Ok(()))
+    real.is_some().then_some(Ok(()))
 }
 
 /// The value that `table` sets for the variable `name`, when it is not empty; npm reads its own
@@ -347,10 +371,15 @@ impl<'a> Package<'a> {
     }
 }
 
+/// The `package.json` of `folder`, or null.
+fn manifest(folder: &Path) -> serde_json::Value {
+    let text = read_small(&folder.join("package.json")).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
 /// The name of the project's own package, and each program that its `package.json` gives it.
 fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
-    let text = read_small(&project.join("package.json")).unwrap_or_default();
-    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let manifest = manifest(project);
     let name = manifest["name"].as_str();
     let programs = match &manifest["bin"] {
         serde_json::Value::Object(programs) => programs.keys().cloned().collect(),
@@ -366,16 +395,14 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
 
 /// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
 /// can change, names the registry of its package, so npm would ask the public one for that name.
-fn project_registry(run: &Run<'_>, table: &toml::Table, home: &Path) -> Option<String> {
+fn project_registry(
+    run: &Run<'_>,
+    table: &toml::Table,
+    home: &Path,
+    project: &Path,
+) -> Option<String> {
     let env = |name| variable(table, name);
-    // npm reads the one of the repository for a package below its top; the user's own comes on its own
-    let above = Path::new(env(PROJECT)?).ancestors();
-    let above = above.take_while(|folder| *folder != home);
-    let mut project: Vec<_> = above
-        .filter_map(|folder| read_small(&folder.join(NPMRC)).ok())
-        .collect();
-    project.reverse();
-    let project = project.join("\n");
+    let project = read_small(&project.join(NPMRC)).ok()?;
     let user = env("npm_config_userconfig").map_or_else(
         || env("HOME").map_or(home, Path::new).join(NPMRC),
         PathBuf::from,
@@ -551,33 +578,53 @@ mod tests {
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }
 
-    /// npm reads the `.npmrc` at the top of a repository for a package below it, and Box leaves the one in the
-    /// home to the check of the user's own.
+    /// npm uses the package and the `.npmrc` of the nearest folder with a package, and of its workspace root, and
+    /// of no other folder above the project.
     #[test]
-    fn an_npmrc_above_the_project_counts_up_to_the_home() {
+    fn a_package_or_npmrc_above_the_project_counts_where_npm_reads_it() {
+        const REGISTRY: Option<&str> = Some("sets `@acme:registry`");
+        const LOCAL: Option<&str> = Some("has a local package of that name");
         let home = tempfile::tempdir().expect("a home");
         let home = canonical(home.path()).expect("a real path");
-        let project = home.join("repository/packages/app");
-        std::fs::create_dir_all(&project).expect("a package of a repository");
-        let table = toml::toml! {
-            command = ["npx", "-y", "@acme/server"]
-            env = { KEY = "k" }
-        };
-        let reason = |file: &str| {
-            let file = home.join(file);
+        for made in ["node_modules", "notes", "shop/docs", "shop/packages/app"] {
+            std::fs::create_dir_all(home.join(made)).expect("a folder");
+        }
+        std::fs::write(home.join("shop/packages/app/package.json"), "{}").expect("a package");
+        let (app, workspaces) = ("shop/packages/app", r#"{"workspaces": ["packages/*"]}"#);
+        for (project, top, npmrc, expected) in [
+            (app, workspaces, "shop", REGISTRY),
+            (app, "{}", "shop", None),
+            (app, workspaces, "shop/packages", None),
+            ("shop/docs", "{}", "shop", REGISTRY),
+            // the user's own, which has a check of its own
+            ("notes", "{}", "", None),
+            (app, r#"{"name": "@acme/server"}"#, "shop/docs", None),
+            (
+                app,
+                r#"{"name": "@acme/server", "workspaces": []}"#,
+                "shop/docs",
+                LOCAL,
+            ),
+        ] {
+            std::fs::write(home.join("shop/package.json"), top).expect("the top");
+            let npmrc = home.join(npmrc).join(NPMRC);
             let line = "@acme:registry=https://npm.example.com/\n";
-            std::fs::write(&file, line).expect("npm's settings");
-            let mut table = table.clone();
-            let path = project.display().to_string();
+            std::fs::write(&npmrc, line).expect("npm's settings");
+            let mut table = toml::toml! {
+                command = ["npx", "-y", "@acme/server"]
+                env = { KEY = "k" }
+            };
+            let path = home.join(project).display().to_string();
             let env = table["env"].as_table_mut().expect("the variables");
             env.insert(PROJECT.into(), path.into());
             let reason = unclear_package(&table, &home);
-            std::fs::remove_file(&file).expect("no settings");
-            reason
-        };
-        let named = reason("repository/.npmrc").expect("a reason");
-        assert!(named.contains("sets `@acme:registry`"), "{named}");
-        assert_eq!(reason(".npmrc"), None);
+            std::fs::remove_file(&npmrc).expect("no settings");
+            let holds = match (&reason, expected) {
+                (Some(reason), Some(expected)) => reason.contains(expected),
+                (reason, expected) => reason.is_none() && expected.is_none(),
+            };
+            assert!(holds, "{project} below {top}, {npmrc:?}: {reason:?}");
+        }
     }
 
     #[test]

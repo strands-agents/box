@@ -8322,7 +8322,9 @@ mod tests {
         let mut host = Host::new();
         host.npx();
         host.project = crate::profile::ProjectAccess::Write;
-        // a folder above the project, such as the top of its repository
+        // the root of its workspaces
+        let root = r#"{"workspaces": ["project"]}"#;
+        std::fs::write(host.home().join("package.json"), root).expect("the root");
         let above = host.home().join("node_modules");
         for made in [".bin", "above-listed", "own", "listed"] {
             std::fs::create_dir_all(above.join(made)).expect("the packages above");
