@@ -32,7 +32,7 @@ pub use effect::{
     McpListReply, McpSource, ReplyObserver,
 };
 pub(crate) use error::PROXY_FAILURE_VALUE;
-pub use error::{PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
+pub use error::{FailureCategory, PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
 pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
     mcp_denial_response, refuse_duplicate_mcp_keys,

@@ -379,7 +379,9 @@ command = [
 ```
 
 The first element of a `command` is the program, and it takes no `when`. Use an input such as
-`${{ inputs.team.program }}` to choose the program. A route's `secret` and `credential` take no `when` either. A
+`${{ inputs.team.program }}` to choose the program. A route's `secret` and `credential` take no `when` either, and
+neither does a pack's whole `[egress]` or `[telemetry]`: a pack puts it on one route or one target. A
+pack also names no route or target `value`, because `box` reads that name beside a `when` as the table's value. A
 placeholder in `when` that gives anything other than `true` or `false` is an error.
 
 `box` applies `when` after the merge, so a table that drops out takes with it what every pack and

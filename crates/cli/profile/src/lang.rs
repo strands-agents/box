@@ -970,6 +970,38 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuse a `when` or a `value` on a pack's whole `[egress]` or `[telemetry]`, because the checks of
+/// who owns a route or a key read one pack at a time, and it applies after the merge.
+fn check_pack_conditions(table: &toml::Table) -> Result<(), Refusal> {
+    for section in ["egress", "telemetry"] {
+        let Some(entries) = table.get(section) else {
+            continue;
+        };
+        for (key, reason) in [
+            (
+                "when",
+                format!(
+                    "a pack's `[{section}]` takes no `when`, because it would apply to what the \
+                     profile and other packs declare there too; put `when` on one \
+                     `[{section}.<name>]`"
+                ),
+            ),
+            (
+                "value",
+                format!(
+                    "a pack declares no `[{section}.value]`, because beside a `when` on \
+                     `[{section}]` that name is the value of the whole table; use another name"
+                ),
+            ),
+        ] {
+            if entries.get(key).is_some() {
+                return Err(Refusal::at(reason, &[section, key]));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
@@ -1298,6 +1330,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
+        check_pack_conditions(&layer.table)?;
     }
     if let Some(key) = refused.iter().find(|key| layer.table.contains_key(**key)) {
         let reason = if layer.shared {
@@ -1895,18 +1928,25 @@ fn lift_tool_pack(layer: &mut Layer) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `value` is exactly `{ value, when }`, which `Resolver::walk` unwraps.
+fn is_conditional(value: &toml::Value) -> bool {
+    value.as_table().is_some_and(|table| {
+        table.len() == 2 && table.contains_key("when") && table.contains_key("value")
+    })
+}
+
 /// `value`, or its `value` when it is written as `{ value, when }`.
 pub(crate) fn unwrapped(value: &toml::Value) -> &toml::Value {
-    match value.get("when").and(value.get("value")) {
-        Some(inner) => inner,
-        None => value,
+    if is_conditional(value) {
+        return &value["value"];
     }
+    value
 }
 
 /// `value`, or its `value` when it is written as `{ value, when }`.
 fn unwrapped_mut(value: &mut toml::Value) -> &mut toml::Value {
-    if value.get("when").is_some() && value.get("value").is_some() {
-        return value.get_mut("value").expect("a value");
+    if is_conditional(value) {
+        return &mut value["value"];
     }
     value
 }
@@ -2969,15 +3009,10 @@ fn check_native_policy_in_pack(table: &toml::Table) -> Result<(), Refusal> {
     // Follow the one-level `{ when, value }` shape that `Resolver::walk` unwraps at each
     // collection or process boundary. Keep `value` in the source path for the refusal.
     fn conditional<'a>(value: &'a toml::Value, path: &mut Vec<&str>) -> &'a toml::Value {
-        if let Some(table) = value.as_table()
-            && table.len() == 2
-            && table.contains_key("when")
-            && let Some(inner) = table.get("value")
-        {
+        if is_conditional(value) {
             path.push("value");
-            return inner;
         }
-        value
+        unwrapped(value)
     }
     let process_refusal = |process: &toml::Value, mut path: Vec<&str>| {
         conditional(process, &mut path)
@@ -3440,48 +3475,34 @@ fn refuse_route_merge(
     pack: &str,
     table: &toml::Table,
 ) -> Result<(), String> {
-    let Some(toml::Value::Table(egress)) = table.get("egress").map(unwrapped) else {
-        return Ok(());
-    };
-    for (name, route) in egress {
-        if let Some(first) = owners.routes.get(name) {
+    let routes = table.get("egress").and_then(toml::Value::as_table);
+    for name in routes.into_iter().flat_map(toml::Table::keys) {
+        if let Some(first) = owners.routes.insert(name.clone(), pack.to_string()) {
             return Err(format!(
                 "`[egress.{name}]` is declared by both {first} and {pack}, and two packs cannot \
                  declare one route"
             ));
         }
-        owners.routes.insert(name.clone(), pack.to_string());
-        let route_table = unwrapped(route);
-        let credentials = route_table.get("secret").into_iter().chain(
-            route_table
-                .get("credential")
-                .map(unwrapped)
-                .and_then(toml::Value::as_table)
-                .into_iter()
-                .flat_map(toml::Table::values),
-        );
-        let variables = credentials.filter_map(|credential| {
-            unwrapped(credential)
-                .get("ref")
-                .map(unwrapped)
-                .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
-        });
-        for variable in variables {
-            match owners.variables.get(variable) {
-                Some((first, route)) if first != pack => {
-                    return Err(format!(
-                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
-                     in {first} reads, and two packs cannot read one key"
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    owners
-                        .variables
-                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
-                }
-            }
+    }
+    for (at, _, reference) in plugin::references(table) {
+        let Some(variable) = reference.strip_prefix("env://") else {
+            continue;
+        };
+        let [section, name, ..] = at.as_slice() else {
+            continue;
+        };
+        if section != "egress" {
+            continue;
+        }
+        let (first, route) = owners
+            .variables
+            .entry(variable.to_string())
+            .or_insert_with(|| (pack.to_string(), name.clone()));
+        if first != pack {
+            return Err(format!(
+                "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+                 in {first} reads, and two packs cannot read one key"
+            ));
         }
     }
     Ok(())
@@ -8789,6 +8810,48 @@ mod tests {
         );
     }
 
+    /// A condition on a whole table applies after the merge, so one pack could hide its routes and
+    /// references, or another pack's, from the checks of each pack.
+    #[test]
+    fn a_pack_puts_no_condition_on_its_whole_egress_or_telemetry() {
+        let shelf = Shelf::new();
+        for (section, key, body) in [
+            ("egress", "when", "when = \"macos\""),
+            (
+                "egress",
+                "value",
+                "value.model.destinations = [\"a.example.com\"]",
+            ),
+            ("telemetry", "when", "when = \"macos\""),
+            (
+                "telemetry",
+                "value",
+                "value.collector.secret.ref = \"env://KEY\"",
+            ),
+        ] {
+            shelf.share("p", &format!("[{section}]\n{body}"));
+            let refused = reason(shelf.chain("packs = [\"@box/p\"]").expect_err(key));
+            let names = match key {
+                "when" => format!("a pack's `[{section}]` takes no `when`,"),
+                _ => format!("a pack declares no `[{section}.value]`,"),
+            };
+            assert!(refused.starts_with(&names), "{refused}");
+        }
+    }
+
+    /// The resolver unwraps `{ value, when }` only when it holds nothing else, so a tool that is
+    /// named `value` hides no other tool from a check.
+    #[test]
+    fn a_tool_named_value_beside_a_when_hides_no_other_tool() {
+        let table = toml::from_str(
+            "[tool]\nwhen = \"macos\"\n[tool.value]\ncommand = [\"a\"]\n\
+             [tool.b]\ncommand = [{ value = \"b\", when = \"macos\" }]",
+        )
+        .expect("TOML");
+        let refused = check_programs(&table).expect_err("a `when` on the program of `b`");
+        assert!(refused.contains("[tool.b] command"), "{refused}");
+    }
+
     #[test]
     fn two_packs_cannot_read_one_key() {
         let shelf = Shelf::new();
@@ -8824,6 +8887,12 @@ mod tests {
                 "wrapped-ref",
                 "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
                  secret.ref = { value = \"env://KEY\", when = \"linux\" }",
+            ),
+            (
+                "backend",
+                "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
+                 [[egress.collector.backends]]\nurl = \"https://collector.example.com\"\n\
+                 auth.ref = \"env://KEY\"",
             ),
         ] {
             shelf.share(pack, collector);

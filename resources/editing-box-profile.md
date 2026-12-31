@@ -442,7 +442,8 @@ extends both instead.
 
 Conditions apply after merging. A false `when` on a table removes everything merged into that
 table, including another file's additions. Put conditions on the narrowest entry or value that
-should change.
+should change. A pack cannot put `when` on its whole `[egress]` or
+`[telemetry]`, or name a route or a target `value`.
 
 ## Experimental native filesystem policy
 

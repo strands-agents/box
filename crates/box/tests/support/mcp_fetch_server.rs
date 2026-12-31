@@ -326,10 +326,10 @@ fn fetch_direct(target: &str) -> Result<String, String> {
 
 /// Route the GET through an HTTP proxy: connect to the proxy from `$HTTPS_PROXY` and send an
 /// absolute-URI request line (`GET http://host:port/path HTTP/1.1`), the form a forward proxy
-/// expects. On a 2xx, return the body. On any other status, return the proxy/gateway's full raw
-/// response as the failure reason — so a gateway policy refusal (`403 Forbidden`, the
-/// `x-strands-box-egress: refused` marker, the named target) survives into the tool result for a
-/// test to judge.
+/// expects. On a 2xx, return the body, read through its chunk framing when it has one. On any
+/// other status, return the proxy/gateway's full raw response as the failure reason — so a gateway
+/// policy refusal (`403 Forbidden`, the `x-strands-box-egress: refused` marker, the named target)
+/// survives into the tool result for a test to judge.
 fn fetch_via_proxy(proxy: &str, target: &str) -> Result<String, String> {
     let (proxy_authority, proxy_authorization) = gateway_client::gateway_of(proxy);
     let (authority, path) = split_target(target);
@@ -358,15 +358,43 @@ fn fetch_via_proxy(proxy: &str, target: &str) -> Result<String, String> {
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
     if (200..300).contains(&status) {
-        let body = raw
-            .split_once("\r\n\r\n")
-            .map(|(_, body)| body)
-            .unwrap_or(&raw);
-        Ok(body.trim().to_string())
+        Ok(body_of(&raw).trim().to_string())
     } else {
         // Carry the whole response so the gateway's refusal shape is visible to the caller.
         Err(raw.trim().to_string())
     }
+}
+
+/// The body of the raw HTTP/1.1 response `raw`: what follows the head, with the chunks joined when
+/// the head says `Transfer-Encoding: chunked`. The gateway sends a body it reads on the way through
+/// in that form, so a client that asks in HTTP/1.1 has to read it.
+fn body_of(raw: &str) -> String {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return raw.to_string();
+    };
+    let chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    if !chunked {
+        return body.to_string();
+    }
+    let mut joined = String::new();
+    let mut rest = body;
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let size = size.split(';').next().unwrap_or_default().trim();
+        match usize::from_str_radix(size, 16) {
+            Ok(size) if size > 0 && after.is_char_boundary(size) => {
+                joined.push_str(&after[..size]);
+                rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+            }
+            // The last chunk, or a body that ended early: keep what arrived.
+            _ => break,
+        }
+    }
+    joined
 }
 
 /// Read a connection to EOF and return the body (everything after the header terminator).

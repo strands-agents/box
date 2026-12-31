@@ -282,10 +282,9 @@ the operator types. When policy goes off only after the view closed, the line co
 screen. It comes again after a pause. A view that fails turns policy on again, because only the view can.
 
 Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
-`box`, up to its end or to a second in which no byte comes. The agent gets it, also while the view is open
-when the agent asked for anything in the last five seconds. The Escape key and a capital P typed fast send
-the start of a string too. Without a question of the agent, 50 ms without a byte end such a string, and
-the open view keeps it from the agent.
+`box`, up to its end or to a second in which no byte comes (`answers::WAIT`). The agent gets it, also while
+the view is open. The Escape key and a capital P typed fast send the start of a string too, and then the
+next keys go to the agent until a second without one.
 
 `box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
 left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
@@ -293,32 +292,46 @@ each new key, answer, and paste as a whole until the agent has read some, and sa
 bracketed paste is never cut: one that starts below the limit arrives whole, however large it is.
 
 At the end of a run and at a pause, the terminal can still owe the agent an answer, such as where the cursor
-is, and the shell would take it for typed text. When the agent asked anything in the last second that `box`
-read the terminal, `box` asks where the cursor is too, in four random places, and reads up to that answer.
-A terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
-the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
-nothing more, and what the user typed is for the shell.
-
-`box` stops the questions whose answer is text that the agent chose, because at the prompt that text could
-be a command. It writes CAN, which makes a terminal drop the sequence, in place of the character that
-completes one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of
-xterm's font (`OSC 50 ; ?`). It stops text for the user's function keys (DECUDK) in the same way.
-
-A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
-(`OutputState::process`). It gets only whole characters of UTF-8. It gets no control character inside a
-sequence, because some terminals skip one there and others end the sequence. A sequence that `box` can't
-read ends with CAN too: a number that is too large, more than 256 characters, a letter that is not ASCII.
-The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences that turn them on are stopped.
-The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
-can still spell a path: the clipboard, where the terminal lets a program read it
-([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
+is, and the shell would take it for typed text. So `box` asks where the cursor is each time, in four random
+places, and reads up to that answer (`answers::read_owed`). A terminal answers in order, so each older
+answer has come by then, and the agent can't ask a question with the same answer. What the user typed before
+it goes as well. `box` doesn't look for questions in the agent's output to skip this: each terminal answers
+some that the others don't.
 
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
 this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
 starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
-the prompt: from a terminal slower than that, from an agent that asked more than the terminal answers in
-that time, and an answer that takes more than a second when the run ends or pauses meanwhile, because the
-question no longer counts then.
+the prompt: from a terminal slower than that, and from an agent that asked more than the terminal answers in
+that time.
+
+So `box` also stops the questions whose answer is text that the agent chose, because at the prompt that text
+could be a command. It writes CAN in place of the character that completes one:
+
+- The reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), of xterm's font
+  (`OSC 50 ; ?`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
+- An image that the agent names by its file or its shared memory, because WezTerm repeats a name that it
+  can't open. An image that the agent sends itself passes.
+- A device control string that is not an image, or a question for a setting or a capability. This stops text
+  for the user's function keys, and the modes in which iTerm2 types for the program. Some terminals repeat a
+  setting that they don't know, so one longer than two characters is stopped too.
+
+tmux's passthrough is such a string. What is inside goes to the terminal around tmux, which `box` can't ask
+where the cursor is, and tmux reads it in its own way. Its own setting for it, `allow-passthrough`, is off
+unless the user turns it on.
+
+A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
+(`OutputState::process`). It gets only whole characters of UTF-8. A control character passes inside an
+image or another string that no terminal answers, and in no other sequence, because some terminals skip one
+there and others end the sequence. Where the number in a question is too large, or a control sequence is
+longer than 256 characters or has a letter that is not ASCII, `box` can't read it, and it ends with CAN too.
+Where the agent leaves a string without ending it, `box` ends it, because Kitty reads on past a CAN and past
+the start of another sequence. The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences
+that turn them on are stopped.
+
+The other answers are numbers, names that the terminal knows, Base64, or the letters and digits that name a
+notification of Kitty, and pass. One of those can still spell a path: the clipboard, where the terminal lets
+a program read it
+([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
 
 Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
 agent asks for itself, and `box` takes the key instead. It stops the process group that leads the agent's
@@ -488,9 +501,9 @@ work in this order:
    the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server that a
-   package, a program, or the `.npmrc` of the project makes unclear is not imported either
-   ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
+   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server is not imported
+   either when `box` doesn't know a word of its command, or when a package, a program, or the `.npmrc` of
+   the project makes it unclear ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
@@ -543,8 +556,9 @@ work in this order:
    | `PATH` | Skips the server. | The server and its helpers use the operator's `PATH`; a server-specific value can select different programs. |
    | `~` or `~/` at the start of an `env` value that `references` fills in | Starts the value with the operator's home. A value copied as written keeps its `~`. | Claude Code's rules fill it in. |
    | A relative `HOME` or `TMPDIR` | Skips the server. A full path is copied wherever it points. | Box Core refuses a relative one. A full path is the operator's choice. |
-   | Any other `env` value, after `box` fills it in, with a path in it. `box` splits the value at `:`, `;`, `,`, `=`, `@`, a quote, and white space. It also reads the value whole, and each part between `:` or `;` whole, so that a folder name with a space stays one path. A part is a path when it starts with `/`, `./`, `../`, or `~/`, or is `~`. | Skips the server (`mcp::writable_path`) when a part starts with `./`, `../`, or `~/`, or when a part is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `Refusals::inside` answers that from the roots that refuse the server's program and each `PATH` directory. A `~/` that `box` did not fill in reaches the server as written, and a program reads it as a path that is not a full path. A full path anywhere else is copied, and so is a folder that holds one of those places, such as the operator's home. | A program loads code from the files and folders that its variables name, and a path that is not a full path starts from the workspace, where each server starts. The check reads where a value points, so it needs no list of names, and a URL such as `file://` is read by its path. |
+   | Any other `env` value, after `box` fills it in, with a path in it. `box` splits the value at `:`, `;`, `,`, `=`, `@`, a quote, and white space. It also reads the value whole, and each part between `:` or `;` whole, so that a folder name with a space stays one path. A part is a path when it starts with `/`, `./`, `../`, or `~/`, or is `~`. | Skips the server (`mcp::writable_path`) when a part starts with `./`, `../`, or `~/`, or when a part is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `Refusals::inside` answers that from the roots that refuse the server's program and each `PATH` directory. A `~/` that `box` did not fill in reaches the server as written, and a program reads it as a path that is not a full path. A full path anywhere else is copied, and so is a folder that holds one of those places, such as the operator's home. | A program loads code from the files and folders that its variables name, and a path that is not a full path starts from the workspace, where each server starts. The check reads where a value points, so it needs no list of names, except for the `uv` variables of the next row. A `file:` URL, in either case, is read by its path too (`mcp::file_url_paths`): the text after the host, if it names one, with each `%XX` read as its byte, because a program reads `file://localhost/...` and a letter written as `%XX` as the same file. The path is read whole and to each place where the URL can end: white space, `,`, `;`, a quote, `?`, and `#`. Each full path is also checked with `.` and `..` taken out as written (`mcp::without_dots`), because a URL and some programs, `uv` among them, read `/absent/../project` as `/project` though no folder `absent` exists. |
    | Any other `env` value that is a list of paths with `:` or `;` between them: each part is a path, `.`, `..`, or empty, or the name ends as the name of a path does, in either case ([the endings](../../cli/troubleshooting.md#an-mcp-server-has-no-automatic-declaration)). A value with `://`, a number, and `true`, `false`, `yes`, `no`, `on`, and `off` are no list. | Skips the server when a part is not a full path. Under a name with one of those endings, the reason says that `box` reads the value as a path by its name. | A plain word in a path list, such as `lib`, and an empty part both lead into the workspace. A plain word under any other name is copied, because `box` cannot tell a folder from a mode or a repository name. |
+   | A value of a variable that tells `uv` where to get a package or what to run it with (`mcp::PACKAGE_SOURCES`, [the names](../../cli/troubleshooting.md#an-mcp-server-has-no-automatic-declaration)), with white space or `,` between its parts. In `UV_INDEX` and `UV_DEFAULT_INDEX`, a part can open with the name of an index and `=` (`mcp::names_index`). | Skips the server (`mcp::relative_source`) when a part is neither a full path nor a URL that starts with `http://`, `https://`, or `file:/`, with the reason of a name that `box` reads as a path. `UV_CONFIG_FILE` and `UV_ENV_FILE` take a full path only (`mcp::FILE_SOURCES`). `UV_PYTHON` is one value, not a list, and takes a full path or one to three numbers of one or two digits with `.` between them (`mcp::names_version`). In the others, an empty part counts, so a space after a `,` skips the server. A part that passes is checked as in any other value. | `uv` takes a package from the folder, the index, or the settings file that these name, takes the versions to install from a file of overrides or constraints, sets the server's variables from an environment file, and runs the package with the Python it is given. A server starts in the workspace because it works on the project there, so `box` checks the value and leaves the folder as it is. `uv` reads a Python request that is not a version it knows, such as `venv`, `python`, `3x`, or `3.*`, as a folder of the workspace, and so it does with a number above 255, such as `3.256`, so only short numbers pass. It reads every other form, such as `wheels`, `x=/wheels` outside the two index variables, or `a://wheels`, as a path that starts in the workspace, where the server starts. It splits each variable at its own separator and trims nothing, so `box` splits at both and passes no empty part. A full path with a space or a `,` in it is skipped as well, except in `UV_PYTHON`. A URL and a full path that the box cannot write stay the operator's choice of an index. |
    | An `env` value that opens with `-` or `--` and a letter, after any white space | Checks each path in it as in any other value, but reads it as no list of paths. When it passes, copies it, and the report names the variable in a `did not check` line (`Servers::option_lines`). | The value holds options, such as `JDK_JAVA_OPTIONS` does, and `box` reads no option. An option can load code by a plain word, which `box` does not see as a path, and [limitations.md](../../cli/limitations.md#mcp-servers-in-the-box) names that gap. |
    | An argument that holds `${`, `{env:`, or the opening part of a form of `env-var-syntax`, with or without `references` (a form with no closing text, such as `$NAME`, only with `references` on `args`; the same rule applies to `command`) | Replaces the whole argument with `*` and sets `argument_wildcards = true`. It reads no host variable for that argument. | Core forwards the caller's argument unchanged, including literal variable text. |
    | A literal whole `*` beside a variable argument | Skips the server. | Core would interpret both as wildcards. With no variable arguments, the star stays literal and the flag is omitted. |
@@ -568,7 +582,8 @@ work in this order:
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
    (see [What Box Core receives](#what-box-core-receives)). Absolute executable paths also pass
    `mcp::stays`, which checks intermediate links against those writable roots.
-   `mcp::detect` does not check argument paths, and `compile::refuse_reach` treats the later
+   `mcp::detect` does not check argument paths, except for what `npx` runs (`npx::unclear_package`), and
+   `compile::refuse_reach` treats the later
    `command` elements of a detected server as arguments when no profile table extends it
    (`mcp::Detected::extended`). So a server with a
    project file in its arguments, such as

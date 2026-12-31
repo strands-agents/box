@@ -274,11 +274,14 @@ impl ProvideCredentials for Helper {
     }
 }
 
-/// The `PATH` of the full paths in `folders`.
+/// The `PATH` of the full paths in `folders`, or one that holds no program when there is none.
 ///
-/// The helper starts in `/`, where a relative entry would name another folder.
+/// A relative or an empty `PATH` would name the folder that the helper changes to.
 fn joined(folders: &[PathBuf]) -> OsString {
-    std::env::join_paths(folders.iter().filter(|folder| folder.is_absolute())).unwrap_or_default()
+    std::env::join_paths(folders.iter().filter(|folder| folder.is_absolute()))
+        .ok()
+        .filter(|folders| !folders.is_empty())
+        .unwrap_or_else(|| "/dev/null".into())
 }
 
 /// The credentials in the JSON object that a helper printed, whose keys match in any letter case.

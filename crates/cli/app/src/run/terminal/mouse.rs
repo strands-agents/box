@@ -24,6 +24,11 @@ impl Click {
         self.button == 0 && !self.release
     }
 
+    /// Whether this can be the rest of the click before: a move with the left button down, or a release.
+    pub(super) fn continues(&self) -> bool {
+        self.release || self.button & !0x1c == 32
+    }
+
     pub(super) fn scroll(&self) -> Option<i32> {
         if self.release {
             return None;
