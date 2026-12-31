@@ -362,7 +362,7 @@ mod ending {
     #[cfg(test)]
     mod tests {
         use std::cell::Cell;
-        use std::process::{Child, Command};
+        use std::process::{Child, Command, Stdio};
         use std::rc::Rc;
 
         use super::*;
@@ -464,19 +464,35 @@ mod ending {
             assert!(ended.expect("nothing is of the run").is_empty());
         }
 
-        /// **A PID that passes to a program of the run after its first look is asked about again**, also
-        /// when the box had nothing to end until then.
+        /// **A PID that passes to a program of the run is asked about again**, also when the box had nothing to
+        /// end until then: after the box set it aside, and while the box still asks about the program before.
         #[test]
-        fn a_pid_that_passes_to_the_run_after_its_first_look_is_asked_again() {
-            let (program, passed_on) = outside();
-            let asked = Cell::new(false);
+        fn a_pid_that_passes_to_the_run_is_asked_again() {
+            let mut program = Command::new("/bin/bash")
+                .args(["-c", "read line; exec /bin/sleep 20"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("a shell");
+            let (waits, passed_on) = (Cell::new(program.stdin.take()), program.id());
+            let passed_on = passed_on as libc::pid_t;
+            let asked = Cell::new(0);
             let ended = answered_by(move |pid, name| {
                 if pid != passed_on {
-                    1
-                } else if asked.replace(true) {
-                    inside(name)
-                } else {
-                    0
+                    return 1;
+                }
+                asked.set(asked.get() + 1);
+                match asked.get() {
+                    1 => 0,
+                    2 => {
+                        // An exec stands in for the next program with this PID.
+                        let before = identity(pid);
+                        drop(waits.take());
+                        while identity(pid) == before {
+                            std::thread::yield_now();
+                        }
+                        0
+                    }
+                    _ => inside(name),
                 }
             })
             .end(Duration::from_secs(2));
