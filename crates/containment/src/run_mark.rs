@@ -38,9 +38,9 @@ mod ending {
     /// `PROC_PIDUNIQIDENTIFIERINFO`: the flavor that answers an [`Identity`].
     const IDENTITY: c_int = 17;
 
-    /// How many looks in a row find nothing before the run's processes count as ended: a process
+    /// How many passes in a row find nothing before the run's processes count as ended: a process
     /// that forks and exits in a loop moves to a new PID between a listing and its check.
-    const QUIET_LOOKS: u32 = 8;
+    const QUIET_PASSES: u32 = 8;
 
     /// How long the processes that the box killed itself may take to go; only a run that leaves a program
     /// behind waits this long.
@@ -178,7 +178,7 @@ mod ending {
             let mut names = BTreeMap::new();
             let started = Instant::now();
             let mut quiet = 0;
-            while quiet < QUIET_LOOKS {
+            while quiet < QUIET_PASSES {
                 // Only a process that stays outlived its run.
                 let settled = started.elapsed() >= SETTLE;
                 let mut left = Vec::new();

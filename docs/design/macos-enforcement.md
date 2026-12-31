@@ -160,12 +160,14 @@ one from outside. So Box asks for the `-not` name once more after the mark, and 
 it up by then. The process's version number doesn't show the change in time: macOS changes the sandbox
 first and the version after.
 
-A PID can also pass to another program. So Box sends the signal with `proc_signal_with_audittoken`, which
-names a process by its PID and its version, and the kernel sends nothing when either one is out of date.
-Box then asks again at its next look. A program can fork while Box looks, so Box
-looks again until eight looks in a row find nothing. When Box had to end a program this way, it
-names the program in `B1009`. When processes remain after about two seconds, the run ends with
-`B1010`, which names them and their PIDs.
+A PID can also pass to another program. So Box sends the signal with `proc_signal_with_audittoken`,
+which names a process by its PID and its version, and the kernel sends nothing when either one is out
+of date. Box then asks again at its next look. A program can fork while Box looks, so Box looks again
+until eight looks in a row find nothing. A look passes over each PID that an earlier one found to be
+another program's, and Box forgets those once, at the first look that finds nothing. So it can still
+miss a program that forks without a pause and gets such a PID after that. When Box had to end a program
+this way, it names the program in `B1009`. When processes remain after about two seconds, the run ends
+with `B1010`, which names them and their PIDs.
 
 `policy generate-schema` draws a mark for the sandboxes of its MCP servers, and ends what they left
 behind in the same way, after the last server stops.

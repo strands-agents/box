@@ -104,9 +104,10 @@ Box does not provide the following protections:
 - On macOS, a program that left its process group keeps running when a signal that Box doesn't
   handle, such as `SIGKILL`, ends `strands-box run` itself. A `SIGINT`, `SIGTERM`, `SIGHUP`, or
   `SIGQUIT` can leave one only when the start of a tool or an MCP server was under way as Box began to
-  end the run's programs, and takes more than two seconds. Any signal that ends
-  `policy generate-schema` can leave one that an MCP server started. The program keeps its sandbox and
-  the sandbox's grants until it exits.
+  end the run's programs, and takes more than two seconds. Unless the agent has a terminal of its own, as
+  when the `box` CLI runs at a terminal, a second such signal can also end Box before it has named a
+  program that it could not end (`B1010`). Any signal that ends `policy generate-schema` can leave one that
+  an MCP server started. The program keeps its sandbox and the sandbox's grants until it exits.
   See [how a run ends every program it
   started](macos-enforcement.md#how-a-run-ends-every-program-it-started).
 - The hosting platform must isolate tenants on a shared machine. See [non-goals](tenets.md#non-goals).
