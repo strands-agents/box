@@ -558,12 +558,6 @@ global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
 [Destinations](#destinations) explains. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
-The gateway signs no `TRACE` or `TRACK` request, in any letter case, and refuses one to the
-destinations with `blocked by egress control`. A server answers such a request with a copy of the
-request, and that copy would hold the signature. This applies to a [backend](#backends) signed with
-`aws://` too. A `TRACE` to a route that only attaches a token is sent as any other request, and
-the response is scanned for the token.
-
 The gateway replaces the credentials it signed a request with, wherever they appear in the response,
 with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
 the headers and the body. In an error response, status 400 or above, it also replaces their
@@ -950,7 +944,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard, and a `TRACE` or `TRACK` request to a signed route or to a backend signed with `aws://`. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A path that servers split in more than one way, such as one with `//`, `%2F`, or `;`, requires a path-dependent policy or credential decision. See [URL path rules](policy.md#forbid-one-url-path-on-a-host). A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |

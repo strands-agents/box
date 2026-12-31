@@ -439,10 +439,6 @@ region from the host, for example `bedrock` and `us-west-2` from
 gets placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` values, so an AWS SDK builds its
 request, and the gateway replaces the signature.
 
-The gateway signs no `TRACE` or `TRACK` request, in any letter case, and refuses one on a signed
-route. The reply to a `TRACE` repeats the request, so it would return the signature. The same
-holds for a backend whose `auth` is `aws://`.
-
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
 ambient env keys or instance metadata unless the profile, or a source profile of its role, names
 the environment, the container endpoint or instance metadata as its `credential_source`, and a
