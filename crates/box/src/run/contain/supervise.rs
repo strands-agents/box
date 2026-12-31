@@ -810,18 +810,15 @@ impl Contained {
             Some(terminal) => terminal.restore(),
             None => Ok(()),
         };
-        // Before a second signal can end the box, because on macOS nothing else ends these programs.
-        #[cfg(target_os = "macos")]
-        let outlived = self.hosted.end_programs();
-        let _shutdown_signals = self.signals.arm_shutdown();
-        // Every process of the workload is gone, and Core's shutdown messages come after its output.
+        let mut _shutdown_signals = None;
         #[cfg(unix)]
-        let mut lost = self.copies.finish();
-        #[cfg(target_os = "macos")]
-        let programs_result = outlived.map(crate::run::hosted::Outlived::report);
-        let shutdown_result = self.hosted.shutdown();
-        #[cfg(target_os = "macos")]
-        let shutdown_result = crate::run::hosted::with_shutdown(programs_result, shutdown_result);
+        let mut lost = Vec::new();
+        let shutdown_result = self.hosted.shutdown(|| {
+            _shutdown_signals = Some(self.signals.arm_shutdown());
+            // Every process of the workload is gone, and Core's shutdown messages come after its output.
+            #[cfg(unix)]
+            lost.extend(self.copies.finish());
+        });
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
         let diagnostics_result = match self.diagnostics.as_mut() {

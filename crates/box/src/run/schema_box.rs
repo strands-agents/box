@@ -24,7 +24,7 @@ use crate::run::commands::{ConfiguredCommands, leave_out_absent};
 use crate::run::contain::boundary::{ApprovedReach, EgressMode, GuardedBoxState};
 use crate::run::hosted::{Attachment, McpLeafLauncher};
 #[cfg(target_os = "macos")]
-use crate::run::hosted::{OUTLIVED_LIMIT, end_outlived};
+use crate::run::hosted::{END_LIMIT, end_outlived};
 
 /// A box with no agent, no policy engine, and no gateway, whose folder goes away with it.
 pub(crate) struct SchemaBox {
@@ -106,7 +106,7 @@ impl SchemaBox {
     /// Linux it ended with its server.
     pub(crate) fn end_programs(self) -> Result<(), BoxError> {
         #[cfg(target_os = "macos")]
-        end_outlived(self.launcher.attachment.run_mark, OUTLIVED_LIMIT)?.report();
+        end_outlived(self.launcher.attachment.run_mark, END_LIMIT, || {})?;
         Ok(())
     }
 }

@@ -727,9 +727,9 @@ pub(crate) struct HostedBox {
     #[cfg(test)]
     history_test_failure: Option<(bool, &'static str)>,
 
-    /// How long the end of the run looks for its processes when they keep starting new ones.
+    /// How long the broker, and then the run's programs, may each take to end.
     #[cfg(target_os = "macos")]
-    outlived_limit: std::time::Duration,
+    end_limit: std::time::Duration,
 
     /// This box's collector. Dropped after the gateway, and the drain that precedes teardown is
     /// what exports; a verdict taken after it reaches no target.
@@ -1193,7 +1193,7 @@ impl HostedBox {
             #[cfg(test)]
             history_test_failure: None,
             #[cfg(target_os = "macos")]
-            outlived_limit: OUTLIVED_LIMIT,
+            end_limit: END_LIMIT,
             _collector: collector,
             attachment,
             approved,
@@ -1232,51 +1232,42 @@ impl HostedBox {
         &self.approved
     }
 
-    /// End every program of this run within a bound, so that the caller can hold back a signal that
-    /// would end the box first; [`shutdown`](Self::shutdown) does the rest.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn end_programs(&mut self) -> Result<Outlived, BoxError> {
-        /// How long the broker has; its MCP servers get one second.
-        const BROKER_STOP: std::time::Duration = std::time::Duration::from_secs(2);
-
-        if let Some(discovery) = &self.discovery {
-            discovery.close();
+    /// End every program of this run, and call `ended` when a signal may end the box again.
+    fn end_programs(&mut self, ended: impl FnOnce()) -> Result<(), BoxError> {
+        // On Linux they end with their process namespaces.
+        #[cfg(target_os = "macos")]
+        if let Some(broker) = &mut self.broker {
+            let (mark, limit) = (self.attachment.run_mark, self.end_limit);
+            // The broker starts every tool and MCP server, and ends each with a grace of its own. One that
+            // still runs a script at the limit starts nothing after this.
+            if let Some(discovery) = &self.discovery {
+                discovery.close();
+            }
+            let stopped = broker.stop_within(limit);
+            let first = end_outlived(mark, limit, ended);
+            if stopped {
+                return first;
+            }
+            drop(self.broker.take());
+            drop(self.discovery.take());
+            return with_shutdown(first, end_outlived(mark, limit, || {}));
         }
-        // The broker starts every tool and MCP server, and ends each with a grace of its own. One that
-        // still runs a script at the limit stays, but starts nothing after the close above; `shutdown`
-        // waits for it and looks again.
-        if self
-            .broker
-            .as_mut()
-            .is_some_and(|broker| broker.stop_within(BROKER_STOP))
-        {
-            self.broker = None;
-        }
-        end_outlived(self.attachment.run_mark, self.outlived_limit)
+        ended();
+        Ok(())
     }
 
-    /// Stop every event producer before the final history flush.
-    pub(crate) fn shutdown(&mut self) -> Result<(), BoxError> {
+    /// End the run's programs, call `programs_ended`, before which a signal must not end the box, and stop
+    /// every event producer before the final history flush.
+    pub(crate) fn shutdown(&mut self, programs_ended: impl FnOnce()) -> Result<(), BoxError> {
+        let programs = self.end_programs(programs_ended);
         *RUNNING_POLICY
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
         if let Some(discovery) = &self.discovery {
             discovery.close();
         }
-        #[cfg(target_os = "macos")]
-        let served = self.broker.is_some();
         drop(self.broker.take());
         drop(self.discovery.take());
-        // The agent's group ended before this, and each tool and MCP server with the broker and the
-        // registry; before the gateway stops, because that waits for the requests still open.
-        #[cfg(target_os = "macos")]
-        let outlived = if served {
-            end_outlived(self.attachment.run_mark, self.outlived_limit).map(Outlived::report)
-        } else {
-            Ok(())
-        };
-        #[cfg(not(target_os = "macos"))]
-        let outlived = Ok(());
         let native = self.stop_native();
         drop(self._proxy.take());
         let history = match self._history_flusher.take() {
@@ -1300,7 +1291,7 @@ impl HostedBox {
                 None => Ok(()),
             },
         );
-        with_shutdown(outlived, with_shutdown(native, history))
+        with_shutdown(programs, with_shutdown(native, history))
     }
 
     /// `launched`, for the moment that the agent runs as process `agent`, after a check that the box finds
@@ -1368,34 +1359,25 @@ impl HostedBox {
     }
 }
 
-/// How long [`end_outlived`] has for the programs of one box.
+/// How long the programs of one box may take to end.
 #[cfg(target_os = "macos")]
-pub(crate) const OUTLIVED_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const END_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// End each program whose sandbox carries `mark`, once the process groups of its box are gone.
+/// End each program whose sandbox carries `mark`, once the process groups of its box are gone, call `ended`,
+/// and name the programs to the operator, which can wait for as long as nobody reads stderr.
 #[cfg(target_os = "macos")]
 pub(crate) fn end_outlived(
     mark: containment::RunMark,
     limit: std::time::Duration,
-) -> Result<Outlived, BoxError> {
-    mark.end_processes(limit)
-        .map(Outlived)
-        .map_err(|source| crate::error::SuperviseError::Outlived { source }.into())
-}
-
-/// How often each program name was among the programs that the end of a run had to end.
-#[cfg(target_os = "macos")]
-#[must_use]
-pub(crate) struct Outlived(std::collections::BTreeMap<String, usize>);
-
-#[cfg(target_os = "macos")]
-impl Outlived {
-    /// Name the programs to the operator, which can wait for as long as nobody reads stderr.
-    pub(crate) fn report(self) {
-        if !self.0.is_empty() {
-            ::diagnostics::diag!(B1009, "{}", outlived_note(&self.0));
-        }
+    ended: impl FnOnce(),
+) -> Result<(), BoxError> {
+    let programs = mark.end_processes(limit);
+    ended();
+    let programs = programs.map_err(|source| crate::error::SuperviseError::Outlived { source })?;
+    if !programs.is_empty() {
+        ::diagnostics::diag!(B1009, "{}", outlived_note(&programs));
     }
+    Ok(())
 }
 
 /// The note for the programs in `ended`: how many of each name the box had to end.
@@ -1470,7 +1452,7 @@ fn program_finds_command(
 
 impl Drop for HostedBox {
     fn drop(&mut self) {
-        if let Err(error) = self.shutdown() {
+        if let Err(error) = self.shutdown(|| {}) {
             ::diagnostics::diag!(B1001, "shutdown failed: {error}");
         }
     }
@@ -2531,7 +2513,7 @@ when temporal {
             "the hosted engine is still shared"
         );
         hosted
-            .shutdown()
+            .shutdown(|| {})
             .expect("explicit hosted shutdown succeeds");
     }
 
@@ -2640,7 +2622,9 @@ when temporal {
                 .attempts,
             0
         );
-        hosted.shutdown().expect("explicit hosted shutdown flushes");
+        hosted
+            .shutdown(|| {})
+            .expect("explicit hosted shutdown flushes");
         assert!(
             !allows_write(&recover_copy("after.redb")),
             "shutdown must persist the read before engine Drop"
@@ -2654,7 +2638,7 @@ when temporal {
             1,
             "shutdown must release every producer and timer reference"
         );
-        hosted.shutdown().expect("shutdown is idempotent");
+        hosted.shutdown(|| {}).expect("shutdown is idempotent");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2745,10 +2729,10 @@ when temporal {
 
     /// A program outside every process group of the run, in a sandbox that carries the run's mark.
     #[cfg(target_os = "macos")]
-    fn program_of_the_run(hosted: &HostedBox) -> std::process::Child {
+    fn program_of_the_run(mark: containment::RunMark) -> std::process::Child {
         use std::io::BufRead as _;
 
-        let mark = serde_json::to_string(&hosted.attachment.run_mark).expect("the mark");
+        let mark = serde_json::to_string(&mark).expect("the mark");
         let [first, second]: [u64; 2] = serde_json::from_str(&mark).expect("its bits");
         let profile = format!(
             "(version 1)(allow default)(deny mach-lookup)\
@@ -2767,14 +2751,18 @@ when temporal {
         program
     }
 
-    /// **`shutdown` ends the programs itself while the broker still serves**, as after a start that
-    /// failed, or a broker that did not stop in time for `end_programs`.
+    /// **A broker that does not stop in time gets a second look after it**, which ends a program whose start
+    /// was still under way at the first one.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shutdown_with_a_live_broker_ends_the_programs_of_the_run() {
+    async fn a_program_that_starts_late_under_a_slow_broker_ends_with_the_run() {
         let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
-        let mut program = program_of_the_run(&hosted);
-        let shutdown = hosted.shutdown();
+        hosted.end_limit = std::time::Duration::ZERO;
+        let mark = hosted.attachment.run_mark;
+        let mut program = None;
+        // It fails, because the second look has no time either to see the program gone.
+        let _ = hosted.shutdown(|| program = Some(program_of_the_run(mark)));
+        let mut program = program.expect("the first look is over");
         // A killed child can be collected only a moment after it is gone, and this one sleeps for 20 s.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut ended = None;
@@ -2784,7 +2772,6 @@ when temporal {
         }
         let _ = program.kill();
         program.wait().expect("the program is collected");
-        shutdown.expect("the box shuts down");
         assert!(ended.is_some(), "the program outlived the shutdown");
     }
 
@@ -2818,8 +2805,14 @@ when temporal {
             })
         };
         start().await.expect("the script of a live run starts one");
-        hosted.end_programs().expect("the run ends").report();
-        assert!(start().await.is_err(), "a tool started after the run ended");
+        let mut late = None;
+        let shutdown = hosted.shutdown(|| {
+            let runtime = tokio::runtime::Handle::current();
+            late = Some(tokio::task::block_in_place(|| runtime.block_on(start())));
+        });
+        shutdown.expect("the run ends");
+        let late = late.expect("the programs ended");
+        assert!(late.is_err(), "a tool started after the run ended");
     }
 
     /// **A run that cannot end each program it started fails, although its agent succeeded**: with no
@@ -2832,8 +2825,8 @@ when temporal {
             r#"printf '%s' "$$" > "$1"; while [ ! -e "$1.finished" ]; do sleep 0.01; done; exit 0"#,
             1,
             |hosted| {
-                hosted.outlived_limit = std::time::Duration::ZERO;
-                left = Some(program_of_the_run(hosted));
+                hosted.end_limit = std::time::Duration::ZERO;
+                left = Some(program_of_the_run(hosted.attachment.run_mark));
             },
         )
         .await;
