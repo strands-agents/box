@@ -18,6 +18,7 @@ pub(super) fn named_files(line: &str, search_path: &[PathBuf]) -> Option<Vec<Pat
     let mut files = Vec::new();
     for name in names(line)? {
         if let Some(below) = name.strip_prefix("~/") {
+            let below = below.trim_start_matches('/');
             files.push(Path::new(&std::env::var_os("HOME")?).join(below));
         } else if name.contains('/') {
             files.push(Path::new("/").join(name));
@@ -117,12 +118,14 @@ fn words(line: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::test_env::{EnvRestore, lock_env};
 
     /// A line gives each file that one of its words names: by a full path, `~/`, from the folders of
     /// `PATH`, after an `=` or a `:`, and inside a quoted word. A line that is more than a program with its
     /// arguments gives none.
     #[test]
     fn a_line_gives_each_file_that_its_words_name() {
+        let _environment = lock_env();
         let folder = std::env::temp_dir().join(format!("box-helper-line-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("a folder of PATH");
         let found = folder.join("helper");
@@ -144,6 +147,7 @@ mod tests {
             (r"'/a'/\h\elper", vec!["/a/helper"]),
             (r#""/a/\"b\"" x"#, vec!["/a/\"b\"", "/a", "/a/b"]),
             ("~/absent/helper", vec![below_home.as_str()]),
+            ("~//absent/helper", vec![below_home.as_str()]),
             ("/a/python /a/helper.py", vec!["/a/helper.py", "/a/python"]),
             ("/a/helper --config=/a/c", vec!["/a/c", "/a/helper"]),
             ("/a=b/helper", vec!["/a", "/a=b/helper", "/b/helper"]),
@@ -207,5 +211,38 @@ mod tests {
             assert_eq!(named_files(line, &path), None, "{line}");
         }
         std::fs::remove_dir_all(folder).expect("remove the folder");
+    }
+
+    /// Each file that `sh` really runs for a line of these pieces is one that Box read in the line before
+    /// the file was there.
+    #[test]
+    fn a_line_runs_only_files_that_box_reads_in_it() {
+        let _environment = lock_env();
+        let _home = EnvRestore::capture(&["HOME"]);
+        let home = std::env::temp_dir().join(format!("box-helper-home-{}", std::process::id()));
+        // SAFETY: the lock keeps each other test away from the environment.
+        unsafe { std::env::set_var("HOME", &home) };
+        let program = home.join("o p/echo");
+        std::fs::create_dir_all(home.join("o p")).expect("a folder of the home");
+        let mut ran = 0;
+        for start in ["", "/usr/bin/env "] {
+            for folder in ["@/", "~//"] {
+                for name in ["o\\ p/echo", "'o p/echo'", "\"o p/echo\""] {
+                    let line = format!("{start}{folder}{name}");
+                    let line = line.replace('@', &home.display().to_string());
+                    let files = named_files(&line, &[]).unwrap_or_else(|| panic!("{line} is read"));
+                    std::os::unix::fs::symlink("/bin/echo", &program).expect("a program");
+                    let mut shell = std::process::Command::new("/bin/sh");
+                    let output = shell.args(["-c", &line]).current_dir("/").output();
+                    std::fs::remove_file(&program).expect("no program");
+                    if !output.expect("a shell").stdout.is_empty() {
+                        assert!(files.contains(&program), "{line}: {files:?}");
+                        ran += 1;
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(home).expect("remove the home");
+        assert!(ran == 12, "{ran} lines ran a program");
     }
 }
