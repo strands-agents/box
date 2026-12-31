@@ -1,4 +1,4 @@
-//! Checking a path allocates memory in proportion to its length.
+//! Checking a path takes memory and CPU time in proportion to its length.
 
 mod support;
 
@@ -6,6 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 use box_shell::{Filesystem, ShellKernel};
 use strands_shell::os::Kernel as _;
@@ -39,10 +40,20 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
-/// Sixteen times the parts allocate 15 to 20 times the bytes, and a walk that copies the path so far
-/// at each part more than 100 times.
-// Blind to a walk that only reads the path again at each part. The lower bound fails when the work
-// moves to another thread, which has a count of its own.
+/// The CPU time of this thread, in which waiting for a busy machine doesn't count.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the call writes one `timespec`, which lives through it.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// Sixteen times the parts take up to 20 times the bytes and 25 times the CPU time, and a walk that copies or
+/// reads the whole path at each part more than 90 times one of the two.
 fn assert_grows_linearly(
     kernel: &ShellKernel,
     root: &str,
@@ -50,20 +61,24 @@ fn assert_grows_linearly(
     error: Option<ErrorKind>,
 ) {
     let proc = kernel.new_process();
-    let bytes_to_check = |parts: usize| {
+    let cost_of_check = |parts: usize| {
         let path = format!("{root}{}", "/a".repeat(parts));
-        let before = ALLOCATED_BYTES.get();
+        let (bytes, time) = (ALLOCATED_BYTES.get(), cpu_time());
         let checked = support::run(kernel.try_stat(&proc, &path));
-        let bytes = ALLOCATED_BYTES.get() - before;
+        let cost = (ALLOCATED_BYTES.get() - bytes, cpu_time() - time);
         assert_eq!(checked.err().map(|error| error.kind()), error);
-        bytes
+        cost
     };
-    let short = bytes_to_check(short_parts);
+    let short = cost_of_check(short_parts);
     let long_parts = GROWTH * short_parts;
-    let long = bytes_to_check(long_parts);
+    let long = cost_of_check(long_parts);
+    // The lower bound fails when the work moves to another thread, which neither of the two counts.
+    let bytes = GROWTH / 2 * short.0..2 * GROWTH * short.0;
+    // Room for a Mac, whose slow cores take twice as long as its fast ones.
+    let time = 64 * short.1;
     assert!(
-        (GROWTH / 2 * short..2 * GROWTH * short).contains(&long),
-        "{long_parts} parts under {root:?} allocated {long} bytes, {short_parts} allocated {short}"
+        bytes.contains(&long.0) && long.1 < time,
+        "{long_parts} parts under {root:?} took {long:?}, {short_parts} took {short:?}"
     );
 }
 
@@ -77,17 +92,17 @@ fn assert_missing_grows_linearly(root: &str) {
 }
 
 #[test]
-fn a_missing_path_below_a_mount_allocates_in_proportion_to_its_length() {
+fn a_missing_path_below_a_mount_is_checked_in_linear_time() {
     assert_missing_grows_linearly("/workspace");
 }
 
 #[test]
-fn a_missing_path_in_memory_allocates_in_proportion_to_its_length() {
+fn a_missing_path_in_memory_is_checked_in_linear_time() {
     assert_missing_grows_linearly("");
 }
 
 #[test]
-fn an_existing_path_in_memory_allocates_in_proportion_to_its_length() {
+fn an_existing_path_in_memory_is_checked_in_linear_time() {
     const SHORT: usize = 500;
     let mut vfs = strands_shell::vfs_config::build_vfs(&Default::default()).expect("vfs");
     vfs.mkdir("/a", 0o755, LASH_UID, LASH_GID)
