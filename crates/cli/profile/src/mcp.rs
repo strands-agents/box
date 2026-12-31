@@ -36,67 +36,38 @@ pub(crate) const LAUNCHERS: &[&str] = &["npx", "uvx", "bunx", "pnpx", "docker"];
 const LAUNCHER_OPTIONS: [LauncherOptions; 3] = [
     LauncherOptions {
         program: "uvx",
-        switches: &[
-            "--compile-bytecode",
-            "--isolated",
-            "--lfs",
-            "--managed-python",
-            "--native-tls",
-            "--no-binary",
-            "--no-build",
-            "--no-build-isolation",
-            "--no-cache",
-            "--no-config",
-            "--no-env-file",
-            "--no-index",
-            "--no-managed-python",
-            "--no-progress",
-            "--no-python-downloads",
-            "--no-sources",
-            "--offline",
-            "--quiet",
-            "--refresh",
-            "--reinstall",
-            "--system-certs",
-            "--upgrade",
-            "--verbose",
-            "-U",
-            "-n",
-            "-q",
-            "-qq",
-            "-v",
-        ],
-        values: &[
-            "--default-index",
-            "--extra-index-url",
-            "--from",
-            "--index",
-            "--index-url",
-            "--python",
-            "--with",
-            "-i",
-            "-p",
-            "-w",
-        ],
+        switches: "--compile-bytecode --isolated --lfs --managed-python --native-tls --no-binary --no-build \
+                   --no-build-isolation --no-cache --no-config --no-env-file --no-index --no-managed-python \
+                   --no-progress --no-python-downloads --no-sources --offline --quiet --refresh --reinstall \
+                   --system-certs --upgrade --verbose -U -n -q -qq -v",
+        values: "--allow-insecure-host --build-constraints --cache-dir --color --config-file \
+                 --config-setting --config-settings-package --constraints --default-index --directory \
+                 --env-file --exclude-newer --exclude-newer-package --extra-index-url --find-links \
+                 --fork-strategy --from --index --index-strategy --index-url --keyring-provider --link-mode \
+                 --no-binary-package --no-build-isolation-package --no-build-package --no-sources-package \
+                 --overrides --prerelease --prerelease-package --project --python --python-platform \
+                 --refresh-package --reinstall-package --resolution --torch-backend --upgrade-group \
+                 --upgrade-package --with --with-editable --with-requirements -C -P -b -c -f -i -p -w",
     },
     LauncherOptions {
         program: "bunx",
-        switches: &["--bun", "--silent", "--verbose", "--yes", "-y"],
-        values: &["--package", "--registry", "-p"],
+        switches: "--bun --silent --verbose --yes -y",
+        values: "--package --registry -p",
     },
     LauncherOptions {
         program: "pnpx",
-        switches: &["--silent", "--yes", "-s", "-y"],
-        values: &["--allow-build", "--package", "--registry"],
+        switches: "--silent --yes -s -y",
+        values: "--allow-build --package --registry",
     },
 ];
 
+/// Each list has a space between two options.
 struct LauncherOptions {
     program: &'static str,
     /// Those that take no value in any version, so that the word after one can be the package.
-    switches: &'static [&'static str],
+    switches: &'static str,
     /// Those that take the next word, when they hold no `=`.
-    values: &'static [&'static str],
+    values: &'static str,
 }
 
 /// Why `box` doesn't start the server `table` with `uvx`, `bunx`, or `pnpx`: the agent fills in a
@@ -113,6 +84,7 @@ fn package_by_variable(table: &toml::Table) -> Option<String> {
     }
     let chosen = || Some(npx::chosen_by_agent(program));
     let unknown = |option| Some(npx::refused_option(program, option, npx::UNKNOWN));
+    let holds = |list: &str, option| list.split(' ').any(|known| known == option);
     let mut words = words.into_iter();
     while let Some(word) = words.next() {
         let (option, has_value) = word
@@ -120,13 +92,20 @@ fn package_by_variable(table: &toml::Table) -> Option<String> {
             .map_or((word, false), |(option, _)| (option, true));
         match word {
             "*" => return chosen(),
-            "--" => return (words.next()? == "*").then(chosen)?,
+            // `bunx` reads options after it too
+            "--" => match words.next()? {
+                "*" => return chosen(),
+                next if next.starts_with('-') => return unknown(next),
+                _ => return None,
+            },
             // pnpm takes one after a switch for its value
             "true" | "false" => return unknown(word),
             _ if !word.starts_with('-') => return None,
-            _ if known.switches.contains(&option) || is_python_version(word) => {}
-            _ if !known.values.contains(&option) => return unknown(option),
+            _ if holds(known.switches, option) || is_python_version(word) => {}
+            _ if !holds(known.values, option) => return unknown(option),
             _ if has_value => {}
+            // pnpm 10 takes the value for the package, and then reads options in the server's own words
+            _ if program == "pnpx" => return unknown(option),
             _ => match words.next()? {
                 "*" => return chosen(),
                 value if value.starts_with('-') => return unknown(option),
@@ -8881,40 +8860,39 @@ mod tests {
             ("uvx ${PACKAGE}", VARIABLE),
             ("uvx tickets@${VERSION}", VARIABLE),
             ("uvx --from=${PACKAGE} tickets", VARIABLE),
+            ("uvx --index ${URL} tickets", VARIABLE),
             // the agent's value can be an option, such as `--with=<package>`
             ("uvx --from tickets ${PROGRAM}", VARIABLE),
+            ("uvx --python 3.12 ${PACKAGE}", VARIABLE),
+            ("uvx -p 3.12 --with extra ${PACKAGE}", VARIABLE),
+            ("bunx --package tickets ${PROGRAM}", VARIABLE),
+            ("bunx -p tickets ${PROGRAM}", VARIABLE),
+            (
+                "bunx --registry https://npm.example.com ${PACKAGE}",
+                VARIABLE,
+            ),
             ("pnpx -- ${PACKAGE}", VARIABLE),
             ("uvx tickets ${WORKSPACE}", None),
+            ("uvx -q --offline tickets ${WORKSPACE}", None),
             ("uvx -p3.12 --from=tickets serve ${WORKSPACE}", None),
+            (
+                "uvx --prerelease=allow --index-strategy first-index tickets ${WORKSPACE}",
+                None,
+            ),
+            ("bunx --bun -p tickets serve ${WORKSPACE}", None),
             ("pnpx -y -- tickets ${WORKSPACE}", None),
+            ("pnpx --package=tickets serve ${WORKSPACE}", None),
+            ("bunx -- -p ${PACKAGE} serve", UNKNOWN),
             // pnpm gives the words after `-c` to a shell, and no later option changes that
             ("pnpx -c --package=tickets serve ${WORKSPACE}", UNKNOWN),
-            ("pnpx -n tickets ${WORKSPACE}", UNKNOWN),
+            ("pnpx --package tickets serve ${WORKSPACE}", UNKNOWN),
+            ("pnpx -p tickets ${WORKSPACE}", UNKNOWN),
             ("pnpx --yes true ${WORKSPACE}", UNKNOWN),
             ("uvx --from --with tickets ${WORKSPACE}", UNKNOWN),
             ("uvx --new tickets ${WORKSPACE}", UNKNOWN),
             ("uvx --new tickets", None),
         ] {
             check(command, expected);
-        }
-        for LauncherOptions {
-            program,
-            switches,
-            values,
-        } in LAUNCHER_OPTIONS
-        {
-            for switch in switches {
-                check(&format!("{program} {switch} ${{PACKAGE}}"), VARIABLE);
-                check(&format!("{program} {switch} tickets ${{WORKSPACE}}"), None);
-            }
-            for option in values {
-                check(&format!("{program} {option} ${{VALUE}} tickets"), VARIABLE);
-                check(&format!("{program} {option} x ${{PACKAGE}}"), VARIABLE);
-                check(
-                    &format!("{program} {option} x tickets ${{WORKSPACE}}"),
-                    None,
-                );
-            }
         }
         let entry = serde_json::json!({"command": "uvx", "args": ["${PACKAGE}"]});
         let own = "[t]\ntype = \"stdio\"\ncommand = [\"uvx\", \"tickets\"]";

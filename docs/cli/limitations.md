@@ -443,8 +443,8 @@ opens:
   the agent replaces that code, it runs with the server's keys. An argument is enough: with
   `npx -y tsx ./src/server.ts` or `env sh ./start.sh`, the server is a file that the agent can change, and
   `box` starts it.
-  `bunx` takes a package that your project already has, and `pnpx` reads the project's pnpm settings.
   With `uvx`, `--from ./server` and `--with-requirements requirements.txt` name files of the project.
+  `bunx` takes a package that your project already has, and `pnpx` reads the project's pnpm settings.
   An `npx` server that `box` finds in your agent's settings takes neither. One that your profile
   declares itself does, until you give it a folder of its own, as the README of the
   [`@box/npx` pack](README.md#packs) says.
