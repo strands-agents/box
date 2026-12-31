@@ -2036,7 +2036,9 @@ The `[enrichment]` table holds one key of its own, `root`, beside its `[enrichme
 The program of each table, the first element of its `command`, must lie beneath `root`, as `root`
 is written or as it resolves. The file refuses a program outside `root` when it loads, with
 `` names the program "<program>", which is outside `[enrichment] root` <root>; install the helper in that folder, where no workload reaches it ``.
-A path in `reads` can lie inside `root` or outside it.
+A path in `reads` can lie inside `root` or outside it. A program in `root` can be a link to a
+file outside it: Box keeps that file from the workload as it does a secret source's program, but
+the files beside it are not under `root`, so name the ones the helper runs on in `reads`.
 
 When the run starts, and again for each process it starts, Box resolves `root`. It refuses a
 `root` that it cannot resolve, that is not a folder, that resolves to another path, because a link
