@@ -231,7 +231,8 @@ impl Taken {
     }
 }
 
-/// Each destination of `entry`. Box Core matches a route with `backends` by its host alone.
+/// Each destination of `entry`. Box Core lets no other entry name the host of a route with `backends`, on
+/// any port.
 fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = Destination> {
     let whole_host = whole_host || entry.get("backends").is_some();
     let key = entry.as_table().and_then(secret).map(str::to_string);
