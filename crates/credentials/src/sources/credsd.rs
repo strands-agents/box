@@ -1379,39 +1379,34 @@ mod tests {
     #[test]
     fn an_interrupted_connect_is_retried_within_the_deadline() {
         let spent = Duration::from_millis(50);
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let (left, _right) = UnixStream::pair().expect("a connected pair");
         let mut budgets = Vec::new();
-        let error = connect_retrying(deadline, |remaining| {
+        // Far away, so that a sleep that runs long still leaves time for a retry.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        connect_retrying(deadline, |remaining| {
             budgets.push(remaining);
-            assert!(budgets.len() < 1000, "the retries stop at the deadline");
-            // The first attempt spends a known slice of the budget; the rest spend all they get.
-            std::thread::sleep(if budgets.len() == 1 { spent } else { remaining });
+            if budgets.len() > 1 {
+                return left.try_clone();
+            }
+            std::thread::sleep(spent);
             Err(std::io::ErrorKind::Interrupted.into())
         })
-        .expect_err("interruptions until the deadline end in a timeout");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(
-            budgets.len() >= 2,
-            "an interrupted connect is tried again: {budgets:?}"
-        );
+        .expect("a retry after an interruption connects");
         assert!(
             budgets[1] <= budgets[0] - spent,
             "a retry gets only the time left: {budgets:?}"
         );
 
-        let (left, right) = UnixStream::pair().expect("a connected pair");
+        let deadline = Instant::now() + Duration::from_millis(200);
         let mut tries = 0;
-        let stream = connect_retrying(Instant::now() + Duration::from_secs(1), |_| {
+        let error = connect_retrying(deadline, |remaining| {
             tries += 1;
-            if tries == 1 {
-                Err(std::io::ErrorKind::Interrupted.into())
-            } else {
-                left.try_clone()
-            }
+            assert!(tries < 1000, "the retries stop at the deadline");
+            std::thread::sleep(remaining);
+            Err(std::io::ErrorKind::Interrupted.into())
         })
-        .expect("a retry after an interruption connects");
-        assert_eq!(tries, 2, "one interruption costs one retry");
-        drop((stream, right));
+        .expect_err("interruptions until the deadline end in a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     /// Too little time left is no attempt at all, because `SO_SNDTIMEO` truncates to whole
