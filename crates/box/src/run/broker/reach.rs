@@ -319,6 +319,18 @@ impl Reach {
         self
     }
 
+    /// Put `root`, the folder of the enrichment helpers, beneath the floor for every operation, as
+    /// the box directory is.
+    pub(super) fn with_helper_root(mut self, root: Option<&Path>) -> Self {
+        if let Some(root) = root
+            && !self.forbidden.iter().any(|forbidden| forbidden == root)
+        {
+            self.forbidden.push(root.to_path_buf());
+            self.forbidden_identities.extend(disk_identity(root));
+        }
+        self
+    }
+
     /// Keep every interpreter from changing the host trust that the egress gateway reads.
     pub(super) fn with_upstream_trust(mut self, paths: &[PathBuf]) -> Self {
         self.unchangeable
@@ -973,6 +985,38 @@ mod tests {
         });
     }
 
+    /// `[enrichment] root` is beneath the floor as the box directory is: the folder, what it holds,
+    /// and a path not yet there, for reading and for changing, while a folder beside it is not.
+    #[test]
+    fn the_helper_root_is_beneath_the_floor_for_every_operation() {
+        let (operator, reach) = operator_home_fixture();
+        let resolved = operator.path().canonicalize().expect("resolves");
+        let root = resolved.join("helpers");
+        std::fs::create_dir_all(&root).expect("the root");
+        std::fs::write(root.join("model.bin"), "weights").expect("a file the helper reads");
+        let reach = reach.with_helper_root(Some(&root));
+
+        crate::test_support::with_operator_home(&resolved, || {
+            for target in [root.clone(), root.join("model.bin"), root.join("absent")] {
+                let spelled = target.to_str().expect("UTF-8");
+                for refused in [
+                    reach.approve(&target, spelled).map(|_| ()),
+                    reach.approve_mutation(&target, spelled).map(|_| ()),
+                ] {
+                    let refused = refused.expect_err("the root is unreachable");
+                    assert!(
+                        refused.to_string().contains(BENEATH_THE_FLOOR),
+                        "{spelled}: {refused}"
+                    );
+                }
+            }
+            let beside = resolved.join("workspace/service");
+            reach
+                .approve(&beside, beside.to_str().expect("UTF-8"))
+                .expect("a folder beside the root stays reachable");
+        });
+    }
+
     /// **The floor makes no exception for a home**: a home declared inside the box directory
     /// reaches nothing there.
     #[test]
@@ -1417,7 +1461,7 @@ mod linked_command_mutation_tests {
                 ("missing".to_string(), server(Path::new("missing"))),
             ]),
             telemetry: Default::default(),
-            enrichment: std::collections::BTreeMap::new(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         };
         let commands = ConfiguredCommands::load(&record).expect("linked command is admitted");

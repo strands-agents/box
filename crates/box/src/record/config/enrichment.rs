@@ -3,13 +3,14 @@
 //!
 //! | Type | Is |
 //! |---|---|
+//! | [`Enrichment`] | the `[enrichment]` table: its `root`, then each entry |
 //! | [`EnrichmentEntry`] | one `[enrichment.<name>]` table, as the operator writes it |
 //! | [`Subject`] | what Box asks the helper about |
 //! | [`Confidence`] | how sure a helper is of one label |
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::RangeInclusive;
-use std::path::Path;
+use std::ops::{Deref, DerefMut, RangeInclusive};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use policy::EnrichmentNames;
@@ -17,7 +18,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::secret_source::{ProtectedPath, ProtectionOwner};
-use crate::error::ConfigError;
+use crate::error::{BoxError, ConfigError};
+use crate::record::layout::{canonical, lies_within};
 
 /// The one protocol a helper speaks.
 pub(crate) const PROTOCOL: &str = "box.enrichment.v1";
@@ -115,6 +117,81 @@ impl Confidence {
             _ => None,
         }
     }
+}
+
+/// The `[enrichment]` table: the folder that holds every helper, then each `[enrichment.<name>]`
+/// table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Enrichment {
+    /// The folder that holds each helper's program and what it runs on, which no workload
+    /// reaches; required with an entry, and refused without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root: Option<String>,
+    /// Each `[enrichment.<name>]` table, by name.
+    #[serde(flatten)]
+    pub(crate) entries: BTreeMap<String, EnrichmentEntry>,
+}
+
+impl<'de> Deserialize<'de> for Enrichment {
+    /// Read `root` and each `[enrichment.<name>]` table, naming the table a refusal is about and
+    /// refusing a table named `root`, which the folder's key holds.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Tables;
+
+        impl<'de> serde::de::Visitor<'de> for Tables {
+            type Value = Enrichment;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("`root` and `[enrichment.<name>]` tables")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Enrichment, A::Error> {
+                let mut enrichment = Enrichment::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "root" {
+                        let root = map.next_value::<String>().map_err(|_| {
+                            A::Error::custom(
+                                "`[enrichment] root` names the folder of the helpers, so no \
+                                 `[enrichment.root]` table can be declared; give the entry \
+                                 another name",
+                            )
+                        })?;
+                        enrichment.root = Some(root);
+                        continue;
+                    }
+                    let entry = map.next_value::<EnrichmentEntry>().map_err(|error| {
+                        A::Error::custom(format!("`[enrichment.{key}]` {error}"))
+                    })?;
+                    enrichment.entries.insert(key, entry);
+                }
+                Ok(enrichment)
+            }
+        }
+
+        deserializer.deserialize_map(Tables)
+    }
+}
+
+impl Deref for Enrichment {
+    type Target = BTreeMap<String, EnrichmentEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl DerefMut for Enrichment {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+/// Whether `enrichment` states nothing, so a record leaves the table out.
+pub(crate) fn is_unset(enrichment: &Enrichment) -> bool {
+    enrichment.root.is_none() && enrichment.entries.is_empty()
 }
 
 /// One `[enrichment.<name>]` table.
@@ -356,24 +433,143 @@ fn is_host_name(host: &str) -> bool {
         })
 }
 
-/// Refuse an entry no run could honor, and return the validated names.
-pub(super) fn validate(
-    entries: &BTreeMap<String, EnrichmentEntry>,
-) -> Result<EnrichmentNames, ConfigError> {
-    let names = names(entries)?;
-    for (name, entry) in entries {
+/// Refuse a `root` or an entry no run could honor, and return the validated names.
+pub(super) fn validate(enrichment: &Enrichment) -> Result<EnrichmentNames, ConfigError> {
+    let names = names(enrichment)?;
+    let root = refuse_root(enrichment)?;
+    for (name, entry) in enrichment.iter() {
         refuse_command(entry)
             .and_then(|()| refuse_labels(entry))
             .and_then(|()| refuse_pass_env(entry))
             .and_then(|()| refuse_subjects(entry))
             .and_then(|()| refuse_body_keys(entry))
             .and_then(|()| refuse_reads(entry))
+            .and_then(|()| root.map_or(Ok(()), |root| refuse_placement(entry, root)))
             .map_err(|reason| ConfigError::Enrichment {
                 name: name.clone(),
                 reason,
             })?;
     }
     Ok(names)
+}
+
+/// The refusal of the `[enrichment]` table's `root`, which says why.
+fn root_refused(reason: impl Into<String>) -> ConfigError {
+    ConfigError::EnrichmentRoot {
+        reason: reason.into(),
+    }
+}
+
+/// Refuse a missing `root` beside an entry, a `root` beside none, and a `root` that is not an
+/// absolute folder written without `.`, `..`, a repeated or trailing `/`, or a pattern; return it.
+fn refuse_root(enrichment: &Enrichment) -> Result<Option<&Path>, ConfigError> {
+    let root = match (&enrichment.root, enrichment.entries.is_empty()) {
+        (None, true) => return Ok(None),
+        (None, false) => {
+            return Err(root_refused(
+                "is missing; name the folder that holds each helper and what it runs on, such as \
+                 `root = \"/opt/box-helpers\"`",
+            ));
+        }
+        (Some(_), true) => {
+            return Err(root_refused(
+                "names a folder, but no `[enrichment.<name>]` table follows; remove `root`",
+            ));
+        }
+        (Some(root), false) => root,
+    };
+    let path = Path::new(root);
+    let written: PathBuf = path.components().collect();
+    if !path.is_absolute()
+        || path.components().any(|part| part == Component::ParentDir)
+        || written.as_os_str() != path.as_os_str()
+    {
+        return Err(root_refused(format!(
+            "is {root:?}; write an absolute folder without `.`, `..`, or a repeated or trailing `/`"
+        )));
+    }
+    if path.parent().is_none() {
+        return Err(root_refused(
+            "is `/`, which would keep every path from every workload; name the folder that holds \
+             the helpers",
+        ));
+    }
+    if let Some(advice) = super::secret_source::unprotectable(root) {
+        return Err(root_refused(format!("is {root:?}; {advice}")));
+    }
+    Ok(Some(path))
+}
+
+/// Whether `path`, as written, lies beneath `root` or the folder `root` resolves to.
+fn placed_under(path: &str, root: &Path) -> bool {
+    let path = Path::new(path);
+    !path.components().any(|part| part == Component::ParentDir)
+        && [root.to_path_buf(), canonical(root)]
+            .iter()
+            .any(|root| path != root && path.starts_with(root))
+}
+
+/// Refuse a program that does not lie beneath `root`, where Box keeps it from every workload.
+fn refuse_placement(entry: &EnrichmentEntry, root: &Path) -> Result<(), String> {
+    match entry.command.first() {
+        Some(program) if !placed_under(program, root) => Err(format!(
+            "names the program {program:?}, which is outside `[enrichment] root` {}; install the \
+             helper in that folder, where no workload reaches it",
+            root.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The folder that `record`'s `[enrichment] root` names, resolved, after refusing one that is
+/// missing, is not a folder, is or holds the operator's home, or overlaps the box directory or
+/// Box's own state; `None` when the record declares no entry.
+pub(crate) fn host_root(
+    enrichment: &Enrichment,
+    box_directory: &Path,
+) -> Result<Option<PathBuf>, BoxError> {
+    let Some(root) = enrichment
+        .root
+        .as_deref()
+        .filter(|_| !enrichment.is_empty())
+    else {
+        return Ok(None);
+    };
+    let refused = |reason: String| -> BoxError { root_refused(reason).into() };
+    let resolved = Path::new(root)
+        .canonicalize()
+        .map_err(|source| refused(format!("is {root}, which cannot be resolved: {source}")))?;
+    if !resolved.is_dir() {
+        return Err(refused(format!(
+            "is {root}, which is not a folder; name the folder that holds the helpers"
+        )));
+    }
+    if resolved.parent().is_none() {
+        return Err(refused(format!(
+            "is {root}, which resolves to `/`; name the folder that holds the helpers"
+        )));
+    }
+    let home = canonical(&crate::record::layout::operator_home_directory()?);
+    if lies_within(&home, &resolved) {
+        return Err(refused(format!(
+            "is {root}, which is or holds the operator's home {}, so no workload could reach the \
+             home; name a folder inside it",
+            home.display()
+        )));
+    }
+    let mut state = crate::record::layout::reserved_host_roots();
+    state.push(box_directory.to_path_buf());
+    state.push(canonical(box_directory));
+    if let Some(overlap) = state
+        .iter()
+        .find(|state| lies_within(state, &resolved) || lies_within(&resolved, state))
+    {
+        return Err(refused(format!(
+            "is {root}, which overlaps Box's own state at {}; name a folder apart from it",
+            overlap.display()
+        )));
+    }
+    Ok(Some(resolved))
 }
 
 /// Refuse a protocol other than [`PROTOCOL`], and a command that is empty, names a relative
@@ -557,8 +753,9 @@ pub(crate) mod tests {
     use super::Subject;
     use crate::error::ConfigError;
 
-    /// One table whose helper is `/bin/cat`, which a parse never runs.
-    pub(crate) const TABLE: &str = "[enrichment.threat]\nprotocol = \"box.enrichment.v1\"\n\
+    /// One table whose helper is `/bin/cat`, which a parse never runs, under the root `/bin`.
+    pub(crate) const TABLE: &str = "[enrichment]\nroot = \"/bin\"\n\
+                         [enrichment.threat]\nprotocol = \"box.enrichment.v1\"\n\
                          command = [\"/bin/cat\"]\nsubject = \"host\"\nlabels = [\"malware\"]\n\
                          min-confidence = \"high\"\n";
 
@@ -572,10 +769,27 @@ pub(crate) mod tests {
     #[test]
     fn an_unknown_key_in_the_table_is_refused() {
         parsed(TABLE).expect("the table loads");
-        assert!(matches!(
-            parsed(&format!("{TABLE}colour = \"red\"\n")),
-            Err(ConfigError::Parse { .. })
-        ));
+        let error = parsed(&format!("{TABLE}colour = \"red\"\n")).expect_err("an unknown key");
+        assert!(
+            matches!(error, ConfigError::Parse { .. })
+                && error
+                    .to_string()
+                    .contains("`[enrichment.threat]` unknown field `colour`"),
+            "the refusal names the table: {error}"
+        );
+    }
+
+    /// An entry cannot be named `root`, the key that names the folder of the helpers.
+    #[test]
+    fn an_entry_named_root_is_refused() {
+        let named_root = TABLE.replace("[enrichment.threat]", "[enrichment.root]");
+        parsed(&named_root).expect_err("a table beside the key of the same name");
+        let alone = named_root.replace("root = \"/bin\"\n", "");
+        let error = parsed(&alone).expect_err("an entry named root").to_string();
+        assert!(
+            error.contains("no `[enrichment.root]` table can be declared"),
+            "{alone}: {error}"
+        );
     }
 
     /// A duration is a whole number and a unit within its key's bounds; anything else is refused
@@ -829,5 +1043,169 @@ pub(crate) mod tests {
                 Err(ConfigError::Parse { .. })
             ));
         }
+    }
+
+    /// The `[enrichment]` table of `entries` under `root`, with no `root` line when it is `None`.
+    fn rooted(root: Option<&str>, entries: &str) -> String {
+        let header = root.map_or(String::new(), |root| {
+            format!("[enrichment]\nroot = {root:?}\n")
+        });
+        format!("{header}{entries}")
+    }
+
+    /// One entry whose program is `program` and whose table ends with `extra`.
+    fn entry(program: &str, extra: &str) -> String {
+        format!(
+            "[enrichment.threat]\nprotocol = \"box.enrichment.v1\"\ncommand = [{program:?}]\n\
+             subject = \"host\"\nlabels = [\"malware\"]\n{extra}"
+        )
+    }
+
+    /// **A table needs a `root` that holds its program.** A missing root, a root with no entry, a
+    /// root not written as an absolute folder, `/`, and a program outside the root, including by
+    /// `..`, are refused when the table loads; a `reads` entry may lie anywhere.
+    #[test]
+    fn a_table_needs_a_root_that_holds_its_helper() {
+        let refused = |text: String, says: &str| {
+            let error = parsed(&text).expect_err(&text).to_string();
+            assert!(error.contains(says), "{text}: {error}");
+        };
+        parsed(&rooted(
+            Some("/opt/helpers"),
+            &entry(
+                "/opt/helpers/threat/run",
+                "reads = [\"/opt/helpers/threat/model\", \"~/.config/cloud\"]\n",
+            ),
+        ))
+        .expect("a helper under the root loads, whatever it reads");
+        refused(
+            rooted(None, &entry("/opt/helpers/run", "")),
+            "`[enrichment] root` is missing",
+        );
+        refused(
+            "[enrichment]\nroot = \"/opt/helpers\"\n".to_string(),
+            "no `[enrichment.<name>]` table follows",
+        );
+        for root in [
+            "opt/helpers",
+            "/opt/helpers/",
+            "/opt//helpers",
+            "/opt/./helpers",
+            "/opt/../helpers",
+        ] {
+            refused(
+                rooted(Some(root), &entry("/opt/helpers/run", "")),
+                "write an absolute folder without",
+            );
+        }
+        refused(rooted(Some("/"), &entry("/opt/helpers/run", "")), "is `/`");
+        refused(
+            rooted(Some("/opt/help*"), &entry("/opt/help*/run", "")),
+            "Box reads no pattern",
+        );
+        for program in [
+            "/usr/bin/python3",
+            "/opt/helpers",
+            "/opt/helpers-old/run",
+            "/opt/helpers/../bin/run",
+        ] {
+            refused(
+                rooted(Some("/opt/helpers"), &entry(program, "")),
+                &format!(
+                    "names the program {program:?}, which is outside `[enrichment] root` /opt/helpers"
+                ),
+            );
+        }
+    }
+
+    /// **`run` resolves the root and refuses one it cannot keep from every workload**: one that is
+    /// absent, a file, the operator's home or a folder around it, or a folder that overlaps the
+    /// box directory; a folder in the home resolves.
+    #[test]
+    fn run_refuses_a_root_it_cannot_keep_from_every_workload() {
+        let home = tempfile::tempdir().expect("an operator home");
+        let home = home.path().canonicalize().expect("the home resolves");
+        let box_directory = home.join("boxes/codex");
+        std::fs::create_dir_all(&box_directory).expect("the box directory");
+        let helpers = home.join("helpers");
+        std::fs::create_dir_all(&helpers).expect("the root");
+        std::fs::create_dir_all(box_directory.join("inner")).expect("a folder in the box");
+        std::fs::write(home.join("file"), "").expect("a file");
+        let with_root = |root: &Path| super::Enrichment {
+            root: Some(root.display().to_string()),
+            entries: parsed(TABLE).expect("the table loads").enrichment.entries,
+        };
+        crate::test_support::with_operator_home(&home, || {
+            assert_eq!(
+                super::host_root(&with_root(&helpers), &box_directory).expect("the root resolves"),
+                Some(helpers.clone())
+            );
+            for (root, says) in [
+                (home.join("absent"), "cannot be resolved"),
+                (home.join("file"), "is not a folder"),
+                (home.clone(), "is or holds the operator's home"),
+                (
+                    home.parent().expect("a parent").to_path_buf(),
+                    "is or holds the operator's home",
+                ),
+                (box_directory.clone(), "overlaps Box's own state"),
+                (home.join("boxes"), "overlaps Box's own state"),
+                (box_directory.join("inner"), "overlaps Box's own state"),
+            ] {
+                let error = super::host_root(&with_root(&root), &box_directory)
+                    .expect_err(&root.display().to_string())
+                    .to_string();
+                assert!(error.contains(says), "{}: {error}", root.display());
+            }
+            assert_eq!(
+                super::host_root(&super::Enrichment::default(), &box_directory)
+                    .expect("no entry, no root"),
+                None
+            );
+        });
+    }
+
+    /// **`run` refuses a root that overlaps Box's own state** outside the box directory: the
+    /// state folder, a folder in it, and a folder around it.
+    #[test]
+    fn run_refuses_a_root_that_overlaps_boxs_own_state() {
+        if std::env::var_os("XDG_STATE_HOME").is_some() {
+            eprintln!("skipping: XDG_STATE_HOME places Box's state outside a test home");
+            return;
+        }
+        let home = tempfile::tempdir().expect("an operator home");
+        let home = home.path().canonicalize().expect("the home resolves");
+        let box_directory = home.join("boxes/codex");
+        std::fs::create_dir_all(&box_directory).expect("the box directory");
+        let with_root = |root: &Path| super::Enrichment {
+            root: Some(root.display().to_string()),
+            entries: parsed(TABLE).expect("the table loads").enrichment.entries,
+        };
+        crate::test_support::with_operator_home(&home, || {
+            let state = crate::record::layout::reserved_host_roots()
+                .into_iter()
+                .next()
+                .expect("Box's state folder");
+            assert!(
+                state.starts_with(&home),
+                "{} is in the home",
+                state.display()
+            );
+            std::fs::create_dir_all(state.join("inner")).expect("a folder in the state");
+            for root in [
+                state.clone(),
+                state.join("inner"),
+                state.parent().expect("a parent").to_path_buf(),
+            ] {
+                let error = super::host_root(&with_root(&root), &box_directory)
+                    .expect_err(&root.display().to_string())
+                    .to_string();
+                assert!(
+                    error.contains("overlaps Box's own state"),
+                    "{}: {error}",
+                    root.display()
+                );
+            }
+        });
     }
 }

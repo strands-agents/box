@@ -240,6 +240,12 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
   keychains.
 - An `exec` grant cannot name a setuid or setgid program.
 - Grants cannot expose the box directory, which holds Box's own state.
+- In a box that declares an enrichment helper, grants cannot reach into the folder that
+  `[enrichment] root` names, and a folder grant other than `metadata` cannot hold it. Each sandbox
+  also refuses that whole folder beneath every grant, as it does the box's private state. The
+  folder holds each helper's program and what it runs on, and the helper runs outside every
+  sandbox, so a workload that could change the folder would change what runs as the operator
+  ([`[enrichment.<name>]`](../user/config.md#enrichmentname)).
 - Grants cannot allow writes to the `box.toml` or policy loaded for this run, and their directories
   are cut out of any wider tree a grant names. Without this, a tool the agent runs could rewrite the
   policy for the next run. See [direct reach is declared and

@@ -279,7 +279,9 @@ interpreters are part of the code the operator must trust.
    source and prints one line for each on stderr. On Linux, one more line follows for each
    `reads` or `deny` entry whose path does not exist, which no sandbox of the run denies. Before those lines, it refuses a write grant that
    covers a program and a grant that reaches a path that a source protects.
-   The check reads no table of a left-out tool. A run that
+   It checks the program of each `[enrichment.<name>]` table the same way, resolves
+   `[enrichment] root`, and refuses a grant that reaches into that folder or a folder grant that
+   holds it. The check reads no table of a left-out tool. A run that
    this check stops leaves a new box directory empty. It then stores the box record and takes
    the run lock. On the first run of a box directory, it also opens the policy history here and
    installs the policy in it, so that a first run that a later step stops leaves a box directory

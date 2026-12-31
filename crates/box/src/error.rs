@@ -190,6 +190,7 @@ impl ConfigError {
             | Self::Mcp { .. }
             | Self::Telemetry { .. }
             | Self::Enrichment { .. }
+            | Self::EnrichmentRoot { .. }
             | Self::Workspace { .. }
             | Self::Read { .. }
             | Self::Parse { .. }
@@ -515,6 +516,10 @@ pub(crate) enum ConfigError {
     /// source after the box record exists.
     #[error("`[enrichment.{name}]` {reason}")]
     Enrichment { name: String, reason: String },
+
+    /// The `[enrichment] root` folder, refused when the table loads or when `run` resolves it.
+    #[error("`[enrichment] root` {reason}")]
+    EnrichmentRoot { reason: String },
 
     #[error("cannot settle the project this box belongs to: {reason}")]
     Workspace { reason: String },

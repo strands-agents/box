@@ -884,6 +884,8 @@ answer. Before the gateway looks up the host's address, Box asks the helper abou
 name, when the answer can change the decision. The answer reaches that host's `net:connect` as
 `context.input.enrichment.<name>`, with `answered` and a Bool for each label the table names, and
 policy decides. [Rules on an enrichment answer](policy.md#rules-on-an-enrichment-answer) shows the rules.
+Install the helper, and everything it runs on, in the folder that `[enrichment] root` names, which
+no workload reaches; [`[enrichment.<name>]`](config.md#enrichmentname) states the rules.
 
 What Box asks, and when:
 
@@ -1011,9 +1013,12 @@ carries a government ID, declare an [`[enrichment.<name>]`](config.md#enrichment
 ask about request and response bodies alike:
 
 ```toml
+[enrichment]
+root = "/opt/box-helpers"
+
 [enrichment.pii]
 protocol = "box.enrichment.v1"
-command = ["/usr/local/bin/pii-helper"]
+command = ["/opt/box-helpers/pii/pii-helper"]
 subject = ["body", "response"]
 labels = ["secret", "government_id"]
 skip-hosts = ["model.example"]

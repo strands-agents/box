@@ -370,7 +370,7 @@ fn write_enrichment_disclosures(
     responses: &std::collections::BTreeSet<String>,
     mut output: impl std::io::Write,
 ) -> std::io::Result<()> {
-    for (name, entry) in &record.enrichment {
+    for (name, entry) in record.enrichment.iter() {
         if read.contains(name) {
             let program = entry.command.first().map_or("", String::as_str);
             if entry.asks(Subject::Host) {
@@ -1109,7 +1109,7 @@ mod tests {
             mcp: Vec::new(),
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
-            enrichment: std::collections::BTreeMap::new(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }
@@ -1307,7 +1307,7 @@ mod tests {
         let mut record = record_with(None, BTreeMap::new());
         let entry: crate::record::config::enrichment::EnrichmentEntry = toml::from_str(
             crate::record::config::enrichment::tests::TABLE
-                .split_once('\n')
+                .split_once("[enrichment.threat]\n")
                 .map_or("", |(_, rest)| rest),
         )
         .expect("the entry parses");
@@ -1318,7 +1318,7 @@ mod tests {
             skip_hosts: vec!["model.example".to_string(), "chat.example".to_string()],
             ..entry.clone()
         };
-        record.enrichment = BTreeMap::from([
+        *record.enrichment = BTreeMap::from([
             ("threat".to_string(), entry.clone()),
             ("unused".to_string(), entry),
             ("pii".to_string(), body.clone()),

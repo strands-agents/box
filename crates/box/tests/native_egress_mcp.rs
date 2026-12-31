@@ -316,14 +316,21 @@ fn only_a_native_egress_mcp_server_reads_the_hosts_resolv_conf() {
     );
 }
 
-/// The `[enrichment.pii]` table of a helper whose local service lives in `service`, which it
-/// lists in `reads`.
-fn helper_table(service: &std::path::Path) -> String {
-    format!(
-        "[enrichment.pii]\nprotocol = \"box.enrichment.v1\"\ncommand = [\"/usr/bin/true\"]\n\
-         subject = \"body\"\nlabels = [\"secret\"]\nreads = [{:?}]\n",
+/// The `[enrichment]` table of a helper in `root`, whose local service lives in `root/run`, which
+/// it lists in `reads`; the service's folder.
+fn helper_table(root: &std::path::Path) -> (String, std::path::PathBuf) {
+    let service = root.join("run");
+    std::fs::create_dir_all(&service).expect("create the helper's folder");
+    let program = root.join("true");
+    std::os::unix::fs::symlink("/usr/bin/true", &program).expect("the helper's program links");
+    let table = format!(
+        "[enrichment]\nroot = {:?}\n[enrichment.pii]\nprotocol = \"box.enrichment.v1\"\n\
+         command = [{:?}]\nsubject = \"body\"\nlabels = [\"secret\"]\nreads = [{:?}]\n",
+        root.display().to_string(),
+        program.display().to_string(),
         service.display().to_string()
-    )
+    );
+    (table, service)
 }
 
 /// **Native egress reaches nothing under an enrichment helper's `reads`.** A helper's local
@@ -340,8 +347,7 @@ fn a_native_egress_mcp_server_cannot_reach_an_enrichment_helpers_reads() {
         return;
     }
     let mut box_ = RuntimeMcpBox::new("native-reads");
-    let service = box_.operator_home().join(".local/share/helper/run");
-    std::fs::create_dir_all(&service).expect("create the helper's folder");
+    let (table, service) = helper_table(&box_.operator_home().join(".local/share/helper"));
     let socket = service.join("model.sock");
     let listener = UnixListener::bind(&socket).expect("bind the helper's socket");
     listener
@@ -361,7 +367,7 @@ fn a_native_egress_mcp_server_cannot_reach_an_enrichment_helpers_reads() {
         .with_env("FIXTURE_CONNECT_UNIX", &socket.display().to_string())
         .with_env("FIXTURE_READ_FILES", &file.display().to_string())
         .with_env("FIXTURE_CREATE_FILE", &planted.display().to_string());
-    box_.declare_tool("enrichment", &helper_table(&service));
+    box_.declare_tool("enrichment", &table);
     box_.install_server(&server);
     box_.write_workspace(
         &mcp_call_policy("fetch", "reach"),
@@ -395,14 +401,13 @@ fn a_native_egress_grant_over_an_enrichment_helpers_reads_is_refused() {
         return;
     }
     let mut box_ = RuntimeMcpBox::new("native-reads-grant");
-    let service = box_.control_directory().join("helper");
-    std::fs::create_dir_all(&service).expect("create the helper's folder");
-    let service = service
-        .canonicalize()
-        .expect("the helper's folder resolves");
+    let root = box_.control_directory().join("helper");
+    std::fs::create_dir_all(&root).expect("create the helper's root");
+    let root = root.canonicalize().expect("the helper's root resolves");
+    let (table, service) = helper_table(&root);
     let server =
         Server::new("fetch", "fetch-mcp", "reach", DiscoveryBehavior::Ready).native_egress();
-    box_.declare_tool("enrichment", &helper_table(&service));
+    box_.declare_tool("enrichment", &table);
     box_.install_server(&server);
     // A workload that ends at once, so a box that starts fails the test rather than waiting.
     box_.write_workspace(&mcp_call_policy("fetch", "reach"), &[server], "exit 0\n");

@@ -124,8 +124,12 @@ over JSON lines on its stdin and stdout. The answer reaches the rule as
 `output.enrichment.<name>`, with `answered` and one Bool for each declared label, and the rule
 decides; the table grants nothing. `protocol`, `command`, `subject`, and `labels` are required;
 `min-confidence`, `timeout`, `start-timeout`, `max-age`, `pass-env`, `reads`, and, for a body or
-response table, `max-body-bytes` and `skip-hosts` are optional. Box checks the
-helper's program as it checks a secret source's, before it stores the record. A table stores the
+response table, `max-body-bytes` and `skip-hosts` are optional. `[enrichment] root`, required
+beside a table and refused without one, names the absolute folder that holds each helper's program
+and what it runs on. Each program must lie beneath it. Box keeps the whole folder from every
+workload, as it keeps the box directory, and refuses a grant that reaches into it or a folder grant
+that holds it. Box checks the helper's program as it checks a secret source's, before it stores the
+record. A table stores the
 record at version 47. Box asks a helper only when a rule reads its entry and the answer can change
 the decision, and prints one `B0217` line for each table at startup. See
 [ask an enrichment helper about each host](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-host)

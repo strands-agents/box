@@ -178,7 +178,9 @@ Internationalized domains reach the gateway in punycode form, which rules must a
 Before the first `net:connect` decision on a host, the policy engine, in the box's trusted
 process, can ask each `[enrichment.<name>]` helper that some rule reads about the host's DNS
 name. The helper is a host program that Box starts once per run, outside every sandbox, and speaks
-JSON lines to over its stdin and stdout. It grants nothing: its answer is a fact on the request, and the authored policy
+JSON lines to over its stdin and stdout. Its program lies in the folder that `[enrichment] root`
+names, which Box keeps from every workload as it keeps the box directory, so no workload can
+change the program or anything else in that folder. It grants nothing: its answer is a fact on the request, and the authored policy
 decides, including what an unanswered question means. See [every decision is local, and an
 enrichment helper is the one outside call](decisions.md#every-decision-is-local-and-in-process).
 [Ask an enrichment helper about each

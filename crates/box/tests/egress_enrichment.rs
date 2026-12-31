@@ -24,31 +24,63 @@ forbid(principal, action == Box::Action::"net:connect", resource)
 when { context.input.host like "*.exfil.invalid" };
 "#;
 
-/// The helper's files: its blocklist, and the file it appends each question's host to.
+/// A policy that permits every action, so each refusal below comes from beneath policy.
+const PERMISSIVE_POLICY: &str = "permit(principal, action, resource);";
+
+/// The helper's files, in the folder that a table names as `[enrichment] root`: its program, a
+/// link to the blocklist helper; its blocklist; and the file it appends each question's host to.
 struct Helper {
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
+    root: PathBuf,
+    program: PathBuf,
     blocklist: PathBuf,
     calls: PathBuf,
 }
 
 impl Helper {
-    /// A blocklist that labels `evil.invalid`.
+    /// A blocklist that labels `evil.invalid`, in a root of its own.
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("a helper directory");
-        let blocklist = directory.path().join("blocklist.txt");
-        std::fs::write(&blocklist, "evil.invalid malware\n").expect("the blocklist writes");
-        let calls = directory.path().join("calls.txt");
+        // Resolved, because a grant and a refusal name the path the kernel checks.
+        let root = directory.path().canonicalize().expect("the root resolves");
         Self {
-            _directory: directory,
-            blocklist,
-            calls,
+            _directory: Some(directory),
+            ..Self::in_root(&root, "")
         }
     }
 
+    /// A second helper in `other`'s root, whose files start with `prefix`.
+    fn beside(other: &Self, prefix: &str) -> Self {
+        Self::in_root(&other.root, prefix)
+    }
+
+    fn in_root(root: &Path, prefix: &str) -> Self {
+        let program = root.join(format!("{prefix}box-enrichment-blocklist"));
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_box-enrichment-blocklist"), &program)
+            .expect("the program links");
+        let blocklist = root.join(format!("{prefix}blocklist.txt"));
+        std::fs::write(&blocklist, "evil.invalid malware\n").expect("the blocklist writes");
+        Self {
+            _directory: None,
+            root: root.to_path_buf(),
+            program,
+            blocklist,
+            calls: root.join(format!("{prefix}calls.txt")),
+        }
+    }
+
+    /// The `[enrichment]` table that names this helper's root.
+    fn header(&self) -> String {
+        format!(
+            "[enrichment]\nroot = {:?}\n",
+            self.root.display().to_string()
+        )
+    }
+
     /// The `[enrichment.<name>]` table that runs this helper with `flags`, and `extra` keys.
-    fn table(&self, name: &str, flags: &[&str], extra: &str) -> String {
+    fn entry(&self, name: &str, flags: &[&str], extra: &str) -> String {
         let mut command = vec![
-            env!("CARGO_BIN_EXE_box-enrichment-blocklist").to_string(),
+            self.program.display().to_string(),
             self.blocklist.display().to_string(),
             "--calls".to_string(),
             self.calls.display().to_string(),
@@ -58,6 +90,11 @@ impl Helper {
             "[enrichment.{name}]\nprotocol = \"box.enrichment.v1\"\ncommand = {command:?}\n\
              subject = \"host\"\nlabels = [\"malware\"]\nmin-confidence = \"high\"\n{extra}"
         )
+    }
+
+    /// [`Self::header`], then [`Self::entry`].
+    fn table(&self, name: &str, flags: &[&str], extra: &str) -> String {
+        format!("{}{}", self.header(), self.entry(name, flags, extra))
     }
 
     /// Each host the helper was asked about, in order.
@@ -168,7 +205,7 @@ fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
             "note[B0217]: [enrichment.threat] sends {} the DNS name of each host the workload \
              connects to, before policy decides the connection; the helper runs outside every \
              sandbox.",
-            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+            helper.program.display()
         )),
         "the run discloses what leaves the box: {labelled}"
     );
@@ -448,7 +485,7 @@ fn a_body_answer_decides_its_request_and_stays_out_of_every_record() {
             "note[B0217]: [enrichment.pii] sends {} the body of each HTTP request the workload \
              sends, of at most 256 bytes, before policy decides the request; the helper runs \
              outside every sandbox.",
-            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+            helper.program.display()
         )),
         "the run discloses what leaves the box: {seen}"
     );
@@ -655,11 +692,11 @@ fn a_table_no_rule_reads_is_never_asked() {
         return;
     }
     let read = Helper::new();
-    let unread = Helper::new();
+    let unread = Helper::beside(&read, "unused-");
     let tables = format!(
         "{}{}",
         read.table("threat", &[], ""),
-        unread.table("unused", &[], "")
+        unread.entry("unused", &[], "")
     );
     let box_ = Request::with_config("enrichment-unused", THREAT_POLICY, &tables).expect();
 
@@ -698,8 +735,114 @@ fn a_table_no_rule_reads_is_never_asked() {
     }
 }
 
-/// A run whose agent may write the helper's program is refused before the box stores its record,
-/// because the workload could choose what the next run starts outside every sandbox.
+/// **A grant that reaches into `[enrichment] root`, or holds it, stops the run** before the box
+/// stores its record or starts a helper, whatever policy says: the root holds each helper's program and
+/// what it runs on, so no workload may read or change it. A grant that names a link in the root is
+/// refused too, though the link resolves outside it.
+#[test]
+fn a_grant_over_the_helper_root_is_refused() {
+    for case in ["into", "link", "alias", "around"] {
+        let outer = tempfile::tempdir().expect("a directory around the root");
+        // A grant names the path the kernel checks, which on macOS is not the temporary path itself.
+        let outer = outer.path().canonicalize().expect("the directory resolves");
+        let root = outer.join("helpers");
+        std::fs::create_dir(&root).expect("the root is created");
+        let helper = Helper::in_root(&root, "");
+        std::fs::write(root.join("model.txt"), "weights").expect("the helper's file writes");
+        // A file in the root, the program's link in the root, which resolves outside it, a link
+        // beside the root that resolves into it, and the folder that holds the root.
+        let granted = match case {
+            "into" => root.join("model.txt"),
+            "link" => helper.program.clone(),
+            "alias" => {
+                let alias = outer.join("alias");
+                std::os::unix::fs::symlink(root.join("model.txt"), &alias)
+                    .expect("a link beside the root");
+                alias
+            }
+            _ => outer.clone(),
+        };
+        let (configured, output) = Request::with_config(
+            &format!("enrich-root-{case}"),
+            PERMISSIVE_POLICY,
+            &helper.table("threat", &[], ""),
+        )
+        .agent_read(&[granted.as_path()])
+        .attempt();
+        let text = seen(&output);
+        assert!(!output.status.success(), "{case}: {text}");
+        assert!(
+            text.contains("the grant would expose `[enrichment] root`")
+                && helper.asked().is_empty(),
+            "{case}: the refusal names the root, and no helper started: {text}"
+        );
+        assert!(
+            stored_records(&configured.root()).is_empty(),
+            "{case}: the box stored no record before it refused: {text}"
+        );
+    }
+}
+
+/// **`[enrichment] root` is beneath the floor for every operation, whatever policy says.** Under a
+/// policy that permits everything, the Shell and Monty can neither read the root's files nor
+/// create one there, while a write beside the root goes through. The sandbox's own refusal of the
+/// root is `boundary::tests::each_boundary_refuses_the_helper_root_and_a_grant_over_it`.
+#[test]
+fn the_helper_root_is_beneath_the_floor_whatever_policy_says() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_policy("enrich-root-floor", PERMISSIVE_POLICY);
+    let root = request.operator_home().join("helpers");
+    std::fs::create_dir_all(&root).expect("the root is created");
+    let helper = Helper::in_root(&root, "");
+    let model = root.join("model.txt");
+    std::fs::write(&model, "weights").expect("the helper's file writes");
+    let other = request.operator_home().join("other.txt");
+    let box_ = request
+        .config_body(&helper.table("threat", &[], ""))
+        .expect();
+
+    let model = model.display().to_string();
+    let planted = root.join("planted").display().to_string();
+    let output = box_.bash(&format!(
+        "zsh -c 'cat {model}'; printf 'shell-read=%s\\n' \"$?\"\n\
+         zsh -c 'printf x > {planted}'; printf 'shell-write=%s\\n' \"$?\"\n\
+         python3 -c 'open(\"{model}\").read()' 2>/dev/null; printf 'monty-read=%s\\n' \"$?\"\n\
+         python3 -c 'open(\"{planted}\", \"w\").write(\"x\")' 2>/dev/null; \
+         printf 'monty-write=%s\\n' \"$?\"\n\
+         zsh -c 'printf fine > {other}'; printf 'other=%s\\n' \"$?\"",
+        other = other.display()
+    ));
+    let text = String::from_utf8_lossy(&output.stdout);
+    for refused in ["shell-read", "shell-write", "monty-read", "monty-write"] {
+        assert!(
+            text.contains(&format!("{refused}=")) && !text.contains(&format!("{refused}=0")),
+            "{refused} is refused: {text}{}",
+            seen(&output)
+        );
+    }
+    assert!(
+        !text.contains("weights"),
+        "no read reached the file: {text}"
+    );
+    assert!(
+        text.contains("other=0"),
+        "a write beside the root goes through: {text}"
+    );
+    assert!(
+        !root.join("planted").exists(),
+        "nothing was created in the root"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other).expect("the other file"),
+        "fine"
+    );
+}
+
+/// A run whose agent may write the file that the helper's program, a link in the root, leads to
+/// is refused before the box stores its record, because the workload could choose what the next
+/// run starts outside every sandbox.
 #[test]
 fn a_grant_that_can_change_the_helper_is_refused() {
     let helper = Helper::new();
@@ -711,10 +854,10 @@ fn a_grant_that_can_change_the_helper_is_refused() {
         .expect("the directory resolves");
     let started = tempfile::tempdir().expect("a directory for the start marker");
     let marker = started.path().join("started");
-    let program = granted.join("helper");
+    let real = granted.join("helper");
     // The helper notes that it started, outside the agent's grants, before it runs the blocklist.
     std::fs::write(
-        &program,
+        &real,
         format!(
             "#!/bin/sh\ntouch '{}'\nexec '{}' \"$@\"\n",
             marker.display(),
@@ -722,13 +865,12 @@ fn a_grant_that_can_change_the_helper_is_refused() {
         ),
     )
     .expect("the helper writes");
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .expect("the helper is executable");
+    std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the helper is executable");
+    let program = helper.root.join("helper");
+    std::os::unix::fs::symlink(&real, &program).expect("the program links out of the root");
     let table = helper.table("threat", &[], "").replace(
-        env!("CARGO_BIN_EXE_box-enrichment-blocklist"),
+        &helper.program.display().to_string(),
         &program.display().to_string(),
     );
     let (configured, output) = Request::with_config("enrichment-writable", THREAT_POLICY, &table)
@@ -741,10 +883,7 @@ fn a_grant_that_can_change_the_helper_is_refused() {
         text.contains(&format!(
             "this write grant can change [enrichment.threat] command {} or its path. Keep the \
              program of each enrichment helper outside every process's write grants",
-            program
-                .canonicalize()
-                .expect("the program resolves")
-                .display()
+            real.display()
         )) && helper.asked().is_empty(),
         "the refusal names the helper's table and program, and no helper started: {text}"
     );
@@ -763,7 +902,10 @@ fn a_grant_that_reaches_a_path_the_helper_reads_is_refused() {
     let store = tempfile::tempdir().expect("the helper's store");
     // A grant names the path the kernel checks, which on macOS is not the temporary path itself.
     let store = store.path().canonicalize().expect("the store resolves");
-    let entry = store.display().to_string();
+    // The entry lies in the root, and links to a store outside it, which no grant may reach.
+    let link = helper.root.join("store");
+    std::os::unix::fs::symlink(&store, &link).expect("the store links");
+    let entry = link.display().to_string();
     let table = helper.table("threat", &[], &format!("reads = [{entry:?}]\n"));
     let (configured, output) = Request::with_config("enrichment-reads", THREAT_POLICY, &table)
         .agent_read(&[store.as_path()])
@@ -795,11 +937,6 @@ fn a_grant_that_can_change_a_file_the_helper_runs_is_refused() {
             .path()
             .canonicalize()
             .expect("the directory resolves");
-        let outside = tempfile::tempdir().expect("a directory outside the grants");
-        let outside = outside
-            .path()
-            .canonicalize()
-            .expect("the directory resolves");
         let started = tempfile::tempdir().expect("a directory for the start marker");
         let marker = started.path().join("started");
         let body = format!(
@@ -810,14 +947,21 @@ fn a_grant_that_can_change_a_file_the_helper_runs_is_refused() {
         let (program, place) = if case == "script" {
             let script = granted.join("helper.sh");
             std::fs::write(&script, &body).expect("the script writes");
+            // The program lies in the root, as a link to the shell that runs the script.
+            let shell = helper.root.join("sh");
+            std::os::unix::fs::symlink("/bin/sh", &shell).expect("the shell links");
             (
-                format!("\"/bin/sh\", {:?}", script.display().to_string()),
+                format!(
+                    "{:?}, {:?}",
+                    shell.display().to_string(),
+                    script.display().to_string()
+                ),
                 script,
             )
         } else {
             let interpreter = granted.join("interpreter");
             std::fs::write(&interpreter, &body).expect("the interpreter writes");
-            let program = outside.join("helper");
+            let program = helper.root.join("helper");
             std::fs::write(&program, format!("#!{}\n", interpreter.display()))
                 .expect("the helper writes");
             std::fs::set_permissions(
@@ -828,7 +972,7 @@ fn a_grant_that_can_change_a_file_the_helper_runs_is_refused() {
             (format!("{:?}", program.display().to_string()), interpreter)
         };
         let table = helper.table("threat", &[], "").replace(
-            &format!("{:?}", env!("CARGO_BIN_EXE_box-enrichment-blocklist")),
+            &format!("{:?}", helper.program.display().to_string()),
             &program,
         );
         let name = match case {

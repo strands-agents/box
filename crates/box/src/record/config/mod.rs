@@ -865,8 +865,8 @@ pub(crate) struct Record {
     pub(crate) telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
 
     /// The enrichment helpers this box asks about each host, request body, or response body.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) enrichment: BTreeMap<String, enrichment::EnrichmentEntry>,
+    #[serde(default, skip_serializing_if = "enrichment::is_unset")]
+    pub(crate) enrichment: enrichment::Enrichment,
 }
 
 /// The ordinary record format; native enforcement uses version 22. Version 28 adds `backends` to an
@@ -2033,7 +2033,7 @@ struct ConfigFile {
 
     /// The enrichment helpers Box asks about each host, request body, or response body.
     #[serde(default)]
-    enrichment: BTreeMap<String, enrichment::EnrichmentEntry>,
+    enrichment: enrichment::Enrichment,
 }
 
 impl ConfigFile {
@@ -2623,7 +2623,7 @@ mod tests {
             mcp: Vec::new(),
             contained_mcp: BTreeMap::new(),
             telemetry: std::collections::BTreeMap::new(),
-            enrichment: std::collections::BTreeMap::new(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }
@@ -2870,7 +2870,7 @@ native-filesystem-policy = false
     #[test]
     fn a_stored_table_this_build_cannot_honor_is_refused_when_the_box_opens() {
         let mut stored = pinned_record("");
-        stored.enrichment = BTreeMap::from([(
+        *stored.enrichment = BTreeMap::from([(
             "threat".to_string(),
             toml::from_str(
                 "protocol = \"box.enrichment.v2\"\ncommand = [\"/bin/cat\"]\n\
@@ -2878,6 +2878,7 @@ native-filesystem-policy = false
             )
             .expect("the entry parses"),
         )]);
+        stored.enrichment.root = Some("/bin".to_string());
         stored.version = ENRICHMENT_RECORD_VERSION;
 
         let error = Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml"))

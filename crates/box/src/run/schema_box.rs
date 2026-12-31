@@ -103,6 +103,7 @@ fn refuse_box_state(approved: &ApprovedReach, box_dir: &Path) -> Result<(), Conf
     let guard = GuardedBoxState {
         private: &box_dir.join(PRIVATE_DIRECTORY),
         box_directory: box_dir,
+        helper_root: None,
     };
     for (table, grant) in approved.grants() {
         guard

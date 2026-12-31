@@ -26,7 +26,7 @@ use crate::error::{BoxError, ConfigError};
 use crate::record::config::enrichment::{Confidence, EnrichmentEntry, Subject, names_host};
 use crate::record::config::{AuthoritySource, Record};
 use crate::run::commands::ConfiguredCommands;
-use crate::run::contain::boundary::judge_lists;
+use crate::run::contain::boundary::{judge_lists, require_helper_root_absent};
 
 /// What a helper answered about one subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,11 +90,26 @@ pub(crate) fn check_helpers(
     if record.enrichment.is_empty() {
         return Ok(());
     }
+    let root = crate::record::config::enrichment::host_root(&record.enrichment, &record.box_dir)?;
     let commands = ConfiguredCommands::of_enrichment_helpers(&record.enrichment)?;
     let tables = record.process_tables();
     for table in &tables.tables {
         let reach = judge_lists(&table.spec, &table.name, &tables, protected_sources)?;
         commands.validate_reach(&table.name, &reach)?;
+        if let Some(root) = &root {
+            // As written too, so a grant that names a link in the root is refused, wherever the
+            // link leads.
+            for grant in &reach.grants {
+                for path in [&grant.resolved, &grant.lexical] {
+                    require_helper_root_absent(path, grant.operation, grant.scope, root).map_err(
+                        |error| ConfigError::Process {
+                            table: table.name.clone(),
+                            reason: error.to_string(),
+                        },
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
