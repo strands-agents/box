@@ -714,10 +714,6 @@ pub(crate) struct HostedBox {
     /// raced against the broker and the registry in [`stopped`](Self::stopped).
     coordinator_fatal: tokio::sync::mpsc::UnboundedReceiver<BoxError>,
 
-    /// The way to end this run with a failure; weak, because the coordinator's end is an answer too.
-    #[cfg(target_os = "macos")]
-    fatal: tokio::sync::mpsc::WeakUnboundedSender<BoxError>,
-
     /// The egress gateway. Shutdown joins its listener and connection workers after the broker.
     _proxy: Option<MitmHandle>,
 
@@ -933,8 +929,6 @@ impl HostedBox {
         // verdict reaches this box's supervision through `stopped`.
         let remote_mcp_servers: Vec<(String, String)> = record.mcp_servers();
         let (coordinator_fatal_sender, coordinator_fatal) = tokio::sync::mpsc::unbounded_channel();
-        #[cfg(target_os = "macos")]
-        let fatal = coordinator_fatal_sender.downgrade();
         let mut doors = BTreeSet::from([DiscoveryDoor::Stdio]);
         if !remote_mcp_servers.is_empty() {
             doors.insert(DiscoveryDoor::Egress);
@@ -1186,8 +1180,6 @@ impl HostedBox {
             ))]
             _file_monitor: file_monitor,
             coordinator_fatal,
-            #[cfg(target_os = "macos")]
-            fatal,
             _proxy: Some(proxy),
             _history_flusher: Some(history_flusher),
             #[cfg(test)]
@@ -1302,12 +1294,13 @@ impl HostedBox {
         agent: u32,
         launched: impl FnOnce() + Send + 'static,
     ) -> impl FnOnce() + Send + 'static {
-        let (mark, fatal) = (self.attachment.run_mark, self.fatal.clone());
+        let mark = self.attachment.run_mark;
+        let registry = self.discovery.as_ref().map(|host| host.registry());
         move || {
             if let Err(source) = mark.require_on(agent)
-                && let Some(fatal) = fatal.upgrade()
+                && let Some(registry) = registry
             {
-                let _ = fatal.send(crate::error::SuperviseError::Outlived { source }.into());
+                registry.fatal(crate::error::SuperviseError::Outlived { source }.into());
             }
             launched();
         }

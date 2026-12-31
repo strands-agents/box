@@ -496,7 +496,8 @@ impl DiscoveryRegistry {
         }
     }
 
-    fn fatal(&self, error: crate::error::BoxError) {
+    /// Start nothing more, and end the run with `error`.
+    pub(crate) fn fatal(&self, error: crate::error::BoxError) {
         self.close();
         let _ = self.fatal.send(error);
     }
