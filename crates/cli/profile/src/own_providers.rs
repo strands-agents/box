@@ -128,7 +128,11 @@ impl Row {
         let mut own = vec![&self.api_key, &self.headers];
         own.extend(&self.address);
         if !self.key_headers.is_empty() {
-            own.extend([&self.package, &self.canonical]);
+            let names = [&self.package, &self.canonical];
+            if names.into_iter().any(is_here) {
+                return (!value.is_string()).then_some(field);
+            }
+            own.extend(names);
         }
         if own.iter().any(|own| is_here(own)) {
             return None;
@@ -213,7 +217,7 @@ pub fn bring_in(
     resolved: &mut Resolved,
     layers: &[Layer],
     logins: &SavedLogins,
-    sources: &impl Sources,
+    sources: &mut impl Sources,
     home: &Path,
 ) {
     let mut lines: Vec<String> = Vec::new();
@@ -222,11 +226,15 @@ pub fn bring_in(
         let target = resolved.storage.files[table.copy].edit.as_ref();
         let kind = target.map_or(Format::Json, |edit| edit.kind);
         for (file, refused) in &table.files {
-            let document = match refused {
-                Some(why) => Err(why.as_str()),
-                // not the words of a parser, which can hold a line of the file
-                None => read(file).and_then(|text| kind.parse(&text).map_err(|_| UNREADABLE)),
+            let checked = match refused {
+                Some(why) => Err(why.clone()),
+                None => sources.check_settings(file),
             };
+            let document = checked.and_then(|()| {
+                let text = read(file).map_err(str::to_string)?;
+                // not the words of a parser, which can hold a line of the file
+                kind.parse(&text).map_err(|_| UNREADABLE.to_string())
+            });
             match document {
                 Ok(document) => {
                     let providers = at(&document, &table.row.key).and_then(Value::as_object);
@@ -256,7 +264,7 @@ pub fn bring_in(
         resolved,
         layers,
         logins,
-        sources,
+        sources: &*sources,
         credentials: Credentials::of(&declared, &resolved.source_owners),
         routes: toml::Table::new(),
     };

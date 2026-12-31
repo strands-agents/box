@@ -160,6 +160,22 @@ impl OptionalRoutes {
         lines
     }
 
+    /// What a run says at a terminal, where its report is not on the screen: each host that the operator's
+    /// own settings open, and what stays out.
+    pub fn lines_at_a_terminal(&self) -> Vec<String> {
+        let own = self.own_providers.iter();
+        let own: Vec<&str> = own
+            .map(String::as_str)
+            .filter(|line| !line.starts_with(OUT))
+            .collect();
+        let own = (!own.is_empty()).then(|| own.join(", "));
+        let out = self
+            .lines()
+            .into_iter()
+            .filter(|line| line.starts_with(OUT));
+        own.into_iter().chain(out).collect()
+    }
+
     /// What to do when a key failed, if a variable brought in a route that signs with AWS credentials:
     /// the reason of the AWS SDK names no variable.
     pub fn way_out(&self) -> Option<String> {
@@ -192,6 +208,8 @@ type StandIn = (String, Option<String>, Option<String>);
 struct Destination {
     text: String,
     host: String,
+    /// The one port that the policy opens for it.
+    port: String,
     /// Whether it takes each path and port of its host.
     whole_host: bool,
     /// The `secret.ref` of its key.
@@ -239,6 +257,7 @@ fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = D
     let destinations = strings_in(entry.get("destinations")).into_iter();
     destinations.map(move |text| {
         let (host, port) = authority(text);
+        let opened = port.unwrap_or("443").to_string();
         // no port means 443 and 80, and a path ends the same with a `/`
         let port = port.filter(|port| ["443", "80"].contains(port));
         let rest = &text[host.len() + port.map_or(0, |port| port.len() + 1)..];
@@ -247,6 +266,7 @@ fn destinations(entry: &toml::Value, whole_host: bool) -> impl Iterator<Item = D
         Destination {
             text: format!("{host}{rest}"),
             host,
+            port: opened,
             whole_host: whole_host || rest.is_empty() || text.contains('*'),
             key: key.clone(),
         }
@@ -321,11 +341,12 @@ pub(crate) fn served<'a>(
         .map(|(variable, ..)| variable)
 }
 
-/// Whether `wide` sends the same keys as `narrow`, and to all that `narrow` names.
+/// Whether `wide` sends the same keys as `narrow`, and to all that `narrow` names, on the same port.
 pub(crate) fn covers(wide: &toml::Value, narrow: &toml::Value) -> bool {
     let has_same = |key: &str| wide.get(key) == narrow.get(key);
-    let held =
-        |one: &Destination| destinations(wide, false).any(|wide| holds(&wide.text, &one.text));
+    let held = |one: &Destination| {
+        destinations(wide, false).any(|wide| wide.port == one.port && holds(&wide.text, &one.text))
+    };
     has_same("secret")
         && has_same("credential")
         && destinations(narrow, false).all(|one| held(&one))

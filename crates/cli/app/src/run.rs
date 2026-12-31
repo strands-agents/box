@@ -480,7 +480,7 @@ fn compile_once(
             line: None,
             reason,
         })?;
-    own_providers::bring_in(&mut resolved, &layers, logins, &sources, &host.home);
+    own_providers::bring_in(&mut resolved, &layers, logins, &mut sources, &host.home);
     logins.leave_out(&layers, &mut resolved);
     let saved_logins = logins.clone();
     if let Some(observations) = settings.observations.as_deref_mut() {
@@ -2852,8 +2852,7 @@ impl Launch {
     fn run_inner(&self, events: Option<strands_box::RunEventSender>) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
             // the report goes to the run's log
-            let out = |line: &String| line.starts_with("not in the box: ");
-            for line in self.optional_routes.lines().into_iter().filter(out) {
+            for line in self.optional_routes.lines_at_a_terminal() {
                 eprintln!("box: optional routes: {line}");
             }
             terminal::run(self, events, |options| {

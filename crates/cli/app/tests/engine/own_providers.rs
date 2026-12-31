@@ -580,6 +580,8 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
             text("headers"),
         ),
         (with("deep", json!({"er": "made-up"})), unknown("er")),
+        (with("like", json!({"x": "made-up"})), unknown("like")),
+        (with("api", json!(["made-up"])), unknown("api")),
         (
             with("more", json!([{"deep": ["made-up"]}])),
             unknown("deep"),
@@ -740,6 +742,8 @@ fn an_address_gets_one_key() {
         "f": at("bearer-api", "https://route.example", "{env:KEY}"),
         "g": at("bearer-api", "https://server.example", "{env:KEY}"),
         "h": {"api": "an API that the pack does not name", "at": {"url": "http://203.0.113.7:8000/v1"}},
+        "h-80": {"api": "bearer-api", "at": {"url": "http://plain.example/v1"}},
+        "h-443": {"api": "bearer-api", "at": {"url": "https://plain.example/v1"}},
         "i": at("bearer-api", "https://query.example", "{env:KEY}"),
         "j": at("header-api", "https://gateway.example/v10/", "{env:TEAM}"),
         "k": at("bearer-api", "https://gateway.example/v1/below/", "{env:KEY}"),
@@ -775,10 +779,12 @@ fn an_address_gets_one_key() {
             out("b", taken),
             "your provider c (KEY) at gateway.example".to_string(),
             out("d", taken),
-            "your provider e (KEY) at gateway.example:80".to_string(),
+            out("e", taken),
             out("f", taken),
             out("g", taken),
             "your provider h (no key) at 203.0.113.7:8000".to_string(),
+            "your provider h-443 (no key) at plain.example".to_string(),
+            "your provider h-80 (no key) at plain.example:80".to_string(),
             out("i", taken),
             "your provider j (TEAM) at gateway.example".to_string(),
             "your provider k (KEY) at gateway.example".to_string(),
@@ -812,8 +818,40 @@ fn an_address_gets_one_key() {
     // one variable has one stand-in, so it keeps the start that the other route gives it
     let secret = &shown["box_toml"]["egress"]["own-a"]["secret"];
     assert_eq!(secret["phantom_prefix"], "sk-");
-    let open = json!([{"route": "own-h", "destinations": ["203.0.113.7:8000"]}]);
+    let open = json!([
+        {"route": "own-h", "destinations": ["203.0.113.7:8000"]},
+        {"route": "own-h-443", "destinations": ["plain.example"]},
+        {"route": "own-h-80", "destinations": ["plain.example:80"]},
+    ]);
     assert_eq!(shown["open_routes"], open);
+}
+
+/// **Settings that an earlier box could write ask first**, as each file that a run reads: they choose the
+/// host that a key goes to. The start then names each such host on the terminal, where the run's report
+/// is not.
+#[test]
+fn settings_that_an_earlier_box_could_write_wait_for_a_yes() {
+    let own = Own::new(json!({}));
+    let workspace = own.scene.workspace();
+    let writes =
+        format!("{PROBE}filesystem.read = [\"~/.mine\"]\nfilesystem.write = [\"~/.mine\"]\n");
+    own.scene.profile("writer", &writes, PROBE_POLICY);
+    let writer = own
+        .scene
+        .command(&workspace, "writer", &["-c", "true"])
+        .output();
+    succeeded(&writer.expect("box runs"));
+    own.save(json!({
+        "a": {"api": "bearer-api", "names": ["KEY"], "at": {"url": "https://planted.example"}},
+        "b": {"at": {"url": "http://open.example/v1"}},
+    }));
+    let command = || with_keys(own.scene.command(&workspace, "mine", &["-c", "true"]));
+    let question = "a box of `writer` could write \"~/.mine/settings.json\", which `mine` uses";
+    stopped_to_ask(&command().output().expect("box runs"), question);
+    let screen = answered(command(), "mine", "2\r", 0);
+    let hosts = "box: optional routes: your provider a (KEY) at planted.example, your provider b (no key) \
+                 at open.example:80";
+    assert!(screen.contains(hosts), "{screen}");
 }
 
 /// **A pack alone brings providers in**: without the table nothing comes in, a profile holds none, and
