@@ -6601,8 +6601,8 @@ mod on_the_host {
         let host = FakeHost::new();
         let moved = moved_box_home(&host);
         moved_profile(&host, &moved)
-            .with("claude")
-            .with("bedrock")
+            .with("codex")
+            .with("bedrock-mantle")
             .create()
             .expect("a profile")
             .write(false)
@@ -6613,7 +6613,7 @@ mod on_the_host {
         let error = host
             .launcher()
             .box_home(&moved)
-            .prepare("claude", &host.project(), None)
+            .prepare("codex", &host.project(), None)
             .expect_err("a refusal");
         assert!(matches!(error, Error::Symlink { .. }), "{error}");
         assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);
@@ -6657,20 +6657,20 @@ mod on_the_host {
     fn a_linked_storage_directory_is_refused() {
         let host = FakeHost::new();
         host.profile()
-            .with("claude")
-            .with("bedrock")
+            .with("codex")
+            .with("bedrock-mantle")
             .create()
             .expect("a profile")
             .write(false)
             .expect("a write");
-        let storage = storage_root(&host.home().join(".strands/box"), "claude");
+        let storage = storage_root(&host.home().join(".strands/box"), "codex");
         std::fs::create_dir_all(storage.join("agent")).expect("a storage root");
-        let elsewhere = host.home().join(".claude");
+        let elsewhere = host.home().join(".codex");
         std::fs::create_dir_all(&elsewhere).expect("a directory");
-        std::os::unix::fs::symlink(&elsewhere, storage.join("agent/config")).expect("a link");
+        std::os::unix::fs::symlink(&elsewhere, storage.join("agent/home")).expect("a link");
         let error = host
             .launcher()
-            .prepare("claude", &host.project(), None)
+            .prepare("codex", &host.project(), None)
             .expect_err("a refusal");
         assert!(matches!(error, Error::Symlink { .. }), "{error}");
         let runs = host.home().join(".strands/box/r");
