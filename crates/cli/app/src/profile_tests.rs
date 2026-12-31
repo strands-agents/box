@@ -10828,8 +10828,8 @@ fn a_git_input_has_the_operators_value_or_says_why_not() {
     let scene = Scene::new();
     scene.share(
         "who",
-        "[inputs.name]\nfrom = 'git:user.name'\ndefault = 'Nobody'\n\
-         [inputs.mail]\nfrom = 'git:user.email'\ndefault = 'none'\n",
+        "[inputs.name]\nfrom = 'git:user.name'\npattern = '[^[:cntrl:]]+'\ndefault = 'Nobody'\n\
+         [inputs.mail]\nfrom = 'git:user.email'\npattern = '[^[:cntrl:]]+'\ndefault = 'none'\n",
     );
     let text = "packs = ['@box/who']\n[agent]\n\
                 command = ['/bin/x', '${{ inputs.name }}', '${{ inputs.mail }}']";
@@ -16019,8 +16019,7 @@ fn absolute_mcp_commands_resolve_each_launchers_selected_installation() {
 /// `fetch`'s `prefix` state.
 const LAUNCHER_CACHE_PROFILE: &str = "packs = ['@box/agent', '@box/npx']\n\
      [agent]\ncommand = ['/usr/bin/true']\n[storage]\ndirectories = ['config']\n\
-     [tool.fetch]\ncommand = ['/usr/bin/true']\nstorage.directories = ['prefix', 'fixed']\n\
-     filesystem.write = ['${{ storage.prefix }}']";
+     [tool.fetch]\ncommand = ['/usr/bin/true']\nstorage.directories = ['prefix']";
 
 /// A scene whose host file names the server `memory`, which `npx` starts.
 fn launcher_cache_scene() -> (Scene, PathBuf) {
@@ -16042,12 +16041,10 @@ fn launcher_cache_scene() -> (Scene, PathBuf) {
 #[test]
 fn the_box_home_forbids_cover_launcher_caches_and_spare_storage_and_tool_states() {
     let (scene, bin) = launcher_cache_scene();
+    let text = LAUNCHER_CACHE_PROFILE.replace("['prefix']", "['prefix', 'fixed']")
+        + "\nfilesystem.write = ['${{ storage.prefix }}']";
     let (resolved, compiled) = scene
-        .compile_using(
-            &profile(LAUNCHER_CACHE_PROFILE),
-            &mut OnPath(bin),
-            "/usr/bin:/bin",
-        )
+        .compile_using(&profile(&text), &mut OnPath(bin), "/usr/bin:/bin")
         .expect("a compile");
     let root = &resolved.storage.root;
     let cache = root.join("mcp-cache/npx");
