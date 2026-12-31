@@ -7,7 +7,7 @@
 //! | A response is scanned by its host and port, so the request-side treatment applies to every request to that host and port, whether or not a route matched its path | `CapabilitySet::scans_host` decides; `CapabilitySet::prepare_scanned_request` applies it on both request paths, the whole-response rule below included |
 //! | A response's header names are checked against the same list of scrubbers its header values and body are scanned with, never a list built for names | `names_hold_a_credential` reads that list on both response paths, and on the streamed path before `for_status` drops a form |
 //! | A response is scanned as one body, so a `GET` or `HEAD` whose response is scanned leaves without its range fields, and a partial response to a request with any method is refused; a request with another method keeps its fields, which on a write say where its bytes go; a request that only a signer edits keeps its fields and its partial response, so a ranged read on a signed route still works, and that response is scanned in the parts the server sends | `credential::whole_response_edits` removes the fields from a `GET` or `HEAD` before any signer runs; `ExchangeResponse::expect_whole` marks the exchange; `credential::partial_response` names the marks of a response that is a range of bytes, and passes one whose `Content-Range` counts in another unit; `ExchangeResponse::controls` refuses one on a marked exchange, and `CredentialCapability::on_response`, which sees no request, refuses one on every route its pattern matches and its vault does not sign; `CapabilitySet::apply_to_response` refuses one from another path of a scanned host and port that no signer of the set signs |
-//! | A response is scanned as plain bytes, so a request that gets a credential leaves without `Accept-Charset`, and a response to it with a body is refused when a `Content-Type` names a charset the scan does not read, or when the body starts with a UTF-16 or UTF-32 byte-order mark | `CredentialCapability::edits_for` removes the field, and `credential::headers_for_signing` leaves it out of a signature; `credential::unread_charset` reads every `Content-Type` against `charset::reads_as_ascii`; `ExchangeResponse::controls` asks for an empty body and sets `ResponseControls::refuses_wide_mark`, which makes the live path end such a body with an error in place of its first byte, since a `403` would need the body read before its release is claimed; `CredentialCapability::on_response` refuses both |
+//! | A response's bytes are scanned for a credential as written and with zero bytes between its characters, as UTF-16 and UTF-32 write it, so a request that gets a credential leaves without `Accept-Charset`, and a response to it with a body is refused when a `Content-Type` names a charset the scan cannot read, which writes ASCII characters as other bytes or puts bytes between them | `CredentialCapability::edits_for` removes the field, and `credential::headers_for_signing` leaves it out of a signature; `credentials::ResponseRedactor` searches for both forms; `credential::unread_charset` reads every `Content-Type` against `charset::hides_ascii`; `ExchangeResponse::controls` asks for an empty body, and `CredentialCapability::on_response` refuses one that is not |
 
 mod credential;
 mod host;
@@ -135,8 +135,6 @@ impl ExchangeResponse {
             .collect();
         let requires_empty_body = credential::content_encoding(headers).is_some()
             || credential::unread_charset(headers).is_some();
-        // A partial response is delivered without the mark check, wherever its range starts.
-        let refuses_wide_mark = credential::partial_response(status, headers).is_none();
         let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);
         for mutation in fold(vec![Ok(edits)]).map_err(ResponseRefusal::Edit)? {
@@ -145,7 +143,6 @@ impl ExchangeResponse {
         Ok(ResponseControls {
             redactors,
             requires_empty_body,
-            refuses_wide_mark,
         })
     }
 }
@@ -242,9 +239,6 @@ fn writes_host(written: &str, host: &str) -> bool {
 pub(crate) struct ResponseControls {
     pub(crate) redactors: Vec<credentials::ResponseRedactor>,
     pub(crate) requires_empty_body: bool,
-    /// Whether a body that starts with a UTF-16 or UTF-32 byte-order mark ends with an error in
-    /// place of its first byte.
-    pub(crate) refuses_wide_mark: bool,
 }
 
 /// The credential capabilities the gateway applies. Several capabilities on one destination pattern
@@ -2945,14 +2939,13 @@ mod tests {
                 req.target.port = port;
                 req.target.path = path.to_string();
                 let mut wide = HeaderMap::new();
-                wide.append("Content-Type", "application/json; charset=utf-16");
+                wide.append("Content-Type", "application/json; charset=utf-7");
                 let controls = set
                     .apply_exchange_request(&mut req)
                     .unwrap()
                     .controls(200, &mut wide)
                     .unwrap();
                 assert!(controls.requires_empty_body, "{host}:{port}{path}");
-                assert!(controls.refuses_wide_mark, "{host}:{port}{path}");
 
                 let mut req = request(host, HeaderMap::new());
                 req.target.port = port;
@@ -3181,21 +3174,25 @@ mod tests {
         }
 
         /// A matched exchange asks for an empty body when a `Content-Type` names a charset the
-        /// scan does not read, and always ends a body that starts with a wide byte-order mark;
-        /// an exchange no capability matches does neither.
+        /// scan cannot read, and for no other charset; an exchange no capability matches never
+        /// does.
         #[test]
         fn a_charset_the_scan_does_not_read_needs_an_empty_body_on_a_matched_exchange() {
             let (capability, phantom) = header_capability("api.example.com", "real-secret");
             let set = CapabilitySet::new(vec![capability]);
             for (content_types, must_be_empty) in [
-                (&["application/json; charset=utf-16"][..], true),
-                (&["application/json; charset=UTF-32BE"], true),
-                (&["text/plain; charset=utf-7"], true),
+                (&["application/json; charset=utf-7"][..], true),
+                (&["application/json; charset=IBM037"], true),
+                (&["text/plain; charset=iso-2022-jp"], true),
                 (
-                    &["text/plain; charset=utf-8", "text/plain; charset=utf-16"],
+                    &["text/plain; charset=utf-8", "text/plain; charset=utf-7"],
                     true,
                 ),
-                (&["text/plain; charset=utf-8; charset=utf-16"], true),
+                (&["text/plain; charset=utf-8; charset=utf-7"], true),
+                (&["application/json; charset=utf-16"], false),
+                (&["application/json; charset=UTF-32BE"], false),
+                (&["text/plain; charset=cp949"], false),
+                (&["text/plain; charset=undefined"], false),
                 (&["application/json; charset=utf-8"], false),
                 (&["text/html; charset=iso-8859-1"], false),
                 (&["application/json"], false),
@@ -3216,7 +3213,6 @@ mod tests {
                     controls.requires_empty_body, must_be_empty,
                     "{content_types:?}"
                 );
-                assert!(controls.refuses_wide_mark);
 
                 let off_route = set
                     .apply_exchange_request(&mut request("other.example.com", HeaderMap::new()))
@@ -3224,7 +3220,6 @@ mod tests {
                     .controls(200, &mut headers)
                     .unwrap();
                 assert!(!off_route.requires_empty_body, "{content_types:?}");
-                assert!(!off_route.refuses_wide_mark);
             }
         }
 
@@ -3235,14 +3230,13 @@ mod tests {
             let (app, _) = credential("DD-APPLICATION-KEY", "app-real", PhantomCheck::Optional);
             let set = CapabilitySet::new(vec![app]);
             let mut headers = HeaderMap::new();
-            headers.append("Content-Type", "application/json; charset=utf-16");
+            headers.append("Content-Type", "application/json; charset=utf-7");
             let controls = set
                 .apply_exchange_request(&mut request("api.datadoghq.com", HeaderMap::new()))
                 .unwrap()
                 .controls(200, &mut headers)
                 .unwrap();
             assert!(controls.requires_empty_body);
-            assert!(controls.refuses_wide_mark);
         }
 
         /// The exchange request leaves without `Accept-Charset` on a route, in any letter case,

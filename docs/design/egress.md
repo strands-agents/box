@@ -413,8 +413,7 @@ flowchart LR
    except on a request that only a signer edits.
    [Credentials](./credentials.md) says which those are. On every request whose response is
    scanned, a signer's too, it
-   [removes `Accept-Charset` and refuses a response in a charset it can't read](../user/egress.md#response-charset-on-a-credential-route);
-   a partial response that is delivered is not checked for a byte-order mark. A WebSocket's messages
+   [removes `Accept-Charset`, refuses a response in a charset it can't read, and finds a credential written in UTF-16 or UTF-32](../user/egress.md#response-charset-on-a-credential-route). A WebSocket's messages
    after its `101` pass unchanged, as [WebSocket](#websocket) describes. When the
    gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
    removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
