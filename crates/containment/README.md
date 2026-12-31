@@ -22,7 +22,7 @@ The public API describes one complete request and applies it once:
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
 | `Containment::apply(&config, egress_handoff, confirm_fd, native_filesystem_handoff)` | Detect the host backend and irreversibly contain the calling process. |
-| `RunMark`, `ContainmentConfig::mark` | The mark that every macOS sandbox of one run carries, `RunMark::require_on`, which refuses a running process that doesn't carry it, and `RunMark::end_processes`, which ends each process that carries it, wherever it moved. macOS only: `RunMark::draw`, `require_on`, and `end_processes` don't exist on other platforms, and Linux ignores a mark in a configuration. |
+| `RunMark`, `ContainmentConfig::mark` | The mark that every macOS sandbox of one run carries, `RunMark::require_on`, which refuses a running process that doesn't carry it, and `RunMark::end_processes`, with which the process that drew it ends each process that carries it, wherever it moved. macOS only: `RunMark::draw`, `require_on`, and `end_processes` don't exist on other platforms, and Linux ignores a mark in a configuration. |
 | `ContainmentError`, `Platform` | Matchable failure and platform values. |
 | `ForbiddenClass`, `ContainmentError::forbidden_class` | What a floor row protects, and the class of the row that refused a grant. |
 

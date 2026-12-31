@@ -139,14 +139,18 @@ every profile of one run carries the same mark, a rule for a name that Box draws
 
 No program serves the name, so the rule grants nothing. At the end of the run, after the process
 groups are gone and before the egress gateway waits for its open requests, Box asks the kernel two
-questions about each process of the Mac: may it look up the mark with `-not` added, and may it look up
-the mark?
+questions about each process that started after Box itself: may it look up the mark with `-not` added,
+and may it look up the mark?
 
 | A process | The mark and `-not` | The mark | Box |
 | --- | --- | --- | --- |
 | in a sandbox of this run | refused | allowed | kills it |
 | in any other sandbox, another box's included | refused | refused | leaves it |
 | in no sandbox, or in one that allows every name | allowed | allowed | leaves it |
+
+Every program of the run descends from Box, so an older process isn't one of them. macOS numbers processes in the order of
+their start, never gives a number twice, and keeps it over an exec. So Box passes over each process with
+a smaller number than its own, and no answer about one can end it.
 
 The order matters, because a process can change its sandbox between two questions. With the mark first,
 a program that enters a sandbox of its own there would answer as one of this run. A helper that another

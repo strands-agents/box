@@ -86,6 +86,8 @@ mod ending {
     /// What the looks of one run's end know so far.
     #[derive(Default)]
     struct Seen {
+        /// The [`Identity::process`] of the box, below which nothing is of the run; 0 asks about each process.
+        own: u64,
         /// The processes that are not of the run.
         others: HashSet<libc::pid_t>,
         /// The first failure to get an answer about a process, which stops no look.
@@ -181,6 +183,11 @@ mod ending {
                 let Some(asked) = identity(pid) else {
                     continue;
                 };
+                // older than the box, which drew the mark
+                if asked.process < seen.own {
+                    seen.others.insert(pid);
+                    continue;
+                }
                 let marks = self.marks(pid);
                 if matches!(marks, Ok(true)) {
                     // No name is read of a process outside the run.
@@ -206,14 +213,18 @@ mod ending {
         fn end(&self, limit: Duration) -> Result<BTreeMap<String, usize>, ContainmentError> {
             // The caller is in no sandbox. A check that finds the mark here would find it on every
             // program of the operator's too, so it ends nothing.
-            if self.marks(std::process::id() as libc::pid_t)? {
+            let this = std::process::id() as libc::pid_t;
+            if self.marks(this)? {
                 return Err(refused(
                     "box can't tell this run's programs from your other ones, so it stopped none. \
                      Some may still be running"
                         .to_string(),
                 ));
             }
-            let mut seen = Seen::default();
+            let mut seen = Seen {
+                own: identity(this).map_or(0, |own| own.process),
+                ..Seen::default()
+            };
             // Only a process that stays outlived its run.
             let settled = Instant::now() + SETTLE;
             while !self.each(&mut seen, |_| {})?.is_empty() && Instant::now() < settled {
@@ -303,8 +314,8 @@ mod ending {
             }
         }
 
-        /// End every process whose sandbox carries the mark, wherever it moved, and answer how many of
-        /// each program name were ended; an error once `limit` passed and one still ran.
+        /// End every process whose sandbox carries the mark that this process drew, wherever it moved, and
+        /// answer how many of each program name were ended; an error once `limit` passed and one still ran.
         pub fn end_processes(
             self,
             limit: Duration,
@@ -537,6 +548,26 @@ mod ending {
                 ended.expect("the run ends"),
                 BTreeMap::from([("sleep".to_string(), 1)])
             );
+        }
+
+        /// **A program that was there before the box is never ended**, whatever macOS answers about it.
+        #[test]
+        fn a_program_from_before_the_box_is_never_ended() {
+            use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+            static ASKED: AtomicU32 = AtomicU32::new(0);
+            /// The parent of this test carries the mark, and no other process does.
+            unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
+                let parent = std::os::unix::process::parent_id() as libc::pid_t;
+                (pid != parent || ASKED.fetch_add(1, SeqCst) % 3 != 1).into()
+            }
+            /// Reaches nothing, because the parent is a real program.
+            unsafe extern "C" fn signal(_: *mut AuditToken, _: c_int) -> c_int {
+                0
+            }
+            let mut marked = answered_by(check);
+            marked.signal = signal;
+            marked.end(Duration::ZERO).expect("nothing is of the run");
         }
 
         /// **The kill reaches the program that was asked about and no other**: with the version from before
