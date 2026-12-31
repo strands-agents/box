@@ -430,8 +430,11 @@ fn refuse_labels(entry: &EnrichmentEntry) -> Result<(), String> {
     }
 }
 
-/// Refuse a `pass-env` entry that is not a variable name, or that names `PATH`, `HOME`, or
-/// `PYTHONNOUSERSITE`.
+/// The loader variables Box refuses in `pass-env` beyond those it refuses a workload.
+const LOADER_VARIABLES: [&str; 2] = ["NODE_PATH", "RUBYLIB"];
+
+/// Refuse a `pass-env` entry that is not a variable name, that names `PATH`, `HOME`, or
+/// `PYTHONNOUSERSITE`, or that names a loader variable.
 fn refuse_pass_env(entry: &EnrichmentEntry) -> Result<(), String> {
     for variable in &entry.pass_env {
         if variable.is_empty()
@@ -446,6 +449,12 @@ fn refuse_pass_env(entry: &EnrichmentEntry) -> Result<(), String> {
         if matches!(variable.as_str(), "PATH" | "HOME" | "PYTHONNOUSERSITE") {
             return Err(format!(
                 "pass-env names {variable}, which every helper receives from Box"
+            ));
+        }
+        if super::env::loader_hook(variable) || LOADER_VARIABLES.contains(&variable.as_str()) {
+            return Err(format!(
+                "pass-env names {variable}, which makes a program load code; name the program, \
+                 or a wrapper that sets it, in `command`"
             ));
         }
     }
@@ -657,6 +666,34 @@ pub(crate) mod tests {
             (
                 format!("{TABLE}pass-env = [\"PYTHONNOUSERSITE\"]\n"),
                 "pass-env names PYTHONNOUSERSITE",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"PYTHONPATH\"]\n"),
+                "pass-env names PYTHONPATH, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"LD_PRELOAD\"]\n"),
+                "pass-env names LD_PRELOAD, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"DYLD_INSERT_LIBRARIES\"]\n"),
+                "pass-env names DYLD_INSERT_LIBRARIES, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"NODE_OPTIONS\"]\n"),
+                "pass-env names NODE_OPTIONS, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"BASH_ENV\"]\n"),
+                "pass-env names BASH_ENV, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"RUBYLIB\"]\n"),
+                "pass-env names RUBYLIB, which makes a program load code",
+            ),
+            (
+                format!("{TABLE}pass-env = [\"NODE_PATH\"]\n"),
+                "pass-env names NODE_PATH, which makes a program load code",
             ),
             (
                 format!("{TABLE}pass-env = [\"A-B\"]\n"),
