@@ -173,7 +173,11 @@ impl ShellSpec {
             )));
         }
         if let Some(spawner) = &self.host_spawner {
-            kernel = kernel.spawner(within(correlation, spawner.spawn()));
+            kernel = kernel.spawner(within(
+                correlation,
+                Arc::clone(&self.mcp_registry),
+                spawner.spawn(),
+            ));
         }
         let kernel = Arc::new(kernel);
         let mut shell =
@@ -226,15 +230,23 @@ impl ShellSpec {
     }
 }
 
-/// `spawner`, run inside one Call's trace context.
-fn within(
+/// `spawner`, run inside one Call's trace context and only until the box stops.
+pub(crate) fn within(
     correlation: telemetry::Correlation,
+    registry: Arc<DiscoveryRegistry>,
     spawner: box_shell::HostSpawner,
 ) -> box_shell::HostSpawner {
     Arc::new(move |spawn| {
         let correlation = correlation.clone();
+        let registry = Arc::clone(&registry);
         let spawned = spawner(spawn);
-        Box::pin(async move { correlation.scope(spawned).await })
+        Box::pin(async move {
+            // A script that gives no control back outlasts the run, and on macOS its tool could too.
+            if registry.is_closing() {
+                return Err(io::Error::other("the box is stopping"));
+            }
+            correlation.scope(spawned).await
+        })
     })
 }
 

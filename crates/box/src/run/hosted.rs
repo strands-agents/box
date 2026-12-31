@@ -1243,7 +1243,8 @@ impl HostedBox {
             discovery.close();
         }
         // The broker starts every tool and MCP server, and ends each with a grace of its own. One that
-        // still runs a script at the limit stays, and `shutdown` waits for it and looks again.
+        // still runs a script at the limit stays, but starts nothing after the close above; `shutdown`
+        // waits for it and looks again.
         if self
             .broker
             .as_mut()
@@ -2785,6 +2786,40 @@ when temporal {
         program.wait().expect("the program is collected");
         shutdown.expect("the box shuts down");
         assert!(ended.is_some(), "the program outlived the shutdown");
+    }
+
+    /// **A script that outlasts its run starts no tool**, because a second signal can end the box before
+    /// it looks for programs again.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_that_outlasts_its_run_starts_no_tool() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        let registry = hosted.discovery.as_ref().expect("discovery").registry();
+        let tool = crate::run::broker::shell::within(
+            telemetry::DecisionRecorder::discarding().request_context(),
+            registry,
+            Arc::new(|_| {
+                Box::pin(async {
+                    Ok(box_shell::HostSpawnOutcome {
+                        status: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }),
+        );
+        let start = || {
+            tool(box_shell::HostSpawn {
+                program: PathBuf::from("/usr/bin/true"),
+                invoked: PathBuf::from("true"),
+                args: Vec::new(),
+                cwd: PathBuf::from("/"),
+                stdin: None,
+            })
+        };
+        start().await.expect("the script of a live run starts one");
+        hosted.end_programs().expect("the run ends").report();
+        assert!(start().await.is_err(), "a tool started after the run ended");
     }
 
     /// **A run that cannot end each program it started fails, although its agent succeeded**: with no

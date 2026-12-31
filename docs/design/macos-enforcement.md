@@ -177,9 +177,10 @@ Five limits apply:
   `SIGHUP`, and `SIGQUIT` don't cut the end of the programs short: Box holds them back until the
   programs are gone, for about four seconds at most. `policy generate-schema` holds back no signal.
 - Box waits two seconds of those four for the Shell calls and MCP servers to stop, and then kills what
-  is left. A Shell call inside a long Python or Lua script, or a server start still under way, stops
-  only when it gives control back. A program that it starts after that ends with the rest of the
-  shutdown, unless a signal ends Box first.
+  is left. A Shell call inside a long Python or Lua script stops only when it gives control back, but
+  Box starts no tool and no MCP server for it once the agent's process group is gone. A start that was
+  under way then can take more than those two seconds, and its program carries no mark until it is in
+  its sandbox. Box looks for that one later in the shutdown, unless a signal ends Box first.
 - A tool's program that left its process group ends with the run, not with the tool. On Linux it
   ends with the tool.
 - Box reads the processes of the whole Mac to find its own. It reads no name, argument, or

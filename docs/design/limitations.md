@@ -103,10 +103,12 @@ Box does not provide the following protections:
   boundary](decisions.md#children-inherit-the-boundary).
 - On macOS, a program that left its process group keeps running when a signal that Box doesn't
   handle, such as `SIGKILL`, ends `strands-box run` itself. A `SIGINT`, `SIGTERM`, `SIGHUP`, or
-  `SIGQUIT` can leave one only when a Shell call or a server start goes on for more than two seconds
-  after the agent ended. Any signal that ends `policy generate-schema` can leave one that an MCP
-  server started. The program keeps its sandbox and the sandbox's grants until it exits. See [how a
-  run ends every program it started](macos-enforcement.md#how-a-run-ends-every-program-it-started).
+  `SIGQUIT` can leave one only when the start of a tool or an MCP server was under way as Box began to
+  end the run's programs, and takes more than two seconds. Any signal that ends
+  `policy generate-schema` can leave one that an MCP server started. The program keeps its sandbox and
+  the sandbox's grants until it exits.
+  See [how a run ends every program it
+  started](macos-enforcement.md#how-a-run-ends-every-program-it-started).
 - The hosting platform must isolate tenants on a shared machine. See [non-goals](tenets.md#non-goals).
 - Box relies on the kernel to enforce the sandbox. An exploit that defeats the kernel defeats the box. The same tenets exclude kernel exploits.
 - Ingress does not authenticate callers. See [who can reach the agent](ingress.md#who-can-reach-the-agent).
