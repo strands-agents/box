@@ -611,6 +611,48 @@ fn a_header_that_names_another_method_is_refused_on_a_credential_route() {
     }
 }
 
+/// The refusal comes before the checks a credential route adds, so a request that those checks
+/// would refuse as well gets the refusal that names the header.
+#[test]
+fn a_header_that_names_another_method_is_refused_before_the_checks_of_a_credential_route() {
+    const SECRET: &str = "fake-items-credential-0002";
+
+    // A plain `http://` request to a credential route is refused for its header, not for the
+    // credential that a plain request cannot carry.
+    let origin = PlainOrigin::start();
+    let (controls, _placeholder) = credential_route(&format!("{HOST}:{}", origin.port), SECRET);
+    let gateway = Gateway::start(Vec::new(), controls);
+
+    let reply = gateway.plain_exchange(&origin, "POST", "X-HTTP-Method-Override: DELETE\r\n");
+
+    assert_eq!(reply, refusal("X-HTTP-Method-Override"));
+    assert_eq!(origin.heads(), Vec::<String>::new());
+    assert_refusal_recorded(&gateway, "POST", "X-HTTP-Method-Override", "plain");
+
+    // A path that servers split in more than one way, on a route limited to a path, is refused
+    // for its header, not for the path.
+    let upstream = acting_upstream();
+    let pattern = format!("{HOST}:{}/items/*", upstream.port());
+    let (controls, placeholder) = credential_route(&pattern, SECRET);
+    let gateway = Gateway::start(vec![upstream.ca_pem()], controls);
+    let mut client = WorkloadClient::connect(gateway.port(), HOST, upstream.port());
+    client.send_request(
+        "POST",
+        "/items//42",
+        &[
+            ("Authorization", &format!("Bearer {placeholder}")),
+            ("X-HTTP-Method-Override", "DELETE"),
+        ],
+        b"",
+    );
+
+    assert_eq!(client.read_response(), refusal("X-HTTP-Method-Override"));
+    assert_eq!(upstream.request_count(), 0);
+    let records = gateway.request_records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].reason, refusal_reason("X-HTTP-Method-Override"));
+}
+
 /// A WebSocket handshake whose header names another method than its `GET` is refused with the
 /// same reply, and the server receives no handshake.
 #[test]
