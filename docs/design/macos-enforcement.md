@@ -148,9 +148,10 @@ and may it look up the mark?
 | in any other sandbox, another box's included | refused | refused | leaves it |
 | in no sandbox, or in one that allows every name | allowed | allowed | leaves it |
 
-Every program of the run descends from Box, so an older process isn't one of them. macOS numbers processes in the order of
-their start, never gives a number twice, and keeps it over an exec. So Box passes over each process with
-a smaller number than its own, and no answer about one can end it.
+Every program of the run starts after Box, whoever starts it. macOS gives each new process the next
+larger number, and an exec keeps the number: `forkproc` in `bsd/kern/kern_fork.c` of XNU, Apple's
+published kernel source. So Box passes over each process with a smaller number than its own, and no
+answer about one can end it.
 
 The order matters, because a process can change its sandbox between two questions. With the mark first,
 a program that enters a sandbox of its own there would answer as one of this run. A helper that another
