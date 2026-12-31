@@ -650,8 +650,7 @@ fn the_workload_ends_at_its_memory_limit_and_box_says_so() {
     );
 }
 
-/// `limits.memory_soft` moves the soft limit: a workload past it but under the cap is not ended, and
-/// Box names the soft limit it passed.
+/// `limits.memory_soft` moves the soft limit, and Box names it when the workload passed it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_workload_past_its_soft_memory_limit_finishes_and_box_says_so() {
@@ -663,11 +662,11 @@ fn a_workload_past_its_soft_memory_limit_finishes_and_box_says_so() {
     };
     let configured = unlimited("cap-memory-soft");
     // Memory that the kernel can take back passes the soft limit of 128 MiB at once. Memory that a
-    // workload holds waits there for minutes, because Box gives a capped box no swap.
+    // workload holds can wait there for minutes, because Box gives a capped box no swap.
     let inner = limited_run(
         &configured,
         "memory = \"256M\"\nmemory_soft = \"50%\"\n",
-        &["freeable-memory", "140"],
+        &["freeable-memory", "160"],
     );
     let output = launched(&launcher, &inner)
         .stdin(Stdio::null())
@@ -676,7 +675,7 @@ fn a_workload_past_its_soft_memory_limit_finishes_and_box_says_so() {
     let text = stderr(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.contains("TOOK_ALL=140"),
+        output.status.success() && stdout.contains("TOOK_ALL=160"),
         "a workload under its cap finishes: {stdout} {text}"
     );
     assert!(
