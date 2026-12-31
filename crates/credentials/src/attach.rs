@@ -3,6 +3,7 @@
 use zeroize::Zeroizing;
 
 use crate::Destination;
+use crate::redaction::Wide;
 
 /// An outbound request, as much of it as the vault needs to decide what to attach.
 #[derive(Debug, Clone, Copy)]
@@ -209,7 +210,8 @@ impl Redactions {
     /// Scan `res` for every form of each group, returning `None` when none appears. Headers are
     /// masked against all forms at once; the body is scanned one group after another, each over
     /// the bytes the groups before left: in one pass when the group's flag is set, and one pass
-    /// per form otherwise.
+    /// per form otherwise. The body is scanned for each form in every [`Wide`] encoding too, as
+    /// a streamed body is.
     pub(crate) fn scan_all(
         res: &Inbound<'_>,
         groups: impl IntoIterator<Item = (Vec<crate::legs::Spelling>, bool)>,
@@ -224,20 +226,43 @@ impl Redactions {
                 // Spellings that overlap are masked together against the bytes as the groups
                 // before left them, which are the original bytes for the first group, as in a header.
                 let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-                let masked = mask_in_bytes(
+                let wide: Vec<(Wide, Zeroizing<Vec<u8>>, usize)> = spellings
+                    .iter()
+                    .filter(|form| Wide::reads(&form.text))
+                    .flat_map(|form| {
+                        // The hex digits after a `%` sit among that many times as many bytes.
+                        Wide::ALL.map(|wide| {
+                            let hex = form.hex_after_percent * wide.width();
+                            (wide, wide.encode(&form.text), hex)
+                        })
+                    })
+                    .collect();
+                let written = spellings
+                    .iter()
+                    .map(|form| (form.text.as_bytes(), form.hex_after_percent, None));
+                let masked = mask_ranges(
                     scanned,
-                    spellings
-                        .iter()
-                        .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
+                    written.chain(
+                        wide.iter()
+                            .map(|(wide, bytes, hex)| (bytes.as_slice(), *hex, Some(*wide))),
+                    ),
                 );
                 if let Some(masked) = masked {
                     body = Some(Zeroizing::new(masked));
                 }
             } else {
                 for form in &spellings {
-                    let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-                    if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
-                        body = Some(Zeroizing::new(redacted));
+                    let wide = Wide::reads(&form.text).then_some(Wide::ALL);
+                    let wide = wide.into_iter().flatten().map(Some);
+                    for wide in std::iter::once(None).chain(wide) {
+                        let needle = match wide {
+                            Some(wide) => wide.encode(&form.text),
+                            None => Zeroizing::new(form.text.as_bytes().to_vec()),
+                        };
+                        let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                        if let Some(redacted) = redact_in_bytes(scanned, &needle, wide) {
+                            body = Some(Zeroizing::new(redacted));
+                        }
                     }
                 }
             }
@@ -289,10 +314,23 @@ pub(crate) fn mask_in_bytes<'a>(
     value: &[u8],
     forms: impl IntoIterator<Item = (&'a [u8], usize)>,
 ) -> Option<Vec<u8>> {
+    mask_ranges(
+        value,
+        forms.into_iter().map(|(form, hex)| (form, hex, None)),
+    )
+}
+
+/// Mask as [`mask_in_bytes`] does, with each form's marker written in the encoding the form comes
+/// with, and a stretch several forms cover under the marker of the one that starts first.
+fn mask_ranges<'a>(
+    value: &[u8],
+    forms: impl IntoIterator<Item = (&'a [u8], usize, Option<Wide>)>,
+) -> Option<Vec<u8>> {
     // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
     // one form all count.
-    let mut covered: Vec<(usize, usize)> = Vec::new();
-    for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
+    let mut covered: Vec<(usize, usize, Option<Wide>)> = Vec::new();
+    let forms = forms.into_iter().filter(|(form, ..)| !form.is_empty());
+    for (form, hex_after_percent, wide) in forms {
         covered.extend(
             value
                 .windows(form.len())
@@ -300,7 +338,7 @@ pub(crate) fn mask_in_bytes<'a>(
                 .filter(|(_, window)| {
                     crate::legs::is_spelled_by(form, hex_after_percent, |index| window[index])
                 })
-                .map(|(start, _)| (start, start + form.len())),
+                .map(|(start, _)| (start, start + form.len(), wide)),
         );
     }
     if covered.is_empty() {
@@ -310,23 +348,23 @@ pub(crate) fn mask_in_bytes<'a>(
     let mut masked = Vec::with_capacity(value.len());
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
-    while let Some((start, mut end)) = covered.next() {
+    while let Some((start, mut end, wide)) = covered.next() {
         // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
         // scrub writes them.
-        while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
+        while let Some((_, next_end, _)) = covered.next_if(|&(next_start, ..)| next_start < end) {
             end = end.max(next_end);
         }
         masked.extend_from_slice(&value[written..start]);
-        masked.extend_from_slice(REDACTION.as_bytes());
+        masked.extend_from_slice(&Wide::marker(wide));
         written = end;
     }
     masked.extend_from_slice(&value[written..]);
     Some(masked)
 }
 
-/// Replace every occurrence of `needle` in `haystack` with the redaction marker, returning
-/// `Some(new_bytes)` when any was found.
-fn redact_in_bytes(haystack: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
+/// Replace every occurrence of `needle` in `haystack` with the redaction marker, written in `wide`
+/// when the needle is, returning `Some(new_bytes)` when any was found.
+fn redact_in_bytes(haystack: &[u8], needle: &[u8], wide: Option<Wide>) -> Option<Vec<u8>> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
@@ -335,7 +373,7 @@ fn redact_in_bytes(haystack: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
     let mut found = false;
     while i < haystack.len() {
         if haystack[i..].starts_with(needle) {
-            out.extend_from_slice(REDACTION.as_bytes());
+            out.extend_from_slice(&Wide::marker(wide));
             i += needle.len();
             found = true;
         } else {

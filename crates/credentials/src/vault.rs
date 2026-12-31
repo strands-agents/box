@@ -2279,6 +2279,28 @@ mod tests {
         );
     }
 
+    /// A token read while a response streams is replaced in the rest of that response where it
+    /// is written with zero bytes between its characters, as the token the request carried is.
+    #[test]
+    fn a_token_read_while_a_response_streams_is_replaced_between_zero_bytes() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let (vault, phantom) = rotating_vault("rotate-wide", PhantomCheck::Strict);
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (_, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
+        let mut redactor = redactor.unwrap();
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mut output = redactor.push(&utf16("was first-token, "));
+        rotate(&vault, &clock, request);
+        output.extend(redactor.push(&utf16("is second-token, was first-token.")));
+        output.extend(redactor.finish());
+        assert_eq!(
+            output,
+            utf16("was [REDACTED], is [REDACTED], was [REDACTED].")
+        );
+    }
+
     /// A response that is open when a token passes its grace keeps scanning for it until Box
     /// next reads the token.
     #[test]

@@ -21,6 +21,12 @@ pub struct ResponseRedactor {
     error_only: bool,
     /// Whether a header name is searched for this form, as [`Self::finds_in_header_name`] decides.
     in_names: bool,
+    /// How this form is searched for between zero bytes and its bytes then, with `secret` empty,
+    /// or `None` for a form searched for as written.
+    wide: Option<(Wide, Zeroizing<Vec<u8>>)>,
+    /// Whether this form is not searched for yet: one between zero bytes waits for the first
+    /// zero byte, so a body without one is held back by the forms as written alone.
+    asleep: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
     /// Several forms scanned together instead of the single form above, which is then empty.
@@ -60,16 +66,79 @@ impl Rotation {
     }
 }
 
+/// A way a UTF-16 or UTF-32 body writes a form: its characters with zero bytes between them.
+///
+/// The zero bytes before the first character or after the last are not part of it, so one search
+/// finds the form in either byte order and leaves each character around it whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Wide {
+    /// One zero byte between two characters, as UTF-16 writes them.
+    Utf16,
+    /// Three zero bytes between two characters, as UTF-32 writes them.
+    Utf32,
+}
+
+impl Wide {
+    /// Both, in the order a form is searched for in them.
+    pub(crate) const ALL: [Self; 2] = [Self::Utf16, Self::Utf32];
+
+    /// How many bytes one character of a form takes.
+    pub(crate) fn width(self) -> usize {
+        match self {
+            Self::Utf16 => 2,
+            Self::Utf32 => 4,
+        }
+    }
+
+    /// Whether `text` is searched for with zero bytes between its characters too: it has two
+    /// characters or more, each below U+0100, so a copy holds a zero byte right after its first byte.
+    pub(crate) fn reads(text: &str) -> bool {
+        text.chars().count() > 1 && text.chars().all(|c| matches!(u32::from(c), 1..=0xff))
+    }
+
+    /// The characters of `text`, which [`Self::reads`] accepts, with the zero bytes between them.
+    pub(crate) fn encode(self, text: &str) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() * self.width()));
+        for (index, character) in text.chars().enumerate() {
+            if index > 0 {
+                bytes.extend(std::iter::repeat_n(0, self.width() - 1));
+            }
+            bytes.extend(u8::try_from(u32::from(character)));
+        }
+        bytes
+    }
+
+    /// The marker written over a form found written as `wide`, with the same zero bytes between
+    /// its characters, so the text around it still reads.
+    pub(crate) fn marker(wide: Option<Self>) -> Vec<u8> {
+        match wide {
+            Some(wide) => std::mem::take(&mut *wide.encode(REDACTION)),
+            None => REDACTION.as_bytes().to_vec(),
+        }
+    }
+}
+
 /// One wire form and how much of it the bytes just seen match.
 struct Form {
     needle: Spelling,
+    /// How this form is searched for between zero bytes and its bytes then, or `None` as written.
+    wide: Option<(Wide, Zeroizing<Vec<u8>>)>,
     fallback: Zeroizing<Vec<usize>>,
     matched: usize,
 }
 
 impl Form {
     fn new(needle: Spelling) -> Self {
-        let bytes = needle.text.as_bytes();
+        Self::of(needle, None)
+    }
+
+    /// The form `needle` as written, or as `wide` writes it.
+    fn of(needle: Spelling, wide: Option<Wide>) -> Self {
+        let wide = wide.map(|wide| (wide, wide.encode(&needle.text)));
+        let bytes = match &wide {
+            Some((_, bytes)) => bytes.as_slice(),
+            None => needle.text.as_bytes(),
+        };
         let mut fallback = Zeroizing::new(vec![0; bytes.len()]);
         for index in 1..bytes.len() {
             let mut matched = fallback[index - 1];
@@ -83,9 +152,32 @@ impl Form {
         }
         Self {
             needle,
+            wide,
             fallback,
             matched: 0,
         }
+    }
+
+    /// The bytes searched for.
+    fn bytes(&self) -> &[u8] {
+        match &self.wide {
+            Some((_, bytes)) => bytes,
+            None => self.needle.text.as_bytes(),
+        }
+    }
+
+    /// How this form is searched for between zero bytes, or `None` as written.
+    fn encoding(&self) -> Option<Wide> {
+        self.wide.as_ref().map(|(wide, _)| *wide)
+    }
+
+    /// Whether the bytes `byte_at` reads are a copy of this form, with the hex digits after each
+    /// `%` matching in either letter case.
+    fn spelled_by(&self, byte_at: impl Fn(usize) -> u8) -> bool {
+        // Between zero bytes the hex digits after a `%` sit among that many times as many bytes.
+        let width = self.encoding().map_or(1, Wide::width);
+        let hex = self.needle.hex_after_percent * width;
+        crate::legs::is_spelled_by(self.bytes(), hex, byte_at)
     }
 
     /// Whether two bytes count as one while following `needle`. A form whose hex digits match in
@@ -102,7 +194,10 @@ impl Form {
     /// Advance by `byte`, and say whether a candidate copy of the form ends at it. After a
     /// candidate the match continues from its longest border, so overlapping copies all count.
     fn step(&mut self, byte: u8) -> bool {
-        let needle = self.needle.text.as_bytes();
+        let needle = match &self.wide {
+            Some((_, bytes)) => bytes.as_slice(),
+            None => self.needle.text.as_bytes(),
+        };
         while self.matched > 0 && !Self::alike(&self.needle, byte, needle[self.matched]) {
             self.matched = self.fallback[self.matched - 1];
         }
@@ -130,8 +225,12 @@ struct JointScan {
     released: u64,
     /// The longest form's length less one.
     hold: usize,
-    /// Byte ranges a form covers that start in `pending`, by absolute offset.
-    covered: Vec<(u64, u64)>,
+    /// Byte ranges a form covers that start in `pending`, by absolute offset, each with how its
+    /// form was found written.
+    covered: Vec<(u64, u64, Option<Wide>)>,
+    /// Whether the forms are searched for between zero bytes too, which starts at the first zero
+    /// byte, so a body without one is held back by the forms as written alone.
+    wide: bool,
     /// The end of the last marker written, so a range that overlaps it writes none.
     masked_to: u64,
 }
@@ -146,6 +245,7 @@ impl JointScan {
             released: 0,
             hold,
             covered: Vec::new(),
+            wide: false,
             masked_to: 0,
         }
     }
@@ -161,42 +261,82 @@ impl JointScan {
         self.forms
             .retain(|form| wanted.iter().any(|kept| same(kept, &form.needle)));
         for needle in wanted {
-            if self.forms.iter().any(|form| same(&form.needle, &needle)) {
+            let known = |forms: &[Form], wide: Option<Wide>| {
+                forms
+                    .iter()
+                    .any(|form| form.encoding() == wide && same(&form.needle, &needle))
+            };
+            if self.wide && Wide::reads(&needle.text) {
+                for wide in Wide::ALL {
+                    if !known(&self.forms, Some(wide)) {
+                        self.add(Form::of(Self::copy_of(&needle), Some(wide)));
+                    }
+                }
+            }
+            if !known(&self.forms, None) {
+                self.add(Form::new(needle));
+            }
+        }
+        self.hold = Self::hold_for(&self.forms);
+    }
+
+    /// Another [`Spelling`] of the same text, for the same form between zero bytes.
+    fn copy_of(needle: &Spelling) -> Spelling {
+        Spelling {
+            text: needle.text.clone(),
+            hex_after_percent: needle.hex_after_percent,
+        }
+    }
+
+    /// Search for `form` too from here on, and in the held tail.
+    fn add(&mut self, mut form: Form) {
+        let length = form.bytes().len();
+        for (index, &byte) in self.pending.iter().enumerate() {
+            if !form.step(byte) {
                 continue;
             }
-            let mut form = Form::new(needle);
-            let length = form.needle.text.len();
-            for (index, &byte) in self.pending.iter().enumerate() {
-                if !form.step(byte) {
-                    continue;
-                }
-                let (start, end) = (index + 1 - length, index + 1);
-                let byte_at = |index: usize| self.pending[start + index];
-                let (text, hex_after_percent) = form.needle.parts();
-                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
-                    let offset = self.released;
-                    self.covered
-                        .push((offset + start as u64, offset + end as u64));
-                }
+            let (start, end) = (index + 1 - length, index + 1);
+            if form.spelled_by(|index| self.pending[start + index]) {
+                let offset = self.released;
+                self.covered
+                    .push((offset + start as u64, offset + end as u64, form.encoding()));
             }
-            self.forms.push(form);
+        }
+        self.forms.push(form);
+    }
+
+    /// Search for each form between zero bytes too from here on, and in the held tail, which
+    /// holds the byte before the first zero byte for every form of two characters or more.
+    fn widen(&mut self) {
+        self.wide = true;
+        for index in 0..self.forms.len() {
+            if self.forms[index].wide.is_some() || !Wide::reads(&self.forms[index].needle.text) {
+                continue;
+            }
+            for wide in Wide::ALL {
+                let needle = Self::copy_of(&self.forms[index].needle);
+                self.add(Form::of(needle, Some(wide)));
+            }
         }
         self.hold = Self::hold_for(&self.forms);
     }
 
     /// The tail held for `forms`: the longest one's length less one byte, and none without a form.
     fn hold_for(forms: &[Form]) -> usize {
-        let longest = forms.iter().map(|form| form.needle.text.len()).max();
+        let longest = forms.iter().map(|form| form.bytes().len()).max();
         longest.unwrap_or(1) - 1
     }
 
     /// Scan `chunk`, then release all but the fixed tail.
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if !self.wide && chunk.contains(&0) {
+            self.widen();
+        }
         let start = self.released + self.pending.len() as u64;
         for (offset, &byte) in chunk.iter().enumerate() {
             let end = start + offset as u64 + 1;
             for form in &mut self.forms {
-                let length = form.needle.text.len();
+                let length = form.bytes().len();
                 // The candidate's bytes are the held tail then the chunk up to this byte.
                 let byte_at = |index: usize| {
                     let index = self.pending.len() + offset + 1 - length + index;
@@ -208,9 +348,9 @@ impl JointScan {
                 if !form.step(byte) {
                     continue;
                 }
-                let (text, hex_after_percent) = form.needle.parts();
-                if crate::legs::is_spelled_by(text.as_bytes(), hex_after_percent, byte_at) {
-                    self.covered.push((end - length as u64, end));
+                if form.spelled_by(byte_at) {
+                    self.covered
+                        .push((end - length as u64, end, form.encoding()));
                 }
             }
         }
@@ -238,13 +378,13 @@ impl JointScan {
         let mut next_range = 0;
         for index in 0..count {
             let at = self.released + index as u64;
-            while let Some(&(range_start, range_end)) = self.covered.get(next_range)
+            while let Some(&(range_start, range_end, wide)) = self.covered.get(next_range)
                 && range_start <= at
             {
                 if range_start < self.masked_to {
                     self.masked_to = self.masked_to.max(range_end);
                 } else {
-                    output.extend_from_slice(REDACTION.as_bytes());
+                    output.extend_from_slice(&Wide::marker(wide));
                     self.masked_to = range_end;
                 }
                 next_range += 1;
@@ -272,7 +412,7 @@ impl ResponseRedactor {
         }
         let nodes = crate::legs::wire_forms(inject, secret.as_str())
             .into_iter()
-            .map(|form| Self::for_form(form.text, false, form.in_names, None));
+            .flat_map(|form| Self::in_each_encoding(form.text, false, form.in_names));
         Self::link(nodes.collect()).expect("a credential always has its literal form")
     }
 
@@ -302,6 +442,8 @@ impl ResponseRedactor {
             pending: Zeroizing::new(Vec::new()),
             error_only: false,
             in_names: true,
+            wide: None,
+            asleep: false,
             next: None,
             joint: Some(Box::new(JointScan::new(forms))),
             rotation: None,
@@ -427,7 +569,7 @@ impl ResponseRedactor {
             .map(|form| (form, false))
             .chain(error_forms.into_iter().map(|form| (form, true)))
             .filter(|(form, _)| !form.is_empty())
-            .map(|(form, error_only)| Self::for_form(form, error_only, true, None));
+            .flat_map(|(form, error_only)| Self::in_each_encoding(form, error_only, true));
         Self::link(tagged.collect())
     }
 
@@ -477,13 +619,36 @@ impl ResponseRedactor {
         })
     }
 
+    /// The scrubber for `form` as written, then one for it as each [`Wide`] writes it, which wait
+    /// for a zero byte: the scrubber before them then still holds the byte before it.
+    fn in_each_encoding(form: Zeroizing<String>, error_only: bool, in_names: bool) -> Vec<Self> {
+        let mut nodes = Vec::with_capacity(1 + Wide::ALL.len());
+        let wide = Wide::reads(&form).then(|| Wide::ALL.map(|wide| (wide, wide.encode(&form))));
+        nodes.push(Self::for_form(form, error_only, in_names, None));
+        for (wide, bytes) in wide.into_iter().flatten() {
+            // A header holds no zero byte, so its names are not searched for this form.
+            let mut node = Self::for_bytes(&bytes, error_only, false);
+            node.wide = Some((wide, bytes));
+            node.asleep = true;
+            nodes.push(node);
+        }
+        nodes
+    }
+
     fn for_form(
         secret: Zeroizing<String>,
         error_only: bool,
         in_names: bool,
         next: Option<Box<Self>>,
     ) -> Self {
-        let needle = secret.as_bytes();
+        let mut node = Self::for_bytes(secret.as_bytes(), error_only, in_names);
+        node.secret = secret;
+        node.next = next;
+        node
+    }
+
+    /// A scrubber that searches for `needle`, which the caller stores as `secret` or `wide`.
+    fn for_bytes(needle: &[u8], error_only: bool, in_names: bool) -> Self {
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
             let mut matched = fallback[index - 1];
@@ -497,12 +662,14 @@ impl ResponseRedactor {
         }
         Self {
             pending: Zeroizing::new(Vec::with_capacity(needle.len() - 1)),
-            secret,
+            secret: Zeroizing::new(String::new()),
             fallback,
             matched: 0,
             error_only,
             in_names,
-            next,
+            wide: None,
+            asleep: false,
+            next: None,
             joint: None,
             rotation: None,
             token: None,
@@ -637,6 +804,22 @@ impl ResponseRedactor {
 
     /// Scan `chunk` for this scrubber's forms and pass what it releases to the scrubbers it feeds.
     fn scan(&mut self, chunk: &[u8]) -> Vec<u8> {
+        // Each scrubber after this one starts before it gets the byte before this zero byte,
+        // which a scrubber before it still holds.
+        if chunk.contains(&0) {
+            self.asleep = false;
+            let mut later = self.next.as_deref_mut();
+            while let Some(node) = later {
+                node.asleep = false;
+                later = node.next.as_deref_mut();
+            }
+        }
+        if self.asleep {
+            return match &mut self.next {
+                Some(next) => next.push(chunk),
+                None => chunk.to_vec(),
+            };
+        }
         if let Some(joint) = &mut self.joint {
             let output = joint.push(chunk);
             return match &mut self.next {
@@ -644,7 +827,11 @@ impl ResponseRedactor {
                 None => output,
             };
         }
-        let needle = self.secret.as_bytes();
+        let needle = match &self.wide {
+            Some((_, bytes)) => bytes.as_slice(),
+            None => self.secret.as_bytes(),
+        };
+        let marker = Wide::marker(self.wide.as_ref().map(|(wide, _)| *wide));
         let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
         output.extend_from_slice(&self.pending);
         self.pending.clear();
@@ -657,7 +844,7 @@ impl ResponseRedactor {
             if byte == needle[self.matched] {
                 self.matched += 1;
                 if self.matched == needle.len() {
-                    output.extend_from_slice(REDACTION.as_bytes());
+                    output.extend_from_slice(&marker);
                     self.matched = 0;
                 }
             } else {
@@ -683,9 +870,13 @@ impl ResponseRedactor {
         let output = match &mut self.joint {
             Some(joint) => joint.finish(),
             None => {
+                let needle = match &self.wide {
+                    Some((_, bytes)) => bytes.as_slice(),
+                    None => self.secret.as_bytes(),
+                };
                 let mut output = Vec::with_capacity(self.pending.len() + self.matched);
                 output.extend_from_slice(&self.pending);
-                output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
+                output.extend_from_slice(&needle[..self.matched]);
                 output
             }
         };
@@ -780,6 +971,198 @@ mod tests {
             }
             assert_eq!(redactor.finish(), received[released..]);
         }
+    }
+
+    /// `text` in `charset`, as a server that answers in that encoding writes it.
+    fn in_wide(charset: &str, text: &str) -> Vec<u8> {
+        let units = text.chars().map(u32::from);
+        match charset {
+            "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            "utf-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            "utf-32le" => units.flat_map(u32::to_le_bytes).collect(),
+            "utf-32be" => units.flat_map(u32::to_be_bytes).collect(),
+            other => panic!("no such fixture charset: {other}"),
+        }
+    }
+
+    /// The encodings that write an ASCII character as its byte beside zero bytes.
+    const WIDE: [&str; 4] = ["utf-16le", "utf-16be", "utf-32le", "utf-32be"];
+
+    /// `body` scrubbed in three chunks split at `first` and `second`.
+    fn streamed(
+        mut redactor: ResponseRedactor,
+        body: &[u8],
+        first: usize,
+        second: usize,
+    ) -> Vec<u8> {
+        let mut output = redactor.push(&body[..first]);
+        output.extend(redactor.push(&body[first..second]));
+        output.extend(redactor.push(&body[second..]));
+        output.extend(redactor.finish());
+        output
+    }
+
+    /// A credential written with zero bytes between its characters is replaced in each encoding,
+    /// with or without a byte-order mark, whole and across every chunk split, and the marker is
+    /// written in the same encoding so the text around it still reads.
+    #[test]
+    fn a_credential_between_zero_bytes_is_replaced_in_each_encoding() {
+        let secret = secret("fake-key-0123");
+        for wide in WIDE {
+            for mark in ["", "\u{feff}"] {
+                let body = in_wide(
+                    wide,
+                    &format!("{mark}{{\"echo\":\"Bearer fake-key-0123\"}}\n"),
+                );
+                let expected =
+                    in_wide(wide, &format!("{mark}{{\"echo\":\"Bearer [REDACTED]\"}}\n"));
+                assert_eq!(whole_body(&secret, &bearer(), &body), expected, "{wide}");
+                for first in 0..=body.len() {
+                    for second in [first, body.len()] {
+                        let redactor = ResponseRedactor::new(&secret, &bearer());
+                        assert_eq!(
+                            streamed(redactor, &body, first, second),
+                            expected,
+                            "{wide} {mark:?} split at {first}/{second}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A body of text and zero bytes is scrubbed alike whole and in every three chunks, for a
+    /// header credential and for a query one, whose forms are scanned together.
+    #[test]
+    fn every_partition_of_a_body_with_zero_bytes_matches_whole_body_redaction() {
+        let query = InjectMode::query_param("key").unwrap();
+        for inject in [bearer(), query] {
+            for value in ["a", "ab", "ba", "aa", "aab", "aba"] {
+                let secret = secret(value);
+                for body_len in 0..=6 {
+                    for digits in 0..3_usize.pow(body_len) {
+                        let body: Vec<u8> = (0..body_len)
+                            .map(|index| [b'a', b'b', 0][digits / 3_usize.pow(index) % 3])
+                            .collect();
+                        let expected = whole_body(&secret, &inject, &body);
+                        for first in 0..=body.len() {
+                            for second in first..=body.len() {
+                                let redactor = ResponseRedactor::new(&secret, &inject);
+                                assert_eq!(
+                                    streamed(redactor, &body, first, second),
+                                    expected,
+                                    "secret {value:?}, body {body:?}, splits {first}/{second}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stream with no zero byte is held back by the credential's length less one byte, as
+    /// before; from its first zero byte it is held back by the longer forms too.
+    #[test]
+    fn only_a_stream_with_a_zero_byte_is_held_back_for_the_longer_forms() {
+        let value = "fake-key-0123";
+        let query = InjectMode::query_param("key").unwrap();
+        // One tail per form in a chain, and the longest form's tail when they are scanned together.
+        let chained = (value.len() - 1) + (2 * value.len() - 2) + (4 * value.len() - 4);
+        let together = 4 * value.len() - 4;
+        for (inject, wider) in [(bearer(), chained), (query, together)] {
+            let mut redactor = ResponseRedactor::new(&secret(value), &inject);
+            let mut received = 0;
+            let mut released = 0;
+            for _ in 0..8 {
+                received += 100;
+                released += redactor.push(&[b'x'; 100]).len();
+                assert_eq!(received - released, value.len() - 1, "text alone");
+            }
+            for chunk in [&[0_u8][..], &[b'x'; 300], &[b'x'; 300]] {
+                received += chunk.len();
+                released += redactor.push(chunk).len();
+                if chunk.len() > 1 {
+                    assert_eq!(received - released, wider, "after a zero byte");
+                }
+            }
+            released += redactor.finish().len();
+            assert_eq!(received, released);
+        }
+    }
+
+    /// A query credential echoed percent-encoded with zero bytes between its characters is
+    /// replaced with its hex digits in either letter case, and text that differs elsewhere stays.
+    #[test]
+    fn a_percent_encoded_query_credential_between_zero_bytes_is_replaced() {
+        let secret = secret("fake+key/0123");
+        let inject = InjectMode::query_param("key").unwrap();
+        for wide in WIDE {
+            let body = in_wide(
+                wide,
+                "a=fake%2Bkey%2f0123&b=FAKE%2Bkey%2F0123&c=fake+key/0123.",
+            );
+            let expected = in_wide(wide, "a=[REDACTED]&b=FAKE%2Bkey%2F0123&c=[REDACTED].");
+            assert_eq!(whole_body(&secret, &inject, &body), expected, "{wide}");
+            for first in 0..=body.len() {
+                let redactor = ResponseRedactor::new(&secret, &inject);
+                let second = body.len();
+                assert_eq!(
+                    streamed(redactor, &body, first, second),
+                    expected,
+                    "{wide} {first}"
+                );
+            }
+        }
+    }
+
+    /// Each form of a `basic_auth` pair, and each form of a signed route's credentials, is
+    /// replaced between zero bytes too; the forms kept for an error response only in that one.
+    #[test]
+    fn every_form_of_a_chain_is_replaced_between_zero_bytes() {
+        let pair = secret("fake-user:fake-pass");
+        for wide in WIDE {
+            let body = in_wide(
+                wide,
+                "pair fake-user:fake-pass b64 ZmFrZS11c2VyOmZha2UtcGFzcw== pw fake-pass.",
+            );
+            let expected = in_wide(wide, "pair [REDACTED] b64 [REDACTED] pw [REDACTED].");
+            let redactor = ResponseRedactor::new(&pair, &InjectMode::BasicAuth);
+            assert_eq!(streamed(redactor, &body, 7, 60), expected, "{wide}");
+            assert_eq!(
+                whole_body(&pair, &InjectMode::BasicAuth, &body),
+                expected,
+                "{wide}"
+            );
+
+            let signed = |status| {
+                let form = |text: &str| Zeroizing::new(text.to_owned());
+                ResponseRedactor::from_forms(vec![form("fake-key")], vec![form("fake%2Fkey")])
+                    .unwrap()
+                    .for_status(status)
+                    .unwrap()
+            };
+            let body = in_wide(wide, "key fake-key encoded fake%2Fkey.");
+            let error = in_wide(wide, "key [REDACTED] encoded [REDACTED].");
+            let success = in_wide(wide, "key [REDACTED] encoded fake%2Fkey.");
+            assert_eq!(streamed(signed(403), &body, 3, 30), error, "{wide}");
+            assert_eq!(streamed(signed(200), &body, 3, 30), success, "{wide}");
+        }
+    }
+
+    /// A form with a character at or above U+0100 is searched for as written only: its copy in
+    /// UTF-16 need not hold a zero byte, which is what starts the search.
+    #[test]
+    fn a_form_with_a_character_above_latin_1_is_searched_for_as_written_only() {
+        let body = in_wide("utf-16le", "echo fake-\u{4e2d}-key.");
+        let redactor = ResponseRedactor::new(&secret("fake-\u{4e2d}-key"), &bearer());
+        assert_eq!(streamed(redactor, &body, 4, 9), body);
+        let body = in_wide("utf-16le", "echo fake-\u{e9}-key.");
+        let redactor = ResponseRedactor::new(&secret("fake-\u{e9}-key"), &bearer());
+        assert_eq!(
+            streamed(redactor, &body, 4, 9),
+            in_wide("utf-16le", "echo [REDACTED].")
+        );
     }
 
     #[test]
@@ -1264,7 +1647,9 @@ mod tests {
         let capacities = |redactor: &ResponseRedactor| -> Vec<[usize; 3]> {
             std::iter::successors(Some(redactor), |form| form.next.as_deref())
                 .map(|form| {
-                    assert!(form.pending.len() + form.matched < form.secret.len());
+                    let wide = form.wide.as_ref().map(|(_, bytes)| bytes.len());
+                    let length = wide.unwrap_or(form.secret.len());
+                    assert!(form.pending.len() + form.matched < length);
                     [
                         form.secret.capacity(),
                         form.fallback.capacity(),
@@ -1274,15 +1659,25 @@ mod tests {
                 .collect()
         };
         let initial = capacities(&redactor);
-        assert_eq!(initial.len(), 3, "the pair, its base64, and the password");
+        assert_eq!(
+            initial.len(),
+            9,
+            "the pair, its base64, and the password, each as written and twice between zero bytes"
+        );
         let chunk = [b'f'; 8192];
         let mut emitted = 0;
         for _ in 0..256 {
             emitted += redactor.push(&chunk).len();
             assert_eq!(capacities(&redactor), initial);
         }
+        // The same once the forms between zero bytes are searched for too.
+        let wide: Vec<u8> = [b'f', 0].repeat(4096);
+        for _ in 0..256 {
+            emitted += redactor.push(&wide).len();
+            assert_eq!(capacities(&redactor), initial);
+        }
         emitted += redactor.finish().len();
-        assert_eq!(emitted, chunk.len() * 256);
+        assert_eq!(emitted, chunk.len() * 512);
     }
 
     fn forms(values: &[&str]) -> Vec<Zeroizing<String>> {
@@ -1492,7 +1887,8 @@ mod tests {
         );
     }
 
-    /// A scrubber never holds an empty form today. One that did must not match every name.
+    /// A scrubber whose names are searched never holds an empty form today. One that did must not
+    /// match every name.
     #[test]
     fn a_header_name_is_not_searched_for_an_empty_form() {
         let empty = ResponseRedactor {
@@ -1502,6 +1898,8 @@ mod tests {
             pending: Zeroizing::new(Vec::new()),
             error_only: false,
             in_names: true,
+            wide: None,
+            asleep: false,
             next: Some(Box::new(ResponseRedactor::new(
                 &secret("fake_Token42"),
                 &bearer(),
