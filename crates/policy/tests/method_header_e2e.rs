@@ -366,3 +366,155 @@ fn a_header_that_names_a_method_decided_differently_is_refused_in_log_only_mode(
     let put = [("X-HTTP-Method-Override", "PUT")];
     assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
 }
+
+/// A rule that fails to evaluate for one of the two methods decides them differently, so the
+/// header is refused; a header that names a method the rule evaluates alike is sent on.
+#[test]
+fn a_rule_that_fails_for_one_method_refuses_a_header_that_names_that_method() {
+    let fails_for_delete = r#"
+@id("fails_for_delete")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "DELETE" && 9223372036854775807 + context.input.port > 0 };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{fails_for_delete}"), &upstream, false);
+
+    let named = [("X-HTTP-Method-Override", "DELETE")];
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
+    );
+    assert_eq!(upstream.request_count(), 0);
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
+}
+
+/// When history still decides both methods, the header is refused if the rules that history
+/// decides are not the same for both, and sent on if they are.
+#[test]
+fn a_header_is_refused_when_history_decides_other_rules_for_the_method_it_names() {
+    let rules = r#"
+@id("few_requests")
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.host: "other.items.test" } ) };
+
+@id("no_delete_after_other")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "DELETE" }
+when temporal { formerly within 1h ( Box::Action::"fs:read"::request{ input.path: "/fake-notes" } ) };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{rules}"), &upstream, false);
+
+    let named = [("X-HTTP-Method-Override", "DELETE")];
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
+    );
+    assert_eq!(upstream.request_count(), 0);
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
+}
+
+/// When history still decides both methods and the same rules are open for both, the header is
+/// refused if only one of the two methods already has a permit.
+#[test]
+fn a_header_is_refused_when_only_the_method_it_names_already_has_a_permit() {
+    let rules = r#"
+@id("after_a_read")
+permit(principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.items.test" }
+when temporal { formerly within 1h ( Box::Action::"fs:read"::request{ input.path: "/fake-notes" } ) };
+
+@id("items_read")
+permit(principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.items.test" && context.input.method == "GET" };
+
+@id("few_requests")
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.host: "other.items.test" } ) };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(rules, &upstream, false);
+
+    assert_eq!(exchange(&handle, &upstream, "GET", &[]), ran("GET"));
+    let named = [("X-HTTP-Method-Override", "GET")];
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
+    );
+    // `POST` and `PUT` are open alike, so the header is not the reason for this denial.
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    let reply = exchange(&handle, &upstream, "POST", &put);
+    assert!(reply.contains("[default-deny]"), "{reply}");
+    assert_eq!(upstream.request_count(), 1);
+}
+
+/// A rule that reads recorded requests is held against the header only when it reads their
+/// method and could match this request.
+#[test]
+fn a_rule_on_recorded_requests_refuses_a_header_only_when_it_could_read_this_request() {
+    let named = [("X-HTTP-Method-Override", "GET")];
+    let fs_read = r#"permit(principal, action == Box::Action::"fs:read", resource);"#;
+    for (clause, expected) in [
+        (
+            r#"input.host: "other.items.test", input.method: "DELETE""#,
+            ran("GET"),
+        ),
+        (r#"input.host: "api.items.test""#, ran("GET")),
+        (
+            r#"input.host: "api.items.test", input.method: "DELETE""#,
+            refusal("X-HTTP-Method-Override"),
+        ),
+    ] {
+        let later = format!(
+            r#"
+{fs_read}
+@id("no_read_after_request")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when temporal {{ formerly within 1h ( Box::Action::"http:request"::request{{ {clause} }} ) }};
+"#
+        );
+        let upstream = acting_upstream();
+        let (handle, _records) = gateway(&format!("{WHOLE_HOST}{later}"), &upstream, false);
+        assert_eq!(
+            exchange(&handle, &upstream, "POST", &named),
+            expected,
+            "{clause}"
+        );
+    }
+}
+
+/// A WebSocket handshake is decided as a connection, so one whose header names another method
+/// is refused even where every request and connection to the host is permitted; a handshake
+/// without the header is sent on.
+#[test]
+fn a_websocket_handshake_whose_header_names_another_method_is_refused() {
+    let connections = r#"
+@id("items_socket")
+permit(principal, action == Box::Action::"websocket:connect", resource)
+when { context.input.host == "api.items.test" };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{connections}"), &upstream, false);
+    let handshake = |header: &str| {
+        let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+        client.send_raw(
+            format!(
+                "GET /items/42 HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{header}\r\n",
+                upstream.port()
+            )
+            .as_bytes(),
+        );
+        client.read_response()
+    };
+
+    assert_eq!(
+        handshake("X-HTTP-Method-Override: DELETE\r\n"),
+        refusal("X-HTTP-Method-Override")
+    );
+    assert_eq!(upstream.request_count(), 0);
+    assert_eq!(handshake(""), ran("GET"));
+}

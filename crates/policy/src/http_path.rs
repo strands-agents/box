@@ -146,6 +146,11 @@ impl HttpPathRules {
                 "HTTP access depends on the request method",
             )
         };
+        // A handshake is decided as a connection, and a server that acts on the header runs a
+        // request, which the rules for a connection do not decide.
+        if http.websocket {
+            return Err(depends_on_method());
+        }
         // History keeps the method of the request line, so a rule on any action can read it later.
         let recorded = |condition| reads_path(condition, http, Reader::History, Open::Method);
         if self.temporal.values().any(recorded) {

@@ -467,12 +467,16 @@ A rule with a `when temporal` clause that reads the method of an earlier request
 matching host whose header names another method. History holds the method of the request line,
 so the rule could not see the method the server ran.
 
+A WebSocket handshake whose header names another method is always refused. Policy decides a
+handshake as a connection, and a server that acts on the header runs a request instead.
+
 [Log-only mode](#log-only-mode) keeps the refusal, because no decision records the method that a
 header names. To let a client through, permit both methods, or send the method on the request
 line.
 
 The gateway reads those three headers, in any letter case and with `_` for `-`, and nothing
-else. It does not read a header name written with another separator, such as
+else. In a value, each run of letters, digits and the other characters a method can hold is a
+method the header names, so `DELETE, PUT`, `"DELETE"` and `DELETE;q=1` all name `DELETE`. It does not read a header name written with another separator, such as
 `X-HTTP-Method.Override`. A server that takes the method from a form field or a query
 parameter, such as `_method=DELETE`, still acts on a method that no rule decided. For such a
 server, write rules on the host and the path.

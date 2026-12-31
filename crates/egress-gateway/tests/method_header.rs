@@ -535,11 +535,15 @@ fn a_header_is_refused_only_where_the_two_methods_are_decided_differently() {
 }
 
 /// Each part of a value is a method the header names: policy is asked about each part that is
-/// not the request line's method, in upper case, and an empty value names none.
+/// not the request line's method, in upper case, without the marks around it, and an empty value
+/// names none.
 #[test]
 fn each_part_of_a_header_value_is_a_method_the_header_names() {
-    let cases: [(&str, &[&str], bool); 9] = [
+    let cases: [(&str, &[&str], bool); 12] = [
         ("delete", &["DELETE"], true),
+        ("\"DELETE\"", &["DELETE"], true),
+        ("DELETE;q=1", &["DELETE"], true),
+        ("PUT;q=1", &["PUT", "Q", "1"], false),
         ("Delete", &["DELETE"], true),
         ("POST, DELETE", &["DELETE"], true),
         ("PUT,DELETE", &["PUT", "DELETE"], true),

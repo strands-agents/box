@@ -868,8 +868,10 @@ fn methods_named_in_headers(method: &str, headers: &HeaderMap) -> Vec<(&'static 
         else {
             continue;
         };
-        // A server can read a list as any of its parts, so each part is a method the header names.
-        for part in value.split([',', ' ', '\t']) {
+        // A server can read a list as any of its parts and can drop what stands around a method,
+        // such as quotes or a parameter, so each run of token characters is a method the header
+        // names.
+        for part in value.split(|written: char| !is_token_char(written)) {
             let part = part.to_ascii_uppercase();
             if !part.is_empty()
                 && !part.eq_ignore_ascii_case(method)
@@ -880,6 +882,12 @@ fn methods_named_in_headers(method: &str, headers: &HeaderMap) -> Vec<(&'static 
         }
     }
     named
+}
+
+/// Whether `written` can be part of a method: a letter, a digit, or one of the marks a token
+/// may hold.
+fn is_token_char(written: char) -> bool {
+    written.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(written)
 }
 
 /// Whether `name` is `header` in any letter case, counting `_` as the `-` that some servers read
@@ -1169,6 +1177,12 @@ mod tests {
             ("DELETE,PUT", vec!["DELETE", "PUT"]),
             ("put\tPOST delete", vec!["PUT", "DELETE"]),
             ("DELETE, delete", vec!["DELETE"]),
+            ("\"DELETE\"", vec!["DELETE"]),
+            ("(DELETE)", vec!["DELETE"]),
+            ("DELETE;q=1", vec!["DELETE", "Q", "1"]),
+            ("DELETE/1", vec!["DELETE", "1"]),
+            ("DELETE\u{a0}", vec!["DELETE"]),
+            ("M-SEARCH", vec!["M-SEARCH"]),
         ] {
             let expected: Vec<_> = methods
                 .into_iter()
