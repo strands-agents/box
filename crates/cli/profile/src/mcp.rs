@@ -8326,16 +8326,12 @@ mod tests {
         let root = r#"{"workspaces": ["project"]}"#;
         std::fs::write(host.home().join("package.json"), root).expect("the root");
         let above = host.home().join("node_modules");
-        for made in [".bin", "above-listed", "own", "listed"] {
+        for made in [".bin", "above-listed"] {
             std::fs::create_dir_all(above.join(made)).expect("the packages above");
         }
         std::fs::create_dir_all(host.home().join("packages/above")).expect("a package");
         symlink("../packages/above", above.join("above")).expect("a link");
-        for made in [
-            ".bin/above-tool",
-            ".bin/listed",
-            "above-listed/package.json",
-        ] {
+        for made in [".bin/above-tool", "above-listed/package.json"] {
             std::fs::write(above.join(made), "").expect("a file");
         }
         let packages = host.workspace().join("node_modules");
@@ -8405,7 +8401,6 @@ mod tests {
             (&["-y", "above@1.2.3"], false, None),
             (&["-y", "above-tool"], false, PROGRAM),
             (&["-y", "above-listed"], false, None),
-            // the nearest one decides: `own` is installed above, and the program `listed` is alone there
             (&["-y", "own"], false, LOCAL),
             (&["-y", "outside"], false, LOCAL),
             (&["-y", "@acme/server"], false, LOCAL),
@@ -8727,7 +8722,7 @@ mod tests {
             }
             let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
             let reason = host.unclear(&entry, own);
-            let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
+            let named = reason.map(|reason| reason.contains("only ~/project/.npmrc sets"));
             let start = &project[..project.len().min(80)];
             let case = format!("{start:?}, {user:?}, {entry}, {own:?}");
             assert_eq!(named, skipped.then_some(true), "{case}");

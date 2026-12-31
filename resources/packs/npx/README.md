@@ -37,8 +37,8 @@ If your server counted on the project, change its entry:
 - A local package, such as the project itself, `packages/tickets` in a monorepo, or one that `npm link`
   put in the project's `node_modules`, isn't used either. When the entry names it without a version, or by
   its path, `box` skips the server. To download the published package, write its version. To run the local
-  one, [declare the server in your profile](#a-package-in-the-project). When your project is one of the
-  workspaces of a repository, the packages and the `.npmrc` at the top of the repository count too.
+  one, [declare the server in your profile](#a-package-in-the-project). npm also looks in folders
+  above your project, such as the top of its repository, so a package or an `.npmrc` there counts too.
 - A registry in the project's `.npmrc` isn't used. When that file names another registry than npm's
   public one for the server's package, such as `@acme:registry=https://npm.example.com` for
   `@acme/server`, `box` skips the server and says so. Without that, npm would ask the public registry

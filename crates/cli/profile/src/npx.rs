@@ -7,7 +7,7 @@ use regex::Regex;
 
 use crate::error::Error;
 use crate::files::{holds, io_error, open_real_directory, read_small};
-use crate::host::{canonical, expand_home, utf8};
+use crate::host::{canonical, expand_home, tilde, utf8};
 use crate::lang::lies_under;
 use crate::storage_files::write_beside;
 
@@ -131,38 +131,43 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         let Package::Named(package) = *package else {
             return None;
         };
-        // npm looks for a program up to `/`, and the nearest folder that knows the name decides
-        let mut folders = project.ancestors();
-        folders
-            .find_map(|folder| known_in(folder, package, run.by_option, of_npm.contains(&folder)))?
-            .err()
+        // npm looks for a program up to `/`
+        project.ancestors().find_map(|folder| {
+            let place = tilde(home, folder);
+            local_in(
+                folder,
+                &place,
+                package,
+                run.by_option,
+                of_npm.contains(&folder),
+            )
+        })
     });
     let mut settings = of_npm.iter().filter(|folder| **folder != home);
     unclear.or_else(|| settings.find_map(|folder| project_registry(&run, table, home, folder)))
 }
 
-/// The folders whose package, installed packages, and `.npmrc` npm uses when it starts in `start`: the
-/// nearest with a package or a `node_modules`, and the root of its workspaces.
+/// The folders whose package, installed packages, and `.npmrc` npm can use when it starts in `start`: that
+/// folder, the nearest with a package or a `node_modules`, and each workspace root above it.
 fn npm_projects(start: &Path) -> Vec<&Path> {
     let mut above = start.ancestors();
     let nearest = above.find(|folder| {
         folder.join("package.json").exists() || folder.join("node_modules").is_dir()
     });
-    // npm also asks if the root lists the nearest; without that, `box` only skips a server more
-    let root = above.find(|folder| !manifest(folder)["workspaces"].is_null());
-    std::iter::once(nearest.unwrap_or(start))
-        .chain(root)
-        .collect()
+    // npm takes the first root that lists `nearest`; `box` asks each one, which can only skip a server more
+    let roots = above.filter(|folder| !manifest(folder)["workspaces"].is_null());
+    std::iter::once(start).chain(nearest).chain(roots).collect()
 }
 
-/// Whether `folder` knows the npm package `package`, with the reason when npx would download another one of
-/// that name in its place. Where npm doesn't look for packages, `of_npm` is false and only a program counts.
-fn known_in(
+/// Why npx would download another package than the `package` that `folder`, shown as `place`, holds itself.
+/// Where npm doesn't look for packages, `of_npm` is false and only a program counts.
+fn local_in(
     folder: &Path,
+    place: &str,
     package: &str,
     by_option: bool,
     of_npm: bool,
-) -> Option<Result<(), String>> {
+) -> Option<String> {
     let installed = folder.join("node_modules");
     let program =
         !by_option && !package.contains('/') && installed.join(".bin").join(package).exists();
@@ -180,20 +185,19 @@ fn known_in(
         || name.as_deref() == Some(package)
         || !by_option && programs.iter().any(|program| program == package);
     if local {
-        return Some(Err(format!(
-            "runs {package} with `npx`, and the project has a local package of that name, so npx would \
-             download another one; write its version, such as `{package}@1.2.3`, to download it, or \
-             declare the server in your profile"
-        )));
+        return Some(format!(
+            "runs {package} with `npx`, and {place} has a local package of that name, so npx would download \
+             another one; write its version, such as `{package}@1.2.3`, to download it, or declare the \
+             server in your profile"
+        ));
     }
-    if program && !installed.join(package).join("package.json").exists() {
-        return Some(Err(format!(
-            "runs `npx {package}`, and the project has a program of that name but no package \
-             {package:?}, so npx would download another one; name its package with `-p <package>`, or \
-             write the version, such as `{package}@1.2.3`"
-        )));
-    }
-    real.is_some().then_some(Ok(()))
+    (program && !installed.join(package).join("package.json").exists()).then(|| {
+        format!(
+            "runs `npx {package}`, and {place} has a program of that name but no package {package:?}, so \
+             npx would download another one; name its package with `-p <package>`, or write the version, \
+             such as `{package}@1.2.3`"
+        )
+    })
 }
 
 /// The value that `table` sets for the variable `name`, when it is not empty; npm reads its own
@@ -374,7 +378,8 @@ impl<'a> Package<'a> {
 /// The `package.json` of `folder`, or null.
 fn manifest(folder: &Path) -> serde_json::Value {
     let text = read_small(&folder.join("package.json")).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
+    // npm reads one with a byte-order mark too
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default()
 }
 
 /// The name of the project's own package, and each program that its `package.json` gives it.
@@ -393,8 +398,8 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
     (name.map(str::to_string), programs)
 }
 
-/// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
-/// can change, names the registry of its package, so npm would ask the public one for that name.
+/// Why `box` doesn't start the server `table` with `npx`: only the `.npmrc` of `project` names the registry
+/// of its package, and npm doesn't read it in the box, so it would ask the public one for that name.
 fn project_registry(
     run: &Run<'_>,
     table: &toml::Table,
@@ -402,7 +407,8 @@ fn project_registry(
     project: &Path,
 ) -> Option<String> {
     let env = |name| variable(table, name);
-    let project = read_small(&project.join(NPMRC)).ok()?;
+    let file = project.join(NPMRC);
+    let project = read_small(&file).ok()?;
     let user = env("npm_config_userconfig").map_or_else(
         || env("HOME").map_or(home, Path::new).join(NPMRC),
         PathBuf::from,
@@ -432,9 +438,10 @@ fn project_registry(
         let (key, url) = registry_of(&in_project, package)?;
         (asks_public && !is_public(url)).then(|| {
             format!(
-                "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, \
-                 which the agent can change; set `npm_config_registry` in the server's `env`, or \
-                 put the line in ~/{NPMRC} and give the server `read_file = [\"~/{NPMRC}\"]`"
+                "runs {package} with `npx`, and only {} sets `{key}` for it, which npx doesn't read in \
+                 the box; set `npm_config_registry` in the server's `env`, or put the line in ~/{NPMRC} \
+                 and give the server `read_file = [\"~/{NPMRC}\"]`",
+                tilde(home, &file)
             )
         })
     })
@@ -578,52 +585,110 @@ mod tests {
         assert_eq!(code, Some(0), "npm starts any other script as it is");
     }
 
-    /// npm uses the package and the `.npmrc` of the nearest folder with a package, and of its workspace root, and
-    /// of no other folder above the project.
+    /// npm takes a package and an `.npmrc` from the nearest folder with a package and from its workspace root,
+    /// and a program from every folder above the project.
     #[test]
-    fn a_package_or_npmrc_above_the_project_counts_where_npm_reads_it() {
-        const REGISTRY: Option<&str> = Some("sets `@acme:registry`");
-        const LOCAL: Option<&str> = Some("has a local package of that name");
-        let home = tempfile::tempdir().expect("a home");
-        let home = canonical(home.path()).expect("a real path");
-        for made in ["node_modules", "notes", "shop/docs", "shop/packages/app"] {
-            std::fs::create_dir_all(home.join(made)).expect("a folder");
-        }
-        std::fs::write(home.join("shop/packages/app/package.json"), "{}").expect("a package");
-        let (app, workspaces) = ("shop/packages/app", r#"{"workspaces": ["packages/*"]}"#);
-        for (project, top, npmrc, expected) in [
-            (app, workspaces, "shop", REGISTRY),
-            (app, "{}", "shop", None),
-            (app, workspaces, "shop/packages", None),
-            ("shop/docs", "{}", "shop", REGISTRY),
-            // the user's own, which has a check of its own
-            ("notes", "{}", "", None),
-            (app, r#"{"name": "@acme/server"}"#, "shop/docs", None),
+    fn a_folder_above_the_project_counts_for_what_npm_takes_from_it() {
+        const ROOT: &str = r#"{"workspaces": ["packages/*"]}"#;
+        const NAMED: &str = r#"{"name": "tickets"}"#;
+        const NAMED_ROOT: &str = r#"{"name": "tickets", "workspaces": []}"#;
+        const LINE: &str = "@acme:registry=https://npm.example.com/";
+        const REGISTRY: Option<&str> = Some("only ~/shop/.npmrc sets `@acme:registry`");
+        const LOCAL: Option<&str> = Some("~/shop has a local package of that name");
+        const PROGRAM: Option<&str> = Some("~/shop/kit has a program of that name");
+        let settings = ("shop/.npmrc", LINE);
+        let app = ("shop/kit/app/package.json", "{}");
+        for (package, files, expected) in [
             (
-                app,
-                r#"{"name": "@acme/server", "workspaces": []}"#,
-                "shop/docs",
+                "@acme/x",
+                &[app, settings, ("shop/package.json", ROOT)][..],
+                REGISTRY,
+            ),
+            (
+                "@acme/x",
+                &[app, settings, ("shop/package.json", "{}")],
+                None,
+            ),
+            // the nearest folder with a package, or with a `node_modules`
+            (
+                "@acme/x",
+                &[settings, ("shop/package.json", "{}")],
+                REGISTRY,
+            ),
+            (
+                "@acme/x",
+                &[
+                    settings,
+                    ("shop/package.json", "{}"),
+                    ("shop/kit/node_modules/x", ""),
+                ],
+                None,
+            ),
+            // a nearer root, which may not list the project
+            (
+                "@acme/x",
+                &[
+                    app,
+                    settings,
+                    ("shop/kit/package.json", ROOT),
+                    ("shop/package.json", ROOT),
+                ],
+                REGISTRY,
+            ),
+            (
+                "@acme/x",
+                &[
+                    app,
+                    settings,
+                    ("shop/package.json", "\u{feff}{\"workspaces\": []}"),
+                ],
+                REGISTRY,
+            ),
+            // the user's own, which has a check of its own
+            ("@acme/x", &[(".npmrc", LINE), ("package.json", ROOT)], None),
+            ("tickets", &[app, ("shop/package.json", NAMED)], None),
+            ("tickets", &[app, ("shop/package.json", NAMED_ROOT)], LOCAL),
+            // the root's one, also with a folder of that name in the project
+            (
+                "tickets",
+                &[
+                    app,
+                    ("shop/package.json", NAMED_ROOT),
+                    ("shop/kit/app/node_modules/tickets/package.json", "{}"),
+                ],
                 LOCAL,
             ),
+            (
+                "tickets",
+                &[app, ("shop/kit/node_modules/.bin/tickets", "")],
+                PROGRAM,
+            ),
+            (
+                "tickets",
+                &[app, ("shop/kit/node_modules/tickets/x", "")],
+                None,
+            ),
         ] {
-            std::fs::write(home.join("shop/package.json"), top).expect("the top");
-            let npmrc = home.join(npmrc).join(NPMRC);
-            let line = "@acme:registry=https://npm.example.com/\n";
-            std::fs::write(&npmrc, line).expect("npm's settings");
-            let mut table = toml::toml! {
-                command = ["npx", "-y", "@acme/server"]
-                env = { KEY = "k" }
-            };
-            let path = home.join(project).display().to_string();
-            let env = table["env"].as_table_mut().expect("the variables");
-            env.insert(PROJECT.into(), path.into());
+            let home = tempfile::tempdir().expect("a home");
+            let home = canonical(home.path()).expect("a real path");
+            let project = home.join("shop/kit/app");
+            std::fs::create_dir_all(&project).expect("the project");
+            for (file, text) in files {
+                let file = home.join(file);
+                std::fs::create_dir_all(file.parent().expect("a folder")).expect("a folder");
+                std::fs::write(file, text).expect("a file");
+            }
+            let table = format!(
+                "command = ['npx', '-y', '{package}']\nenv = {{ KEY = 'k', {PROJECT} = '{}' }}",
+                project.display()
+            );
+            let table = toml::from_str(&table).expect("a server");
             let reason = unclear_package(&table, &home);
-            std::fs::remove_file(&npmrc).expect("no settings");
             let holds = match (&reason, expected) {
                 (Some(reason), Some(expected)) => reason.contains(expected),
                 (reason, expected) => reason.is_none() && expected.is_none(),
             };
-            assert!(holds, "{project} below {top}, {npmrc:?}: {reason:?}");
+            assert!(holds, "{package}, {files:?}: {reason:?}");
         }
     }
 
