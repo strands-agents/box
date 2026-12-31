@@ -2,7 +2,7 @@
 
 use zeroize::Zeroizing;
 
-use crate::{Destination, InjectMode, Secret};
+use crate::Destination;
 
 /// An outbound request, as much of it as the vault needs to decide what to attach.
 #[derive(Debug, Clone, Copy)]
@@ -186,41 +186,57 @@ pub struct Redactions {
 
 impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
-    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
-        Self::scan_forms(
+    #[cfg(test)]
+    pub(crate) fn scan(
+        res: &Inbound<'_>,
+        secret: &crate::Secret,
+        inject: &crate::InjectMode,
+    ) -> Option<Self> {
+        Self::scan_all(
             res,
-            &crate::legs::spellings(inject, secret.as_str()),
-            crate::legs::scans_forms_together(inject),
+            [(
+                crate::legs::spellings(inject, secret.as_str()),
+                crate::legs::scans_forms_together(inject),
+            )],
         )
     }
 
-    /// Scan `res` for each of `forms`, in one pass over the original body when `together` and one
-    /// pass per form otherwise, returning `None` when none appears.
-    pub(crate) fn scan_forms(
+    /// Scan `res` for every form of each group, returning `None` when none appears. Headers are
+    /// masked against all forms at once; the body is scanned one group after another, each over
+    /// the bytes the groups before left: in one pass when the group's flag is set, and one pass
+    /// per form otherwise.
+    pub(crate) fn scan_all(
         res: &Inbound<'_>,
-        forms: &[crate::legs::Spelling],
-        together: bool,
+        groups: impl IntoIterator<Item = (Vec<crate::legs::Spelling>, bool)>,
     ) -> Option<Self> {
+        let mut forms = Vec::new();
         // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
         // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
         // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        if together {
-            // Spellings that overlap are masked together against the original bytes, as in a header.
-            body = mask_in_bytes(
-                res.body,
-                forms
-                    .iter()
-                    .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
-            )
-            .map(Zeroizing::new);
-        } else {
-            for form in forms {
+        for (spellings, together) in groups {
+            if together {
+                // Spellings that overlap are masked together against the bytes as the groups
+                // before left them, which are the original bytes for the first group, as in a header.
                 let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-                if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
-                    body = Some(Zeroizing::new(redacted));
+                let masked = mask_in_bytes(
+                    scanned,
+                    spellings
+                        .iter()
+                        .map(|form| (form.text.as_bytes(), form.hex_after_percent)),
+                );
+                if let Some(masked) = masked {
+                    body = Some(Zeroizing::new(masked));
+                }
+            } else {
+                for form in &spellings {
+                    let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+                    if let Some(redacted) = redact_in_bytes(scanned, form.text.as_bytes()) {
+                        body = Some(Zeroizing::new(redacted));
+                    }
                 }
             }
+            forms.extend(spellings);
         }
         let body = body.map(|mut body| std::mem::take(&mut *body));
         let set_headers: Vec<(String, String)> = res
@@ -255,15 +271,25 @@ pub(crate) fn mask_in_str<'a>(
     value: &str,
     forms: impl IntoIterator<Item = (&'a str, usize)>,
 ) -> Option<String> {
+    // A form is whole characters and only its ASCII hex digits match in either case, so each
+    // covered stretch is whole characters too.
+    let forms = forms.into_iter().map(|(form, hex)| (form.as_bytes(), hex));
+    mask_in_bytes(value.as_bytes(), forms)
+        .map(|masked| String::from_utf8_lossy(&masked).into_owned())
+}
+
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original bytes, returning `None` when none appears.
+pub(crate) fn mask_in_bytes<'a>(
+    value: &[u8],
+    forms: impl IntoIterator<Item = (&'a [u8], usize)>,
+) -> Option<Vec<u8>> {
     // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of
-    // one form all count. A form is whole characters and only its ASCII hex digits match in either
-    // case, so each covered stretch is whole characters too.
+    // one form all count.
     let mut covered: Vec<(usize, usize)> = Vec::new();
     for (form, hex_after_percent) in forms.into_iter().filter(|(form, _)| !form.is_empty()) {
-        let form = form.as_bytes();
         covered.extend(
             value
-                .as_bytes()
                 .windows(form.len())
                 .enumerate()
                 .filter(|(_, window)| {
@@ -276,7 +302,7 @@ pub(crate) fn mask_in_str<'a>(
         return None;
     }
     covered.sort_unstable();
-    let mut masked = String::with_capacity(value.len());
+    let mut masked = Vec::with_capacity(value.len());
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
     while let Some((start, mut end)) = covered.next() {
@@ -285,11 +311,11 @@ pub(crate) fn mask_in_str<'a>(
         while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
             end = end.max(next_end);
         }
-        masked.push_str(&value[written..start]);
-        masked.push_str(REDACTION);
+        masked.extend_from_slice(&value[written..start]);
+        masked.extend_from_slice(REDACTION.as_bytes());
         written = end;
     }
-    masked.push_str(&value[written..]);
+    masked.extend_from_slice(&value[written..]);
     Some(masked)
 }
 
@@ -383,6 +409,7 @@ pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{InjectMode, Secret};
 
     fn inbound<'a>(headers: &'a [(String, String)], body: &'a [u8]) -> Inbound<'a> {
         Inbound {
