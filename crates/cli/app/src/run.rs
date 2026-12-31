@@ -41,6 +41,7 @@ use crate::storage_sync::{
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
 use strands_box_cli_profile::optional_routes::OptionalRoutes;
+use strands_box_cli_profile::reference::Sources as _;
 use strands_box_cli_profile::saved_logins::SavedLogins;
 
 mod banner;
@@ -461,9 +462,9 @@ fn compile_once(
     if let Some(observations) = settings.observations.as_deref_mut() {
         observations.initial_packs(&layers);
     }
-    let logins = settings
-        .saved_logins
-        .get_or_insert_with(|| SavedLogins::read(&layers, host));
+    let logins = settings.saved_logins.get_or_insert_with(|| {
+        SavedLogins::read(&layers, host, |file| sources.check_settings(file))
+    });
     let (mut resolved, launchers) =
         source
             .profile

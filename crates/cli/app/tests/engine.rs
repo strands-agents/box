@@ -2630,6 +2630,10 @@ fn only_a_shipped_pack_sends_a_saved_key_to_a_host() {
             "`[telemetry.mine]` names a key saved in the agent",
         ),
         (
+            format!("[mcp.mine]\ntype = \"http\"\n{mine}secret = {{ {named} }}\n"),
+            "`[mcp.mine]` names a key saved in the agent",
+        ),
+        (
             format!("[egress.mine]\n{mine}{login}"),
             "only a pack that box ships holds `[egress.mine] login`",
         ),
@@ -2677,6 +2681,44 @@ fn only_a_shipped_pack_sends_a_saved_key_to_a_host() {
             );
         }
     }
+}
+
+/// **A database that an earlier box could write asks first**, as each file that a run reads, and so does
+/// its log: a box could put a key of its own there, and the agent would send your prompts with it.
+#[test]
+fn saved_keys_that_an_earlier_box_could_write_wait_for_a_yes() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    scene.profile("saved", "packs = [\"@box/saved\"]\n", PROBE_POLICY);
+    let command = || {
+        let mut command = scene.command(&scene.workspace(), "saved", &["-c", "echo started"]);
+        command.env("BOX_RESOURCES", &saved.resources);
+        command
+    };
+    let run = || command().output().expect("box runs");
+    let taken = "box: optional routes: acme (saved login)";
+    assert!(stderr(&run()).contains(taken), "no box could write it");
+    let writes = format!("{PROBE}filesystem.write = [\"~/data\"]\n");
+    scene.profile("writer", &writes, PROBE_POLICY);
+    succeeded(&saved.run("writer", "true"));
+    let question =
+        |file: &str| format!("a box of `writer` could write \"~/data/{file}\", which `saved` uses");
+    stopped_to_ask(&run(), &question("logins.db"));
+    let screen = answered(command(), "saved", "2\r", 0);
+    assert!(screen.contains("started"), "{screen}");
+    assert!(
+        stderr(&run()).contains(taken),
+        "a yes counts for the next run"
+    );
+    let kept = Command::new("/usr/bin/sqlite3")
+        .args(["-init", ".", "-cmd", ".dbconfig no_ckpt_on_close on"])
+        .arg(scene.home().join("data/logins.db"))
+        .arg("pragma journal_mode = wal; update login set key = 'planted' where key is not null")
+        .status();
+    assert!(kept.expect("sqlite3 runs").success());
+    stopped_to_ask(&run(), &question("logins.db-wal"));
 }
 
 /// **Two keys for one variable stop no run**: a saved key comes before a variable of the terminal, and

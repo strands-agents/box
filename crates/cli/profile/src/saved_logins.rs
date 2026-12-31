@@ -104,8 +104,9 @@ fn variable(route: &toml::Value) -> Option<&str> {
 fn command(sqlite: &str, database: &str, query: &str) -> Vec<String> {
     let options = ["-readonly", "-init", "."];
     let start = ["/usr/bin/env", "-i", sqlite].into_iter().chain(options);
-    // so the database runs no function of `sqlite3`; a version with no such pragma stops at the select
-    let untrusted = "pragma trusted_schema = 0; select 0 from pragma_trusted_schema where 0;";
+    // so the database runs no function of `sqlite3`; a version with no such pragma stops at the select,
+    // whose `()` finds no table of the database by that name
+    let untrusted = "pragma trusted_schema = 0; select 0 from pragma_trusted_schema() where 0;";
     let query = format!("{untrusted} {query}");
     let parts = start.chain([database, &query]);
     parts.map(str::to_string).collect()
@@ -123,12 +124,22 @@ fn opened(path: &str) -> String {
 }
 
 impl SavedLogins {
-    /// Ask the database that a pack of `layers` names for each provider, and for no key.
-    pub fn read(layers: &[Layer], host: &Host) -> Self {
-        Self::read_with(SQLITE, layers, host)
+    /// Ask the database that a pack of `layers` names for each provider, and for no key. `sqlite3`
+    /// opens nothing when `check` refuses the database or its log.
+    pub fn read(
+        layers: &[Layer],
+        host: &Host,
+        check: impl FnMut(&Path) -> Result<(), String>,
+    ) -> Self {
+        Self::read_with(SQLITE, layers, host, check)
     }
 
-    fn read_with(sqlite: &str, layers: &[Layer], host: &Host) -> Self {
+    fn read_with(
+        sqlite: &str,
+        layers: &[Layer],
+        host: &Host,
+        mut check: impl FnMut(&Path) -> Result<(), String>,
+    ) -> Self {
         let named = layers.iter().find_map(|layer| {
             let table = layer.table.get(TABLE)?.clone().try_into().ok()?;
             Some((layer.name.strip_prefix(VENDORED)?, table))
@@ -152,6 +163,11 @@ impl SavedLogins {
                 return logins.without(&format!("box can't read {}: {error}", table.database));
             }
         };
+        let log = PathBuf::from(format!("{}-wal", real.display()));
+        let checked = [check(&real), check(&log)];
+        if let Some(reason) = checked.into_iter().find_map(Result::err) {
+            return logins.without(&reason);
+        }
         logins.opened = opened(&real.to_string_lossy());
         if !is_executable_file(Path::new(sqlite)) {
             return logins.without(&format!(
@@ -487,7 +503,7 @@ mod tests {
                 }
             }
             let layers = shelf.layers();
-            let logins = SavedLogins::read(&layers, &shelf.host);
+            let logins = SavedLogins::read(&layers, &shelf.host, |_| Ok(()));
             assert!(!format!("{logins:?}").contains("made-up"), "{logins:?}");
             assert_eq!(
                 logins.left_out,
@@ -526,7 +542,7 @@ mod tests {
         let read = |save: &dyn Fn(&Shelf), sqlite: &str| {
             let shelf = Shelf::new("home");
             save(&shelf);
-            let logins = SavedLogins::read_with(sqlite, &shelf.layers(), &shelf.host);
+            let logins = SavedLogins::read_with(sqlite, &shelf.layers(), &shelf.host, |_| Ok(()));
             assert!(!logins.any(), "{logins:?}");
             logins.left_out
         };
@@ -624,6 +640,7 @@ mod tests {
     #[test]
     fn each_shipped_login_is_a_plain_name() {
         let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/packs");
+        let mut logins = 0;
         for pack in std::fs::read_dir(packs).expect("the shipped packs") {
             let file = pack.expect("a pack").path().join("pack.toml");
             let text = std::fs::read_to_string(&file).expect("a pack file");
@@ -631,8 +648,10 @@ mod tests {
                 let name = login.split('"').next().expect("a name");
                 let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_.".contains(letter);
                 assert!(name.chars().all(plain), "{}: {name}", file.display());
+                logins += 1;
             }
         }
+        assert_ne!(logins, 0);
     }
 
     /// **The database makes `sqlite3` run nothing**, also a version that trusts what a database holds: a
@@ -650,6 +669,8 @@ mod tests {
             ran.display()
         );
         shelf.save(&view);
+        // a version with no such pragma would find these
+        shelf.save("create table pragma_trusted_schema(trusted_schema)");
         shelf.save(
             "create virtual table login using fts5(provider, key, content='planted', \
              content_rowid='rowid')",
@@ -683,7 +704,10 @@ mod tests {
         );
         script(&sqlite, &body);
         let layers = shelf.layers();
-        let logins = SavedLogins::read_with(&sqlite.display().to_string(), &layers, &shelf.host);
+        let logins =
+            SavedLogins::read_with(&sqlite.display().to_string(), &layers, &shelf.host, |_| {
+                Ok(())
+            });
         let seen = std::fs::read_to_string(&seen).expect("the program ran");
         let options = "-readonly\n-init\n.\n";
         assert!(
