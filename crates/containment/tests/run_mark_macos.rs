@@ -194,16 +194,3 @@ fn a_program_that_is_left_at_the_limit_fails_the_run() {
     }
     mark.end_processes(LIMIT).expect("the run ends");
 }
-
-/// **A box that finds the mark on itself ends nothing**: a check that matches the box could match every
-/// program of the operator.
-#[test]
-fn a_box_that_finds_the_mark_on_itself_ends_nothing() {
-    let work = tempfile::tempdir().expect("a temporary directory");
-    let mark = RunMark::draw().expect("a mark");
-    let shape = serde_json::to_string(&mark).expect("the mark");
-    let (mut inside, said) = launch(mark, work.path(), &["--end", &shape]);
-    inside.wait().expect("the probe ends");
-    let said = std::fs::read_to_string(said).expect("the probe's output");
-    assert!(said.contains("so it stopped none"), "{said:?}");
-}

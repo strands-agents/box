@@ -50,13 +50,6 @@ pub(crate) fn leave(ways: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// End the processes that carry the mark `shape` from inside a sandbox that carries it too, and print
-/// what came of it.
-pub(crate) fn end(shape: &str) {
-    let mark: containment::RunMark = serde_json::from_str(shape).expect("a mark");
-    println!("{:?}", mark.end_processes(std::time::Duration::ZERO));
-}
-
 /// The program that `spawn` starts.
 pub(crate) fn stay(way: &str) {
     println!("left {way} {}", std::process::id());

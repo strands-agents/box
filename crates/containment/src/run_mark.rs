@@ -510,6 +510,16 @@ mod ending {
             marked.end(Duration::ZERO).expect("nothing is of the run");
         }
 
+        /// **A box that finds the mark on itself ends nothing**: a check that matches the box could match every
+        /// program of the operator.
+        #[test]
+        fn a_box_that_finds_the_mark_on_itself_ends_nothing() {
+            let mut marked = answered_by(|_, name| inside(name));
+            marked.kill = Box::new(|pid, _| panic!("{pid} got the signal"));
+            let error = marked.end(Duration::ZERO).expect_err("no answer is sure");
+            assert!(error.to_string().contains("so it stopped none"), "{error}");
+        }
+
         /// **The kill reaches the program that was asked about and no other**: with the version from before
         /// an exec, as with a reused PID, nothing gets it.
         #[test]
