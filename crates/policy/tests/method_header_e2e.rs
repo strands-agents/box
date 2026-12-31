@@ -9,14 +9,16 @@ mod support;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egress_gateway::{
     AuditDecision, CapabilitySet, EgressDecision, MitmConfig, MitmHandle, MitmInterceptor,
     StubEmitter,
 };
 use harness::{TlsUpstream, WorkloadClient};
-use policy::{EgressPolicyInterceptor, GovernedBox, Policy, Principal};
+use policy::{
+    Decision, DecisionObserver, DenyReason, EgressPolicyInterceptor, GovernedBox, Policy, Principal,
+};
 
 const HOST: &str = "api.items.test";
 
@@ -93,11 +95,36 @@ fn acting_upstream() -> TlsUpstream {
 
 /// A gateway under the rules in `source`, with a permit to connect to the host.
 fn gateway(source: &str, upstream: &TlsUpstream, log_only: bool) -> (MitmHandle, StubEmitter) {
+    let (handle, records, _seen) = observed_gateway(source, upstream, log_only);
+    (handle, records)
+}
+
+/// The decisions policy made on requests, each with the denial that log-only mode let through.
+#[derive(Default)]
+struct Seen(Mutex<Vec<(bool, Option<DenyReason>)>>);
+
+impl DecisionObserver for Seen {
+    fn observed(&self, action: &str, _resource: &str, decision: &Decision) {
+        if action == r#"Box::Action::"http:request""# {
+            let seen = (decision.is_allow(), decision.would_deny().cloned());
+            self.0.lock().unwrap().push(seen);
+        }
+    }
+}
+
+/// [`gateway`], and each decision policy makes on a request.
+fn observed_gateway(
+    source: &str,
+    upstream: &TlsUpstream,
+    log_only: bool,
+) -> (MitmHandle, StubEmitter, Arc<Seen>) {
+    let seen = Arc::new(Seen::default());
     let engine = support::open_policy(vec![Policy {
         origin: PathBuf::from("method-header.dw"),
         text: format!("{CONNECT}{source}"),
     }])
-    .unwrap();
+    .unwrap()
+    .observed_by(Arc::clone(&seen) as Arc<dyn DecisionObserver>);
     let engine = if log_only { engine.log_only() } else { engine };
     let config = MitmConfig {
         upstream_ca_pems: vec![upstream.ca_pem()],
@@ -117,7 +144,7 @@ fn gateway(source: &str, upstream: &TlsUpstream, log_only: bool) -> (MitmHandle,
         None,
     )
     .unwrap();
-    (handle, emitter)
+    (handle, emitter, seen)
 }
 
 /// One request for `/items/42` inside a `CONNECT`; returns the whole reply.
@@ -240,10 +267,9 @@ fn a_rule_that_forbids_a_method_refuses_a_header_that_names_that_method() {
         }
     }
 
-    // A `DELETE` whose header names `POST` is decided differently too, so it is refused for its
-    // header.
+    // A `DELETE` is denied as written, so one whose header names `POST` gets the rule's denial.
     let reply = exchange(&handle, &upstream, "DELETE", &[("X-HTTP-Method", "POST")]);
-    assert_eq!(reply, refusal("X-HTTP-Method"));
+    assert_eq!(reply, direct);
 
     // The rule decides `PUT` and `GET` as it decides `POST`, so those are sent on as written.
     let put = [("X-HTTP-Method-Override", "PUT")];
@@ -517,4 +543,106 @@ when { context.input.host == "api.items.test" };
     );
     assert_eq!(upstream.request_count(), 0);
     assert_eq!(handshake(""), ran("GET"));
+}
+
+/// A policy that permits only `GET` on the host.
+const GET_ONLY: &str = r#"
+@id("items_read")
+permit(principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.items.test" && context.input.method == "GET" };
+"#;
+
+/// A rule on another action that reads the method of an earlier request.
+const READS_RECORDED_METHOD: &str = r#"
+permit(principal, action == Box::Action::"fs:read", resource);
+
+@id("no_read_after_delete")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.method: "DELETE" } ) };
+"#;
+
+/// A `POST` that policy denies as written gets that denial and reaches no server, whatever
+/// method its header names; the header is not given as the reason.
+#[test]
+fn a_request_denied_as_written_gets_that_denial_whatever_its_header_names() {
+    for (named, more) in [("GET", ""), ("DELETE", ""), ("GET", READS_RECORDED_METHOD)] {
+        let upstream = acting_upstream();
+        let rules = format!("{GET_ONLY}{more}");
+        let (handle, records, seen) = observed_gateway(&rules, &upstream, false);
+
+        let reply = exchange(
+            &handle,
+            &upstream,
+            "POST",
+            &[("x-http-method-override", named)],
+        );
+
+        let denial = format!(
+            "http:request gate: policy denied this operation on '{HOST}:{}/items/42' \
+             [default-deny]: No permit policy matched this request.",
+            upstream.port()
+        );
+        assert_eq!(
+            reply,
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\n\
+                 content-length: {}\r\n\r\n{denial}",
+                denial.len()
+            ),
+            "{named}"
+        );
+        assert_eq!(upstream.request_count(), 0, "{named}");
+        let records = request_records(&records);
+        assert_eq!(records.len(), 1, "{named}: {records:?}");
+        assert_eq!(records[0].decision, AuditDecision::Deny, "{named}");
+        assert_eq!(records[0].method, "POST", "{named}");
+        assert_eq!(
+            records[0].reason,
+            format!("request effect interception failed: {denial}"),
+            "{named}"
+        );
+        assert_eq!(*seen.0.lock().unwrap(), [(false, None)], "{named}");
+    }
+}
+
+/// In log-only mode a `POST` that policy denies as written is sent on as written, with the
+/// denial recorded, also when its header names a method that policy permits and when a rule
+/// reads the method of recorded requests.
+#[test]
+fn a_request_denied_as_written_is_sent_on_in_log_only_mode_with_its_denial_recorded() {
+    for more in ["", READS_RECORDED_METHOD] {
+        sent_on_in_log_only_mode(&format!("{GET_ONLY}{more}"));
+    }
+}
+
+fn sent_on_in_log_only_mode(rules: &str) {
+    let upstream = acting_upstream();
+    let (handle, records, seen) = observed_gateway(rules, &upstream, true);
+    let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+    client.send_request(
+        "POST",
+        "/items/42",
+        &[
+            ("x-http-method-override", "GET"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        b"q=fake-long-query&fields=id",
+    );
+
+    assert_eq!(client.read_response(), ran("GET"));
+    assert_eq!(
+        upstream.last_request().raw,
+        format!(
+            "POST /items/42 HTTP/1.1\r\nHost: {HOST}:{}\r\nx-http-method-override: GET\r\n\
+             content-type: application/x-www-form-urlencoded\r\nConnection: close\r\n\
+             Content-Length: 27\r\n\r\nq=fake-long-query&fields=id",
+            upstream.port()
+        )
+    );
+    assert_eq!(upstream.request_count(), 1);
+    let records = request_records(&records);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].decision, AuditDecision::Allow);
+    assert_eq!(records[0].method, "POST");
+    assert_eq!(*seen.0.lock().unwrap(), [(true, Some(DenyReason::NoMatch))]);
 }

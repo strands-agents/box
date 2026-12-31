@@ -467,11 +467,16 @@ A rule with a `when temporal` clause that reads the method of an earlier request
 matching host whose header names another method. History holds the method of the request line,
 so the rule could not see the method the server ran.
 
-A WebSocket handshake whose header names another method is always refused. Policy decides a
-handshake as a connection, and a server that acts on the header runs a request instead.
+A WebSocket handshake that your policy permits is always refused when its header names another
+method. Policy decides a handshake as a connection, and a server that acts on the header runs a
+request instead.
+
+A request whose own method your policy denies is not refused for its header. It gets that
+denial, with its usual message.
 
 [Log-only mode](#log-only-mode) keeps the refusal, because no decision records the method that a
-header names. To let a client through, permit both methods, or send the method on the request
+header names. A request whose own method your policy denies is sent on there, with that denial
+recorded, like any other denied request. To let a client through, permit both methods, or send the method on the request
 line.
 
 The gateway reads those three headers, in any letter case and with `_` for `-`, and nothing

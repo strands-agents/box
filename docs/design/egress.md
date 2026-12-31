@@ -207,11 +207,12 @@ without a record, whether its decision could differ from the one for the request
 Policy answers by partial evaluation, as it does for a path: it compares what the rules settle
 for each method with every history clause left open, and it counts a history clause that reads
 the method of a recorded request, because history keeps the request line's method. The gateway
-returns HTTP 403 and records a denial where the answer is yes or policy gives none. Log-only
-mode keeps this refusal, because no decision records the method a header names. A WebSocket
-handshake is always refused, because its decision is for a connection and not for the request a
-server would run. The admission
-check does not repeat it, so a policy reloaded between the two is not asked again.
+returns HTTP 403 and records a denial where the answer is yes or policy gives none. A request
+that policy denies as written is left to the usual decision, which records and enforces that
+denial. Log-only mode keeps this refusal, because no decision records the method a header names.
+A permitted WebSocket handshake is always refused, because its decision is for a connection and not for
+the request a server would run. The admission check does not repeat it, so a policy reloaded
+between the two is not asked again.
 [A rule on a method and a method in a header](../user/policy.md#a-rule-on-a-method-and-a-method-in-a-header)
 lists the headers and what the gateway does not read.
 

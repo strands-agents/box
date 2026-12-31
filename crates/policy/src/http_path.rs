@@ -146,6 +146,11 @@ impl HttpPathRules {
                 "HTTP access depends on the request method",
             )
         };
+        let line = self.method_outcome(principal, http, path)?;
+        // Denied as written, whatever a header names: let the normal gate record and enforce it.
+        if line.decision == Some(Decision::Deny) {
+            return Ok(());
+        }
         // A handshake is decided as a connection, and a server that acts on the header runs a
         // request, which the rules for a connection do not decide.
         if http.websocket {
@@ -156,7 +161,6 @@ impl HttpPathRules {
         if self.temporal.values().any(recorded) {
             return Err(depends_on_method());
         }
-        let line = self.method_outcome(principal, http, path)?;
         let other = HttpPathContext {
             method: named,
             ..http
