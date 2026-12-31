@@ -172,9 +172,9 @@ Five limits apply:
   from outside when the agent starts. A macOS where the mark doesn't work stops the run there, and one
   that doesn't tell a process's version number refuses the start. An
   answer that isn't yes or no ends the run with `B1010`.
-- When a signal that Box doesn't handle, such as `SIGKILL` or `SIGQUIT`, ends `strands-box run` itself,
-  nothing ends a program that left its process group. It keeps its sandbox until it exits. `SIGINT`,
-  `SIGTERM`, and `SIGHUP` don't cut the end of the programs short: Box holds them back until the
+- When a signal that Box doesn't handle, such as `SIGKILL`, ends `strands-box run` itself, nothing ends
+  a program that left its process group. It keeps its sandbox until it exits. `SIGINT`, `SIGTERM`,
+  `SIGHUP`, and `SIGQUIT` don't cut the end of the programs short: Box holds them back until the
   programs are gone, for about four seconds at most. `policy generate-schema` holds back no signal.
 - Box waits two seconds of those four for the Shell calls and MCP servers to stop, and then kills what
   is left. A Shell call inside a long Python or Lua script, or a server start still under way, stops
