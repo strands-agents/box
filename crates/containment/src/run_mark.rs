@@ -35,12 +35,12 @@ mod ending {
     /// `SANDBOX_FILTER_GLOBAL_NAME`: the argument after the filter type is a Mach service name.
     const GLOBAL_NAME: c_int = 2;
 
-    /// `PROC_PIDUNIQIDENTIFIERINFO`: the flavor that answers a [`UniqueIdentifiers`].
-    const UNIQUE_IDENTIFIERS: c_int = 17;
+    /// `PROC_PIDUNIQIDENTIFIERINFO`: the flavor that answers an [`Identity`].
+    const IDENTITY: c_int = 17;
 
-    /// How many passes in a row find nothing before the run's processes count as ended: a process
+    /// How many looks in a row find nothing before the run's processes count as ended: a process
     /// that forks and exits in a loop moves to a new PID between a listing and its check.
-    const QUIET_PASSES: u32 = 8;
+    const QUIET_LOOKS: u32 = 8;
 
     /// How long the processes that the box killed itself may take to go; only a run that leaves a program
     /// behind waits this long.
@@ -64,34 +64,18 @@ mod ending {
     #[derive(Default)]
     struct AuditToken([u32; 8]);
 
-    /// `struct proc_uniqidentifierinfo` of XNU's `sys/proc_info.h`.
+    /// `struct proc_uniqidentifierinfo` of XNU's `sys/proc_info.h`: which program runs in which process.
     #[repr(C)]
-    #[derive(Default)]
-    struct UniqueIdentifiers {
+    #[derive(Default, PartialEq)]
+    struct Identity {
         executable: [u8; 16],
+        /// The number of the process for the life of the host, larger than that of each one before it.
         process: u64,
         parent: u64,
+        /// Another number after each exec.
         version: i32,
         parent_version: i32,
         reserved: [u64; 2],
-    }
-
-    /// One process whose sandbox carries the mark.
-    struct MarkedProcess {
-        pid: libc::pid_t,
-        identity: Identity,
-        program: String,
-    }
-
-    /// What the looks of one run's end know so far.
-    #[derive(Default)]
-    struct Seen {
-        /// The [`Identity::process`] of the box, below which nothing is of the run; 0 asks about each process.
-        own: u64,
-        /// The processes that are not of the run.
-        others: HashSet<libc::pid_t>,
-        /// The first failure to get an answer about a process, which stops no look.
-        unanswered: Option<ContainmentError>,
     }
 
     /// The calls that ask another process's sandbox about one mark, and that end the process.
@@ -143,12 +127,12 @@ mod ending {
                 && self.refuses(pid, &self.other)?)
         }
 
-        /// Send `SIGKILL` to `process`, and answer whether it got it: neither a reused PID nor a program
-        /// that an exec started since its check does.
-        fn kill(&self, process: &MarkedProcess) -> bool {
+        /// Send `SIGKILL` to the program of process `pid` with this `version`, and answer whether it got it:
+        /// neither a reused PID nor a program that an exec started since its check does.
+        fn kill(&self, pid: libc::pid_t, version: i32) -> bool {
             let mut token = AuditToken::default();
-            token.0[5] = process.pid.cast_unsigned();
-            token.0[7] = process.identity.version.cast_unsigned();
+            token.0[5] = pid.cast_unsigned();
+            token.0[7] = version.cast_unsigned();
             // SAFETY: the call reads one token, which lives through it.
             unsafe { (self.signal)(&raw mut token, libc::SIGKILL) == 0 }
         }
@@ -167,48 +151,6 @@ mod ending {
             }
         }
 
-        /// Look at each process of this host that is not `seen` yet, call `found` with each that carries
-        /// the mark, and answer them; the rest join `seen`, so that a later look takes microseconds and a
-        /// process that forks in a loop cannot outrun it.
-        fn each(
-            &self,
-            seen: &mut Seen,
-            mut found: impl FnMut(&MarkedProcess),
-        ) -> Result<Vec<MarkedProcess>, ContainmentError> {
-            let mut all = Vec::new();
-            for pid in processes()? {
-                if seen.others.contains(&pid) {
-                    continue;
-                }
-                let Some(asked) = identity(pid) else {
-                    continue;
-                };
-                // older than the box, which drew the mark
-                if asked.process < seen.own {
-                    seen.others.insert(pid);
-                    continue;
-                }
-                let marks = self.marks(pid);
-                if matches!(marks, Ok(true)) {
-                    // No name is read of a process outside the run.
-                    let process = MarkedProcess {
-                        pid,
-                        identity: asked,
-                        program: program_name(pid),
-                    };
-                    found(&process);
-                    all.push(process);
-                // a program that took the PID since gets its own look
-                } else if identity(pid) == Some(asked) {
-                    if let Err(error) = marks {
-                        seen.unanswered.get_or_insert(error);
-                    }
-                    seen.others.insert(pid);
-                }
-            }
-            Ok(all)
-        }
-
         /// [`RunMark::end_processes`].
         fn end(&self, limit: Duration) -> Result<BTreeMap<String, usize>, ContainmentError> {
             // The caller is in no sandbox. A check that finds the mark here would find it on every
@@ -221,42 +163,72 @@ mod ending {
                         .to_string(),
                 ));
             }
-            let mut seen = Seen {
-                own: identity(this).map_or(0, |own| own.process),
-                ..Seen::default()
-            };
-            // Only a process that stays outlived its run.
-            let settled = Instant::now() + SETTLE;
-            while !self.each(&mut seen, |_| {})?.is_empty() && Instant::now() < settled {
-                std::thread::sleep(SETTLE_STEP);
-            }
-            let started = Instant::now();
+            // The box drew the mark, so nothing older is of the run; 0 asks about each process.
+            let own = identity(this).map_or(0, |own| own.process);
+            // The processes that are not of the run, so that a later look takes microseconds and a process
+            // that forks in a loop cannot outrun it.
+            let mut others = HashSet::new();
+            // The first failure to get an answer about a process, which stops no look.
+            let mut unanswered = None;
             // By the unique number, because the next look can still see one on its way out.
             let mut ended = HashSet::new();
             let mut names = BTreeMap::new();
+            let started = Instant::now();
             let mut quiet = 0;
-            while quiet < QUIET_PASSES {
-                let found = self.each(&mut seen, |process| {
-                    if self.kill(process) && ended.insert(process.identity.process) {
-                        *names.entry(process.program.clone()).or_default() += 1;
+            while quiet < QUIET_LOOKS {
+                // Only a process that stays outlived its run.
+                let settled = started.elapsed() >= SETTLE;
+                let mut left = Vec::new();
+                for pid in processes()? {
+                    if others.contains(&pid) {
+                        continue;
                     }
-                })?;
-                if found.is_empty() {
+                    let Some(asked) = identity(pid) else {
+                        continue;
+                    };
+                    if asked.process < own {
+                        others.insert(pid);
+                        continue;
+                    }
+                    match self.marks(pid) {
+                        Ok(true) => {
+                            // No name is read of a process outside the run.
+                            let program = program_name(pid);
+                            if settled
+                                && self.kill(pid, asked.version)
+                                && ended.insert(asked.process)
+                            {
+                                *names.entry(program.clone()).or_default() += 1;
+                            }
+                            left.push((pid, program));
+                        }
+                        // a program that took the PID since gets its own look
+                        answer if identity(pid) == Some(asked) => {
+                            unanswered = unanswered.or(answer.err());
+                            others.insert(pid);
+                        }
+                        _ => {}
+                    }
+                }
+                if left.is_empty() {
                     // A PID that another process gave up since its check may name one of this run's.
                     if quiet == 0 {
-                        seen.others.clear();
+                        others.clear();
                     }
                     quiet += 1;
-                } else if started.elapsed() > limit {
+                    continue;
+                }
+                quiet = 0;
+                if !settled {
+                    std::thread::sleep(SETTLE_STEP);
+                } else if started.elapsed() > SETTLE + limit {
                     return Err(refused(format!(
                         "box could not stop every program that this run started. Still running: {}",
-                        listed(&found)
+                        listed(&left)
                     )));
-                } else {
-                    quiet = 0;
                 }
             }
-            seen.unanswered.map_or(Ok(names), Err)
+            unanswered.map_or(Ok(names), Err)
         }
     }
 
@@ -325,11 +297,11 @@ mod ending {
     }
 
     /// The first of `processes`, each with its name, quoted because the workload chose it, and its PID.
-    fn listed(processes: &[MarkedProcess]) -> String {
+    fn listed(processes: &[(libc::pid_t, String)]) -> String {
         let mut text: Vec<String> = processes
             .iter()
             .take(LISTED)
-            .map(|process| format!("{:?} (PID {})", process.program, process.pid))
+            .map(|(pid, program)| format!("{program:?} (PID {pid})"))
             .collect();
         if processes.len() > LISTED {
             text.push(format!("and {} more", processes.len() - LISTED));
@@ -363,27 +335,14 @@ mod ending {
         }
     }
 
-    /// One program in one process, which neither a reused PID nor an exec keeps.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Identity {
-        /// The number of the process for the life of the host.
-        process: u64,
-        /// Another number after each exec.
-        version: i32,
-    }
-
     /// The identity of process `pid`, or `None` when it is gone.
     fn identity(pid: libc::pid_t) -> Option<Identity> {
-        let mut answer = UniqueIdentifiers::default();
-        let size = size_of::<UniqueIdentifiers>() as c_int;
+        let mut answer = Identity::default();
+        let size = size_of::<Identity>() as c_int;
         // SAFETY: `answer` is writable for `size` bytes, the size this flavor writes.
-        let written = unsafe {
-            libc::proc_pidinfo(pid, UNIQUE_IDENTIFIERS, 0, (&raw mut answer).cast(), size)
-        };
-        (written == size).then_some(Identity {
-            process: answer.process,
-            version: answer.version,
-        })
+        let written =
+            unsafe { libc::proc_pidinfo(pid, IDENTITY, 0, (&raw mut answer).cast(), size) };
+        (written == size).then_some(answer)
     }
 
     /// The name of the program that process `pid` runs, with no path.
@@ -486,36 +445,32 @@ mod ending {
             assert!(!answered_by(check).marks(1).expect("an answer"));
         }
 
-        /// **A process that ends between the questions is not set aside**, because another program can have
-        /// its PID at the next look.
+        /// **A process that ends between the questions is no failure**, although macOS gives no answer about it.
         #[test]
-        fn a_process_that_ends_between_the_questions_is_not_set_aside() {
+        fn a_process_that_ends_between_the_questions_is_no_failure() {
             use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
             static ENDING: AtomicI32 = AtomicI32::new(0);
             unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
                 // once, because another program can have the PID after that
-                if ENDING.compare_exchange(pid, 0, SeqCst, SeqCst).is_ok() {
-                    // SAFETY: the process is a child of this test, and no status is asked for.
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                        libc::waitpid(pid, std::ptr::null_mut(), 0);
-                    }
+                if ENDING.compare_exchange(pid, 0, SeqCst, SeqCst).is_err() {
+                    return 1;
                 }
-                1
+                // SAFETY: the process is a child of this test, and no status is asked for.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                -1
             }
             let mut ending = std::process::Command::new("/bin/sleep")
                 .arg("20")
                 .spawn()
                 .expect("sleep starts");
-            let pid = ending.id() as libc::pid_t;
-            ENDING.store(pid, SeqCst);
-            let mut seen = Seen::default();
-            answered_by(check)
-                .each(&mut seen, |_| {})
-                .expect("an answer");
+            ENDING.store(ending.id() as libc::pid_t, SeqCst);
+            let ended = answered_by(check).end(Duration::ZERO);
             let _ = ending.wait(); // the check reaped it
-            assert!(!seen.others.contains(&pid));
+            assert!(ended.expect("nothing is of the run").is_empty());
         }
 
         /// **A PID that passes to a program of the run after its first look is asked about again**, also
@@ -580,19 +535,13 @@ mod ending {
                 .spawn()
                 .expect("sleep starts");
             let pid = program.id() as libc::pid_t;
-            let identity = identity(pid).expect("it runs");
-            let mut process = MarkedProcess {
-                pid,
-                identity: Identity {
-                    version: identity.version - 1,
-                    ..identity
-                },
-                program: "sleep".into(),
-            };
-            assert!(!marked.kill(&process), "another version gets no signal");
+            let version = identity(pid).expect("it runs").version;
+            assert!(
+                !marked.kill(pid, version - 1),
+                "another version gets no signal"
+            );
             assert!(program.try_wait().expect("its status").is_none());
-            process.identity = identity;
-            assert!(marked.kill(&process), "the program gets it");
+            assert!(marked.kill(pid, version), "the program gets it");
             program.wait().expect("sleep is reaped");
         }
 
