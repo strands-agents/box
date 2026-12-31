@@ -151,11 +151,8 @@ fn denied_re() -> &'static Regex {
 
 /// Lines that mean the box never ran the workload (CLI usage error, box load-time
 /// refusal, a spawn/wait failure of the box process itself, a containment setup
-/// failure) — treated as ERROR, never a deny. Anchored per-line. The trampoline's
-/// `warning:` lines (a writable tree that is also executable) are disclosures a
-/// successful launch prints, so only its failure lines (`exec … failed`, the
-/// status channel, an unsupported platform) count — measured on the native Linux
-/// run of 2026-09-22, which misread five successful cases as never-ran.
+/// failure) — treated as ERROR, never a deny. Anchored per-line. A warning never
+/// counts: a box that ran can print one.
 fn box_never_ran_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {

@@ -38,7 +38,7 @@ check whether an existing definition describes what you mean.
 | **box directory** | box home, home, private home | The private per-box directory. It holds `bin`, `run`, `trust`, and `private`. The workload cannot reach it, and no child of it is a home. |
 | **runtime minimum** | pack, bundle, base grants | The paths an interpreter must have to start. Core adds them to each process, and `run` discloses them at startup. The operator authors none of them. |
 | **process specification** | session config, agent config, tool config | The `command`, `workspace`, `env`, and `filesystem` fields in `[agent]` and each `[tool.<name>]`, plus the optional experimental `native-filesystem-policy` selection. |
-| **absent** | denied, blocked, refused | A path the box can name and cannot reach. The call fails as "no such file". **Absent and refused are different outcomes**, and only Linux makes an ungranted path absent. |
+| **absent** | denied, blocked, refused | A path the box can name and cannot reach. The call fails as "no such file". **Absent and refused are different outcomes**, and only Linux makes every ungranted path absent; macOS does so for [a repository's folder above the project](macos-enforcement.md#files-and-directories) alone. |
 
 ## Three terms that look like synonyms and are not
 

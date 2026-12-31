@@ -271,3 +271,47 @@ fn a_native_egress_mcp_server_resolves_a_name() {
         "a native-egress leaf must resolve a name"
     );
 }
+
+/// What a leaf reports when it reads `/etc/resolv.conf`: `read:<hex>` or `read-failed:<errno>`.
+#[cfg(target_os = "linux")]
+fn resolver_file_report(box_name: &str, native: bool) -> String {
+    let box_ = RuntimeMcpBox::new(box_name);
+    let mut server = Server::new("fetch", "fetch-mcp", "reach", DiscoveryBehavior::Ready)
+        .with_env("FIXTURE_READ_FILE", "/etc/resolv.conf");
+    if native {
+        server = server.native_egress();
+    }
+    box_.install_server(&server);
+    box_.write_workspace(
+        &mcp_call_policy("fetch", "reach"),
+        &[server],
+        BLOCKING_WORKLOAD,
+    );
+    call_fetch_tool(&box_)
+}
+
+/// **On Linux, only a native-egress server reads the host's `/etc/resolv.conf`.** The native leaf
+/// reads the bytes this process reads, and the gateway leaf has no such file.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_native_egress_mcp_server_reads_the_hosts_resolv_conf() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    let Ok(host) = std::fs::read("/etc/resolv.conf") else {
+        println!("skipping: this host has no /etc/resolv.conf");
+        return;
+    };
+    let hex: String = host.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        resolver_file_report("native-resolv", true),
+        format!("read:{hex}"),
+        "a native-egress leaf must read the host's /etc/resolv.conf"
+    );
+    assert_eq!(
+        resolver_file_report("gateway-resolv", false),
+        "read-failed:ENOENT",
+        "a gateway leaf must have no /etc/resolv.conf"
+    );
+}

@@ -46,6 +46,11 @@ type = "program"
 program = "node"
 search = [{ env = "PATH" }]
 
+[inputs.homebrew.prefix]
+description = "Where Homebrew is installed: its Node.js reads its OpenSSL settings there."
+from = "env:HOMEBREW_PREFIX"
+default = "/opt/homebrew"
+
 # Finds pi's script as npm installs it, through its `#!` line and @box/node. pi's own installer puts
 # a /bin/sh launcher on PATH instead, which no tool table runs, so the run stops.
 [tool.pi]
@@ -148,3 +153,7 @@ PI_TELEMETRY = "0"
 [filesystem]
 read = ["${{ inputs.pi.node }}", "${{ tool.pi.root.parent.parent }}", "${{ pack }}"]
 exec = ["${{ inputs.pi.node }}"]
+# Homebrew's Node.js reads this file as it starts, and stops when the box refuses it.
+read_file = [
+    { path = "${{ inputs.homebrew.prefix }}/etc/openssl@3/openssl.cnf", optional = true, when = "macos" },
+]

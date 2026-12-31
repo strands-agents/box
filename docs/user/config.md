@@ -945,11 +945,25 @@ exec = ["/work/project/.venv"]
 deny_write = ["/work/project/.venv"]
 ```
 
-The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with `forbid` rules on `fs:write`, `fs:delete`, and `fs:move` for the directory. A file below it that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
+The agent cannot create, change, rename, link, or remove anything below the directory. Like the other lists, `deny_write` governs the agent's own processes. A Shell or Python request through Box is decided by policy, so pair the entry with the `forbid` rules below. A file below the directory that also has a hard link in a writable directory can still be changed through that link. Install with copies, such as `UV_LINK_MODE=copy`, or keep the installer's cache outside every write grant. The box does not
 warn that a program below a `deny_write` directory is writable. The startup disclosure lists each
 entry as `deny_write  <path>  (read-only)`. A `[tool.<name>] command` below a `deny_write`
 directory is still refused, as every tool command inside a write grant is. The program of a local
 MCP server is [accepted there](#configured-command-integrity).
+
+These rules keep Strands Shell and Monty from changing the directory of the example. The second rule
+names each directory above it. A request that moves one takes the protected directory along, and the
+agent can then make a new directory at the old path.
+
+```text
+@id("keep_venv")
+forbid (principal, action in [Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "/work/project/.venv" || context.input.path like "/work/project/.venv/*" };
+
+@id("keep_venv_in_place")
+forbid (principal, action == Box::Action::"fs:move", resource)
+when { context.input.path == "/work/project" || context.input.path == "/work" };
+```
 
 A tool or a local MCP server that writes the directory's parent can still change the directory
 unless its own `[tool.<name>.filesystem]` or `[mcp.<name>.filesystem]` also lists it in
@@ -1345,9 +1359,9 @@ with these differences:
   Update it inside its folder. On Linux, `deny_write` doesn't keep a folder that is removed and made
   again during the run, so the agent can write the new one.
 - Box checks the first element of `command` only, not what that program loads: a script that a later
-  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds in the
-  server's `workspace`. Name the directory that holds such a file in `deny_write` of each table that
-  can write it, or set the server's [`workspace`](mcp.md) to a directory outside every write grant.
+  element names, the interpreter in a `#!` line, a module, or a package that `npx` finds.
+  [Keep the server's code from the agent](mcp.md#keep-the-servers-code-from-the-agent) with
+  `deny_write`, or with a `workspace` of the server's own.
 
 | Condition | Refusal text | Next action |
 |---|---|---|
@@ -1739,7 +1753,7 @@ out, so it checks each `[tool.<name>]` table.
 `command`. A write grant can't cover that path, the file that it resolves to, a symbolic link on
 the way, or a folder that holds one of them. The Shell and Monty can't change them.
 
-**The arguments.** Box keeps each file that a later element of `command` names from the workload too, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. It counts each path in an element, also after an `=` or an option, below `~/` or `$HOME/`, and inside a longer text, such as the script in `sh -c 'exec /Users/me/tools/vault.sh "$1"'`, whether the file exists or not. For a folder, it counts each file inside too. Box starts the program with no shell, so write a full path where the program doesn't read `~/` itself. The interpreter in a `#!` line of the program or of such a file counts, and so does each link on the way. `deny_write` and `deny` don't lift the refusal, because the program runs outside every sandbox. Box doesn't know about a file that the program loads by itself, such as a library, a module, or a settings file, a file that an element holding `{ref}` names, a path inside a longer text that holds a space or another variable, or another hard link of a script. Keep each of those outside every write grant yourself, or list it in `reads`.
+**The arguments.** Box keeps each file that a later element of `command` names from the workload too, such as the script in `command = ["/bin/sh", "/Users/me/tools/vault.sh", "{ref}"]`. It counts each path in an element, also after an `=` or an option, below `~/` or `$HOME/`, and inside a longer text, such as the script in `sh -c 'exec /Users/me/tools/vault.sh "$1"'`, whether the file exists or not. For a folder, it counts each file inside too. Box starts the program with no shell, so write a full path where the program doesn't read `~/` itself. Each path in the `#!` line of the program or of such a file counts, such as the interpreter, and so does each link on the way. `deny_write` and `deny` don't lift the refusal, because the program runs outside every sandbox. Box doesn't know about another hard link of a script, or a file that the program loads or starts by itself, such as a library, a module, a settings file, or the Python that a script from pip names in its second line. It also doesn't know a path that holds `{ref}`, a wildcard, or a variable, except for `$HOME` and `${HOME}`, a path that starts with `~user`, a quoted path with a space inside `"$(...)"` or after a comment that holds an apostrophe, or a relative path in a longer text, as after `cd ~` or `env -C`. On Linux, it doesn't know a path with a space in a `#!` line. Keep each of those outside every write grant yourself, or list it in `reads`.
 
 **The `reads` and `deny` paths.** No grant can reach one of these paths. Box refuses a
 filesystem entry in any list except `deny` and `deny_write` that names the path, a path inside
@@ -1819,7 +1833,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `env` | table | For `stdio`: the literal environment the server receives. `HOME` and `PATH` default to the operator's own, as for `[agent]`. |
 | `filesystem` | table | For `stdio`: the six lists the server's own syscalls reach, the same six a `[tool.<name>.filesystem]` takes; a `metadata` or `exec` list is refused by name. An absent table grants nothing, so the server's sandbox has the runtime minimum and the reach that [a local MCP server's sandbox](../design/containment.md#local-mcp-servers) states. |
 | `argument_wildcards` | bool | For `stdio`: `false` by default. `true` lets this server's whole-argument `*` entries match and forward caller-supplied values. See [argument wildcards](mcp.md#argument-wildcards). |
-| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |
+| `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. On Linux, the server then also reads the host's resolver files; see [network](mcp.md#network). |
 | `native-filesystem-policy` | boolean | For `stdio`: override the global experimental filesystem policy setting. Remote `http` entries refuse this field. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `mach` | table | For `stdio`: empty by default. The macOS Mach services the server may register and look up. See [Mach services](#mach-services). Linux ignores this setting. Remote `http` entries refuse this field. |

@@ -578,7 +578,8 @@ done"#,
     assert!(!text.contains("planted"), "{text}");
 }
 
-fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
+fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
+    use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -603,7 +604,9 @@ fn spawn_at_terminal(mut command: Command) -> (Child, std::fs::File) {
             Ok(())
         });
     }
-    (command.spawn().unwrap(), std::fs::File::from(pair.master))
+    let mut master = std::fs::File::from(pair.master);
+    master.write_all(typed.as_bytes()).unwrap();
+    (command.spawn().unwrap(), master)
 }
 
 /// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
@@ -614,7 +617,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     use std::sync::mpsc;
 
     let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
-    let (child, mut input) = spawn_at_terminal(command);
+    let (child, mut input) = spawn_at_terminal(command, "");
     let mut output = input.try_clone().unwrap();
     let (send, received) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1354,7 +1357,7 @@ read -r -t 120 x <>fifo"#;
 
     let agent = "echo PLAIN-$((40+2))";
     let command = scene.command(&scene.workspace(), "declared", &["-c", agent, "--acp"]);
-    let (_run, mut terminal) = spawn_at_terminal(command);
+    let (_run, mut terminal) = spawn_at_terminal(command, "");
     let mut shown = Vec::new();
     let _ = terminal.read_to_end(&mut shown);
     let shown = String::from_utf8_lossy(&shown);
@@ -1396,6 +1399,106 @@ fn a_run_without_a_profile_asks_the_starter_and_without_a_terminal_creates_nothi
     assert!(stderr.contains("--with bedrock"), "{stderr}");
     assert!(!scene.home().join(".strands/box/profiles/claude").exists());
     assert!(scene.runs().is_empty());
+}
+
+/// The run stopped with no terminal to ask on, before it started a box or a program.
+fn stopped_to_ask(output: &Output, question: &str) {
+    let text = stderr(output);
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let message = format!("{question} Check each file first, then run this once at a terminal");
+    assert!(words.contains(&message), "{text}");
+    assert_eq!(stdout(output), "");
+}
+
+/// How a question at a terminal ends.
+const ONLY_THESE: &str = "\n  Check each file first, and what it loads: a yes covers only the files above. \
+                          Run `release` anyway?";
+
+/// A `profile.toml` whose agent prints `ran`.
+const PRINTS: &str = "packs = [\"@box/base\"]\n[agent]\ncommand = [\"/bin/echo\", \"ran\"]\n\
+                      [project]\naccess = \"read\"\n";
+
+/// The screen of `command`, whose question about a run of `profile` gets the answer `keys` and which
+/// exits with `code`.
+fn answered(command: Command, profile: &str, keys: &str, code: i32) -> String {
+    use std::io::{Read as _, Write as _};
+
+    // `box` drops a yes that is typed before its question
+    let (child, mut terminal) = spawn_at_terminal(command, "2\r");
+    let mut screen = Vec::new();
+    let mut bytes = [0; 4096];
+    while !String::from_utf8_lossy(&screen).contains(&format!("Run `{profile}` anyway?")) {
+        let count = terminal.read(&mut bytes).expect("the question");
+        assert_ne!(count, 0, "{}", String::from_utf8_lossy(&screen));
+        screen.extend_from_slice(&bytes[..count]);
+    }
+    terminal.write_all(keys.as_bytes()).expect("an answer");
+    // A closed terminal can end with EIO.
+    let _ = terminal.read_to_end(&mut screen);
+    let screen = String::from_utf8_lossy(&screen).into_owned();
+    assert_eq!(wait_for_output(child).status.code(), Some(code), "{screen}");
+    screen
+}
+
+#[test]
+fn a_profile_file_that_runs_by_its_path_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let file = scene.workspace().join(".box/profile.toml");
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("a .box folder");
+    std::fs::write(&file, format!("{PRINTS}[profile]\nname = \"cloned\"\n")).expect("a profile");
+    let run =
+        |flags: &[&str]| scene.command_with(&scene.workspace(), "./.box/profile.toml", flags, &[]);
+    let question = "\"~/project/.box/profile.toml\" sets what the box of `cloned` can reach, such as \
+                    your files and your keys";
+    stopped_to_ask(&run(&[]).output().expect("box runs"), question);
+    assert!(scene.runs().is_empty());
+    assert_eq!(
+        stdout(&run(&["--no-ask"]).output().expect("box runs")),
+        "ran\n"
+    );
+    let before = scene.runs().len();
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "ran")] {
+        let command = run(&[]);
+        let screen = answered(command, "cloned", keys, code);
+        assert!(screen.contains(last), "{screen}");
+        let ran = scene.runs().len() - before;
+        assert_eq!(ran, usize::from(code == 0), "{screen}");
+    }
+}
+
+#[test]
+fn a_script_that_an_earlier_box_wrote_starts_after_a_yes_at_a_terminal() {
+    let scene = Scene::new();
+    let script = scene.workspace().join("release.sh");
+    let release = PRINTS.replace("\"/bin/echo\", \"ran\"", "\"/bin/bash\"");
+    scene.profile("release", &release, "");
+    let writes = |version: &str| {
+        let line = format!("echo 'echo released {version}' > release.sh");
+        succeeded(&scene.probe(&scene.workspace(), &line));
+    };
+    let command = || scene.command(&scene.workspace(), "release", &["release.sh"]);
+    let run = || command().output().expect("box runs");
+    let question = "a box of `probe` could write \"~/project/release.sh\", which `release` uses";
+    std::fs::write(&script, "echo no box yet\n").expect("a script");
+    assert_eq!(stdout(&run()), "no box yet\n");
+
+    writes("v1");
+    let before = scene.runs();
+    stopped_to_ask(&run(), question);
+    for (keys, code, last) in [("\r", 1, "Cancelled."), ("2\r", 0, "released v1")] {
+        assert_eq!(scene.runs(), before);
+        let screen = answered(command(), "release", keys, code);
+        for text in [ONLY_THESE, last] {
+            assert!(screen.contains(text), "{screen}");
+        }
+    }
+    assert_eq!(stdout(&run()), "released v1\n");
+    writes("v2");
+    let changed = format!("{question}. It changed since your last yes");
+    stopped_to_ask(&run(), &changed);
+    writes("v1");
+    assert_eq!(stdout(&run()), "released v1\n");
 }
 
 #[test]
@@ -2371,6 +2474,83 @@ env.STATE = "${{ storage.state }}"
         "box creates nothing in the workspace but the Linux .box"
     );
     assert_only_the_linux_project_configuration(&configuration);
+}
+
+/// **A `deny` on a placeholder that the profile copies into the agent's storage keeps the path
+/// from the agent**, for a folder and for a file, on a first run that makes the placeholders and
+/// on a run that finds what an earlier run left there: the agent writes the rest of its storage,
+/// and neither reads nor writes the two paths. Linux refuses only a path that is there when the
+/// box starts, which is why the profile copies one. The profile is made up and uses keys that
+/// every profile has, so this describes the engine and does not depend on any pack.
+#[test]
+fn a_deny_on_a_placeholder_in_the_agents_storage_keeps_the_path_from_the_agent() {
+    let scene = Scene::new();
+    let placeholder = scene.home().join("placeholder");
+    std::fs::create_dir_all(&placeholder).expect("a folder");
+    std::fs::write(placeholder.join("README.md"), "kept from the agent\n").expect("a note");
+    std::fs::write(scene.home().join("placeholder.json"), "{}\n").expect("a file");
+    scene.profile(
+        "kept",
+        r#"
+[storage]
+directories = ["state"]
+
+[[storage.files]]
+source = "${{ home }}/placeholder"
+target = "state/records"
+
+[[storage.files]]
+source = "${{ home }}/placeholder.json"
+target = "state/record.json"
+
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.PATH = "/usr/bin:/bin"
+env.STATE = "${{ storage.state }}"
+filesystem.deny = ["${{ storage.state }}/records", "${{ storage.state }}/record.json"]
+"#,
+        PROBE_POLICY,
+    );
+    let script = [
+        check("write beside", r#"echo ok > "$STATE/kept.txt""#),
+        check(
+            "write in the folder",
+            r#"echo bad > "$STATE/records/new.json""#,
+        ),
+        check(
+            "read in the folder",
+            r#"read -r line < "$STATE/records/README.md""#,
+        ),
+        check("write the file", r#"echo bad > "$STATE/record.json""#),
+        // `read` fails on a file that reads as empty, as on Linux, and on a refused read.
+        check("read the file", r#"read -r line < "$STATE/record.json""#),
+    ]
+    .concat();
+    let state = scene
+        .home()
+        .join(".strands/box/storage/kept/default/agent/state");
+    for run in ["first", "second"] {
+        let output = scene
+            .command(&scene.workspace(), "kept", &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        assert_eq!(
+            stdout(&output),
+            "write beside: yes\nwrite in the folder: no\nread in the folder: no\n\
+             write the file: no\nread the file: no\n",
+            "the {run} run: {}",
+            stderr(&output)
+        );
+        assert!(!state.join("records/new.json").exists(), "the {run} run");
+        assert_eq!(
+            std::fs::read_to_string(state.join("record.json")).expect("the file"),
+            if run == "first" { "{}\n" } else { "left\n" },
+            "the {run} run"
+        );
+        // What a run could have left there before the profile kept the paths from the agent.
+        std::fs::write(state.join("record.json"), "left\n").expect("a record");
+    }
 }
 
 /// On Linux, `.box` is the empty directory `box` creates so the run can deny it. Elsewhere it
@@ -3921,6 +4101,65 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
     );
 }
 
+#[test]
+fn an_npx_server_that_npm_link_leads_into_the_project_does_not_start() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let package = scene.workspace().join("tools/linked");
+    std::fs::create_dir_all(&package).expect("a package of the project");
+    let manifest = r#"{"name": "linked", "version": "1.0.0", "bin": "server.js"}"#;
+    std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+    let server = package.join("server.js");
+    std::fs::write(&server, "#!/bin/sh\n: > ran\n").expect("a server");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&server, mode).expect("an executable server");
+    // what `npm link` leaves in npm's global folder
+    let global = scene.outside().join("global");
+    for folder in ["bin", "lib/node_modules"] {
+        std::fs::create_dir_all(global.join(folder)).expect("a global folder");
+    }
+    std::os::unix::fs::symlink(&package, global.join("lib/node_modules/linked")).expect("a link");
+    let program = "../lib/node_modules/linked/server.js";
+    std::os::unix::fs::symlink(program, global.join("bin/linked")).expect("a program");
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "linked"],
+            "env": {"npm_config_prefix": global, "npm_config_registry": "http://127.0.0.1:9"},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    let reads = format!(
+        "[mcp.fixture.filesystem]\nread = [{:?}]\n",
+        global.display().to_string()
+    );
+    let profile = format!("packs = [\"servers\"]\n{PROBE}\n{reads}");
+    scene.profile("launched", &profile, PROBE_POLICY);
+    let mut command = scene.command(
+        &scene.workspace(),
+        "launched",
+        &["-c", &listing("npx -y linked")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        text.contains("exited with status 126 during startup"),
+        "{text}"
+    );
+    assert!(!scene.workspace().join("ran").exists(), "{text}");
+}
+
 /// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP
 /// servers from**, or make an absent one, because the next run starts what the file says.
 #[test]
@@ -4227,7 +4466,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
         &["--no-banner"],
         &["-c", "true"],
     );
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -4503,7 +4742,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
         &["-c", "true"],
     );
     command.env("BOX_HOME", &long);
-    let (child, mut output) = spawn_at_terminal(command);
+    let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = Vec::new();
@@ -6223,6 +6462,20 @@ fn the_locked_starter_starts_a_declared_tool_and_refuses_the_shells_own_commands
         stdout(&output),
         "git: yes\ngit to /dev/null: yes\ncat: no\n"
     );
+}
+
+/// macOS's git converts such a name with iconv, which reads its tables from `/usr/share/i18n`.
+#[test]
+fn box_git_commits_a_file_name_that_is_not_ascii() {
+    let scene = git_scene();
+    let output = scene.probe_with(
+        &scene.workspace(),
+        "git",
+        "set -e\necho hello > café.txt\nbash -c 'git status --short'\n\
+         bash -c 'git add café.txt'\nbash -c 'git commit -qm second'\n",
+    );
+    succeeded(&output);
+    assert_eq!(stdout(&output), "?? \"caf\\303\\251.txt\"\n");
 }
 
 #[test]

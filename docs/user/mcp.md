@@ -133,17 +133,6 @@ An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
 
-Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
-in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
-otherwise, because a process that can write the program, such as one in a project's `.venv` or
-`node_modules`, chooses what the server runs. See
-[configured command integrity](config.md#configured-command-integrity).
-
-Box checks only the first element of `command`. It doesn't check a script that a later element names,
-the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
-which is the agent's workspace unless you set it. If the agent can write there, name the directory in
-`deny_write`, or give the server a `workspace` outside every write grant.
-
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in
 [`filesystem`](#filesystem), including any required [script interpreters on Linux](config.md#script-commands-on-linux).
@@ -152,6 +141,28 @@ An absolute MCP executable path requires record version 28 or newer.
 Older builds refuse versions they do not support. To return to an older build, select a bare
 program name and follow the
 [stored configuration rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
+
+### Keep the server's code from the agent
+
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in its cache or in
+`node_modules` of the server's `workspace` or of a directory above it. The server shares the agent's
+`workspace` unless you set one. If the agent can write the server's code, do one of these:
+
+- Add the directory that holds the code to `deny_write` of each table that can write it.
+- When the server finds its code through its `workspace`, as with a relative script or a package in
+  `node_modules`, give it a `workspace` of its own outside every write grant. With `npx`, check that no
+  `node_modules` there or above it links back into one, as in a monorepo.
+
+Strands Shell and Monty follow your policy, not these filesystem lists. If your policy lets them write
+that directory or that `workspace`, add the two
+[`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
 
 ### Share a launcher
 
@@ -331,7 +342,9 @@ See [incoming mount declarations](config.md#incoming-mount-declarations) for the
 | `false` | Can connect directly, outside gateway policy. The box sets no proxy variable and no CA file, so the server uses its own defaults and checks the real certificate; its `env` may set `HTTPS_PROXY`, `SSL_CERT_FILE` and the other proxy and CA names. Direct connections receive no gateway credential. The decision log records an `egress:native` entry when the server starts. |
 
 On Linux, `false` permits direct IPv4 connections through the surrounding OS. This includes
-reachable private networks, loopback services, and instance metadata endpoints.
+reachable private networks, loopback services, and instance metadata endpoints. The server also
+reads the host's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has
+it.
 
 `false` applies to a server whose client does not read `HTTPS_PROXY`, such as a client that signs
 in through single sign-on.

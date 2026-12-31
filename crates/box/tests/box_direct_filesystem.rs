@@ -89,22 +89,30 @@ fn a_read_write_project_is_reached_by_the_workloads_own_syscalls() {
 }
 
 /// **The box names a path that the agent may both write and run, once, and prints nothing about it in
-/// the agent's own output.**
+/// the output of the agent or of a program that a Shell alias starts.**
 #[test]
 fn a_path_that_may_be_written_and_run_is_named_by_the_box_alone() {
     if !fixture::namespace_launcher_is_usable() {
         println!("skipping: this platform has no usable containment backend");
         return;
     }
+    let interpreter = Path::new("/bin/bash").canonicalize().expect("bash exists");
     let box_ = Request::with_policy("fs-write-and-run", PERMIT_EVERY_EFFECT)
         .agent_list("read", &["{workspace}"])
         .agent_list("write", &["{workspace}"])
-        .agent_list("exec", &["{workspace}"])
+        .agent_list("exec", &["{workspace}", &interpreter.display().to_string()])
         .expect();
+    let program = box_.workspace().join("probe");
+    std::fs::write(&program, "#!/bin/bash\necho probed\n").expect("write the program");
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make it executable");
 
-    let output = box_.bash("echo ran");
+    let output = box_.bash("echo ran; sh -c ./probe");
 
-    assert_eq!(stdout(&output), "ran\n", "{output:?}");
+    assert_eq!(stdout(&output), "ran\nprobed\n", "{output:?}");
     let said = stderr(&output);
     let warning = "strands-box: warning[B0212]: [agent] ";
     assert_eq!(said.matches(warning).count(), 1, "{said}");
