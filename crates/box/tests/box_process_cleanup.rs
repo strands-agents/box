@@ -352,18 +352,10 @@ fn cancellation_stops_children_that_ignore_termination() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_repeated_interrupt_does_not_cut_the_cleanup_short() {
-    UnreadBox::start("hold-tree")
-        .running
-        .finish_under(libc::SIGINT);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn a_repeated_hangup_does_not_cut_the_cleanup_short() {
-    UnreadBox::start("hold-tree")
-        .running
-        .finish_under(libc::SIGHUP);
+fn a_repeated_signal_does_not_cut_the_cleanup_short() {
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        UnreadBox::start("hold-tree").running.finish_under(signal);
+    }
 }
 
 /// The script keeps the broker for two minutes on the thread that must see the stop.
@@ -413,7 +405,8 @@ struct UnreadBox {
 
 #[cfg(target_os = "macos")]
 impl UnreadBox {
-    /// Start the probe in `mode`, with `SIGHUP` at its default action, which `nohup` takes away.
+    /// Start the probe in `mode`, with the signals at their default action that `nohup` and a script's `&`
+    /// take away.
     fn start(mode: &str) -> Self {
         let configured = configured("agent");
         let directory = configured.box_home();
@@ -429,6 +422,7 @@ impl UnreadBox {
         unsafe {
             command.pre_exec(|| {
                 libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 Ok(())
             });
         }

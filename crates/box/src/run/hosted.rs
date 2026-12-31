@@ -2752,7 +2752,7 @@ when temporal {
     }
 
     /// **A broker that does not stop in time gets a second look after it**, which ends a program whose start
-    /// was still under way at the first one.
+    /// was still under way at the first one, and the run fails when it has no time to see it gone.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_program_that_starts_late_under_a_slow_broker_ends_with_the_run() {
@@ -2760,8 +2760,10 @@ when temporal {
         hosted.end_limit = std::time::Duration::ZERO;
         let mark = hosted.attachment.run_mark;
         let mut program = None;
-        // It fails, because the second look has no time either to see the program gone.
-        let _ = hosted.shutdown(|| program = Some(program_of_the_run(mark)));
+        let error = hosted
+            .shutdown(|| program = Some(program_of_the_run(mark)))
+            .expect_err("the second look has no time either");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
         let mut program = program.expect("the first look is over");
         // A killed child can be collected only a moment after it is gone, and this one sleeps for 20 s.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3903,29 +3905,20 @@ while :; do :; done"#
     #[cfg(target_os = "macos")]
     #[test]
     fn the_note_on_outlived_programs_names_each_kind_once_and_stays_short() {
-        let note = |ended: &[(&str, usize)]| {
-            outlived_note(
-                &ended
-                    .iter()
-                    .map(|(name, count)| (name.to_string(), *count))
-                    .collect(),
-            )
+        let note = |ended: &str| {
+            let mut counted = std::collections::BTreeMap::new();
+            for name in ended.split(' ') {
+                *counted.entry(name.to_string()).or_default() += 1;
+            }
+            outlived_note(&counted)
         };
         assert_eq!(
-            note(&[("a\u{1b}[2Jb", 1)]),
+            note("a\u{1b}[2Jb"),
             "box stopped 1 program that was still running when the run ended: \"a\\u{1b}[2Jb\". To keep a \
              program running, start it outside the box"
         );
         assert_eq!(
-            note(&[
-                ("a", 1),
-                ("b", 3),
-                ("c", 1),
-                ("d", 1),
-                ("e", 1),
-                ("f", 1),
-                ("g", 1)
-            ]),
+            note("a b b b c d e f g"),
             "box stopped 9 programs that were still running when the run ended: \"a\", \"b\" (3), \"c\", \
              \"d\", \"e\", and 2 more. To keep a program running, start it outside the box"
         );
