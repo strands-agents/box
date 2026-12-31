@@ -646,3 +646,65 @@ fn sent_on_in_log_only_mode(rules: &str) {
     assert_eq!(records[0].method, "POST");
     assert_eq!(*seen.0.lock().unwrap(), [(true, Some(DenyReason::NoMatch))]);
 }
+
+/// A WebSocket handshake that policy denies as a connection gets that denial whatever method
+/// its header names, and log-only mode sends it on as written; the header is not given as the
+/// reason.
+#[test]
+fn a_handshake_denied_as_written_gets_that_denial_whatever_its_header_names() {
+    for log_only in [false, true] {
+        let upstream = acting_upstream();
+        let (handle, records) = gateway(WHOLE_HOST, &upstream, log_only);
+        let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+        client.send_raw(
+            format!(
+                "GET /items/42 HTTP/1.1\r\nHost: {HOST}:{}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 X-HTTP-Method-Override: DELETE\r\n\r\n",
+                upstream.port()
+            )
+            .as_bytes(),
+        );
+        let reply = client.read_response();
+
+        let records = request_records(&records);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].method, "GET");
+        if log_only {
+            assert_eq!(reply, ran("DELETE"));
+            assert_eq!(
+                upstream.last_request().raw,
+                format!(
+                    "GET /items/42 HTTP/1.1\r\nHost: {HOST}:{}\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     X-HTTP-Method-Override: DELETE\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\n\r\n",
+                    upstream.port()
+                )
+            );
+            assert_eq!(upstream.request_count(), 1);
+            assert_eq!(records[0].decision, AuditDecision::Allow);
+        } else {
+            let denial = format!(
+                "websocket:connect gate: policy denied this operation on \
+                 '{HOST}:{}/items/42' [default-deny]: No permit policy matched this request.",
+                upstream.port()
+            );
+            assert_eq!(
+                reply,
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+                     x-strands-box-egress: refused\r\ncontent-length: {}\r\n\r\n{denial}",
+                    denial.len()
+                )
+            );
+            assert_eq!(upstream.request_count(), 0);
+            assert_eq!(records[0].decision, AuditDecision::Deny);
+            assert_eq!(
+                records[0].reason,
+                format!("request effect interception failed: {denial}")
+            );
+        }
+    }
+}
