@@ -232,7 +232,7 @@ mod ending {
                 })?;
                 if found.is_empty() {
                     // A PID that another process gave up since its check may name one of this run's.
-                    if quiet == 0 && !ended.is_empty() {
+                    if quiet == 0 {
                         seen.others.clear();
                     }
                     quiet += 1;
@@ -505,6 +505,38 @@ mod ending {
                 .expect("an answer");
             let _ = ending.wait(); // the check reaped it
             assert!(!seen.others.contains(&pid));
+        }
+
+        /// **A PID that passes to a program of the run after its first look is asked about again**, also
+        /// when the box had nothing to end until then.
+        #[test]
+        fn a_pid_that_passes_to_the_run_after_its_first_look_is_asked_again() {
+            use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+
+            static PASSED_ON: AtomicI32 = AtomicI32::new(0);
+            static ASKED: AtomicU32 = AtomicU32::new(0);
+            /// Outside every sandbox at the first question, and with the mark at each later three.
+            unsafe extern "C" fn check(pid: libc::pid_t, _: *const c_char, _: c_int) -> c_int {
+                if pid != PASSED_ON.load(SeqCst) {
+                    return 1;
+                }
+                match ASKED.fetch_add(1, SeqCst) {
+                    0 => 0,
+                    asked => (asked % 3 != 2).into(),
+                }
+            }
+            let mut program = std::process::Command::new("/bin/sleep")
+                .arg("20")
+                .spawn()
+                .expect("sleep starts");
+            PASSED_ON.store(program.id() as i32, SeqCst);
+            let ended = answered_by(check).end(Duration::from_secs(2));
+            let _ = program.kill();
+            program.wait().expect("sleep is reaped");
+            assert_eq!(
+                ended.expect("the run ends"),
+                BTreeMap::from([("sleep".to_string(), 1)])
+            );
         }
 
         /// **The kill reaches the program that was asked about and no other**: with the version from before
