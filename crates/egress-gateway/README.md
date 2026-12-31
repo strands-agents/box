@@ -216,7 +216,7 @@ MitmInterceptor::start_with(MitmConfig, CapabilitySet, Arc<dyn EffectInterceptor
 `start_with` takes the `Emitter`, and optionally an already-open file for the
 public interception CA.
 Both validate the `CapabilitySet`, generate the ephemeral CA, build the additive
-upstream trust bundle, bind exactly one transport, and spawn the accept loop:
+upstream trust bundle, bind the TCP listener, and spawn the accept loop:
 
 ```rust
 use std::io;

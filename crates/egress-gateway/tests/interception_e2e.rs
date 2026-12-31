@@ -263,7 +263,7 @@ fn recompute_sigv4(
     hex(&sign(&k_signing, string_to_sign.as_bytes()))
 }
 
-/// The proxy's TCP port. Every scenario in this file drives the default TCP transport, so
+/// The proxy's TCP port.
 fn proxy_port(handle: &egress_gateway::MitmHandle) -> u16 {
     handle.port()
 }
