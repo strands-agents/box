@@ -637,6 +637,8 @@ The gateway reads the body as its bytes arrive and does not decode it. It refuse
 request to an HTTP MCP server that names a `Content-Encoding` other than `identity`, such as
 `gzip` or `br`, in any `Content-Encoding` header the request carries. Send the body without a
 `Content-Encoding`.
+Both rules apply to every request to the server, with or without a body, so a `GET` that opens
+an event stream or a `DELETE` that ends a session is refused when it names either one.
 A `tools/list` request must also have `jsonrpc = "2.0"`, a string or integer identifier, and a
 string cursor when present. A repeated or invalid `Mcp-Session-Id` header also causes refusal.
 

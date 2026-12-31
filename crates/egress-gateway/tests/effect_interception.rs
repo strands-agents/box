@@ -2008,6 +2008,53 @@ fn an_mcp_request_with_no_coding_or_identity_is_forwarded_as_written() {
     }
 }
 
+/// Both rules are for every request to a remote MCP server, not only one that carries a frame:
+/// a `GET` or a `DELETE` with no body that names another charset or a coding is refused, and
+/// one that names neither is forwarded.
+#[test]
+fn an_mcp_request_with_no_body_is_refused_for_a_charset_or_a_coding_on_every_method() {
+    let host = "mcp-request-no-body.test";
+    for method in ["GET", "DELETE", "POST"] {
+        for (header, reason) in [
+            (
+                ("Content-Type", "application/json; charset=utf-7"),
+                OTHER_CHARSET_REASON,
+            ),
+            (("Content-Encoding", "br"), CONTENT_CODING_REASON),
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+            client.set_read_timeout(Duration::from_secs(3));
+            client.send_request(method, "/mcp", &[header], b"");
+            assert_eq!(
+                client.read_response(),
+                MCP_FRAME_REFUSED,
+                "{method} {header:?}"
+            );
+            assert_eq!(upstream.request_count(), 0, "{method} {header:?}");
+            let denials: Vec<(String, String, String)> = emitter
+                .records()
+                .into_iter()
+                .filter(|record| record.decision == AuditDecision::Deny)
+                .map(|record| (record.method, record.path, record.reason))
+                .collect();
+            assert_eq!(
+                denials,
+                [(method.to_string(), "/mcp".to_string(), reason.to_string())],
+                "{method} {header:?}"
+            );
+        }
+        let upstream = TlsUpstream::start(host);
+        let (handle, _) = mcp_gateway_with_records(host, &upstream);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request(method, "/mcp", &[("Accept", "text/event-stream")], b"");
+        assert_eq!(client.read_status(), 200, "{method}");
+        assert_eq!(upstream.request_count(), 1, "{method}");
+    }
+}
+
 /// The check is for a remote MCP server alone: a request to any other host keeps the coding it
 /// names.
 #[test]
