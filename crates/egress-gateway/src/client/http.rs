@@ -19,15 +19,18 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::effect::{ClaimedEffectPermit, EffectOutcome};
-use crate::error::{ProxyError, Result};
+use crate::error::{FailureCategory, ProxyError, Result};
 use crate::intercept::mitm::SharedState;
 use crate::intercept::mitm::http1::{self, ResponseHead, StreamedBody};
+use crate::intercept::mitm::listener::UpstreamCut;
 use crate::proxy::websocket::{Relay, Upgrade};
-use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, WriteCount};
+use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, SocketShutdown, WriteCount};
 
 /// The pinned upstream socket, and the deadline of the one exchange on it.
 pub(crate) struct Upstream<'a> {
     socket: TcpStream,
+    /// Interrupts `socket` after hyper owns it.
+    interrupt: SocketShutdown,
     /// The name to verify, when the exchange runs inside TLS.
     tls: Option<ServerName<'static>>,
     deadline: Instant,
@@ -58,13 +61,14 @@ impl<'a> Upstream<'a> {
         tls: Option<ServerName<'static>>,
         state: &SharedState,
         completion: &'a ResponseCompletion,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        Ok(Self {
+            interrupt: socket.shutdown_handle()?,
             socket,
             tls,
             deadline: Instant::now() + state.config.upstream_read_deadline,
             completion,
-        }
+        })
     }
 
     /// Send the serialized request and receive the response head under the exchange deadline.
@@ -78,6 +82,7 @@ impl<'a> Upstream<'a> {
     ) -> (EffectOutcome, Result<UpstreamResponse>) {
         let Self {
             socket,
+            interrupt,
             tls,
             deadline,
             completion,
@@ -85,12 +90,14 @@ impl<'a> Upstream<'a> {
         let writes = WriteCount::default();
         let status = Cell::new(None);
         let exchange = async {
-            let lost = |what: &str, error: io::Error| {
-                (error.kind(), ProxyError::Io(format!("{what}: {error}")))
+            let lost = |what: &str, error: io::Error, category: FailureCategory| {
+                let failure = ProxyError::Io(format!("{what}: {error}")).classified(category);
+                (error.kind(), failure)
             };
-            let tcp = socket
-                .into_async()
-                .map_err(|e| lost("upstream socket", e))?;
+            let tcp = socket.into_async().map_err(|e| {
+                let category = FailureCategory::of_kind(e.kind());
+                lost("upstream socket", e, category)
+            })?;
             let request = (method, head, body, handshake);
             match tls {
                 None => round_trip(tcp, &writes, request, &status, deadline).await,
@@ -98,7 +105,10 @@ impl<'a> Upstream<'a> {
                     let tls = TlsConnector::from(state.upstream_config.clone())
                         .connect(name, tcp)
                         .await
-                        .map_err(|e| lost("upstream TLS handshake", e))?;
+                        .map_err(|e| {
+                            let category = tls_category(&e);
+                            lost("upstream TLS handshake", e, category)
+                        })?;
                     round_trip(tls, &writes, request, &status, deadline).await
                 }
             }
@@ -108,7 +118,8 @@ impl<'a> Upstream<'a> {
             Ok(Err((kind, error))) => (Some(kind), Err(error)),
             Err(_) => (
                 Some(io::ErrorKind::TimedOut),
-                Err(ProxyError::Io("upstream deadline passed".to_string())),
+                Err(ProxyError::Io("upstream deadline passed".to_string())
+                    .classified(FailureCategory::TimedOut)),
             ),
         };
         let outcome = match status.get() {
@@ -120,6 +131,10 @@ impl<'a> Upstream<'a> {
         };
         if let Ok(response) = &response {
             completion.body.set(Some(response.body.clone()));
+            // Not before the head: a cut then would lose the status that policy can read later.
+            if let Some(cut) = completion.cut.take() {
+                cut.arm(interrupt);
+            }
         }
         (outcome, response)
     }
@@ -133,12 +148,23 @@ pub(crate) struct UpstreamResponse {
 }
 
 /// The connection's upstream response, retained until receipt ends even if delivery stops.
-#[derive(Default)]
+// without a cut, shutdown cannot end the response
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ResponseCompletion {
     body: Cell<Option<UpstreamBody>>,
+    /// Armed with the upstream socket once the response head arrives.
+    cut: Cell<Option<UpstreamCut>>,
 }
 
 impl ResponseCompletion {
+    /// A completion whose response shutdown can end through `cut`.
+    pub(crate) fn new(cut: UpstreamCut) -> Self {
+        Self {
+            body: Cell::default(),
+            cut: Cell::new(Some(cut)),
+        }
+    }
+
     pub(crate) async fn finish(&self) -> io::Result<()> {
         if let Some(mut body) = self.body.take() {
             while let Some(frame) = body.frame().await {
@@ -209,7 +235,15 @@ where
 {
     let lost = |error: hyper::Error| {
         let kind = socket::error_kind(&error);
-        (kind, ProxyError::Io(format!("upstream exchange: {error}")))
+        let category = if error.is_incomplete_message() {
+            FailureCategory::ClosedWithoutReply
+        } else if error.is_parse_too_large() {
+            FailureCategory::ResponseTooLarge
+        } else {
+            FailureCategory::of_kind(kind)
+        };
+        let failure = ProxyError::Io(format!("upstream exchange: {error}")).classified(category);
+        (kind, failure)
     };
     let stand_in = Request::builder()
         .method(method)
@@ -587,10 +621,128 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prepared<S> {
     }
 }
 
+/// The category of a failed upstream TLS handshake, naming the certificate's fault when rustls
+/// gives one.
+fn tls_category(error: &io::Error) -> FailureCategory {
+    use rustls::{CertificateError, Error};
+    let rustls = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>());
+    match rustls {
+        Some(Error::InvalidCertificate(fault)) => match fault {
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+                FailureCategory::CertificateExpired
+            }
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+                FailureCategory::CertificateWrongName
+            }
+            CertificateError::UnknownIssuer => FailureCategory::CertificateUnknownIssuer,
+            _ => FailureCategory::CertificateRefused,
+        },
+        Some(_) => FailureCategory::TlsHandshake,
+        None => match FailureCategory::of_kind(error.kind()) {
+            FailureCategory::CouldNotComplete => FailureCategory::TlsHandshake,
+            category => category,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A certificate fault from rustls is named by kind, so the workload learns which fault it was
+    /// from a fixed word and never the certificate's own text.
+    #[test]
+    fn an_upstream_certificate_fault_is_named_by_kind() {
+        use rustls::{CertificateError, Error};
+        let failed = |error: Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        for (error, category) in [
+            (
+                Error::InvalidCertificate(CertificateError::Expired),
+                FailureCategory::CertificateExpired,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidForName),
+                FailureCategory::CertificateWrongName,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                FailureCategory::CertificateUnknownIssuer,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::BadSignature),
+                FailureCategory::CertificateRefused,
+            ),
+            (Error::HandshakeNotComplete, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&failed(error)), category);
+        }
+        assert_eq!(
+            tls_category(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            FailureCategory::ClosedWithoutReply
+        );
+    }
+
+    /// The context forms rustls uses for an expired or misnamed certificate name the same fault
+    /// as the bare forms, and a handshake that fails with no rustls error is named by its I/O
+    /// kind, or as a failed handshake when the kind names nothing.
+    #[test]
+    fn every_form_of_a_handshake_failure_is_named() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        use rustls::{AlertDescription, CertificateError, Error};
+        let failed = |error: Error| io::Error::new(io::ErrorKind::InvalidData, error);
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(2_000_000_000));
+        let then = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_000_000_000));
+        for (error, category) in [
+            (
+                Error::InvalidCertificate(CertificateError::ExpiredContext {
+                    time: now,
+                    not_after: then,
+                }),
+                FailureCategory::CertificateExpired,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    expected: ServerName::try_from("a.example").unwrap(),
+                    presented: vec!["evil.example".to_string()],
+                }),
+                FailureCategory::CertificateWrongName,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::Revoked),
+                FailureCategory::CertificateRefused,
+            ),
+            (
+                Error::InvalidCertificate(CertificateError::NotValidYet),
+                FailureCategory::CertificateRefused,
+            ),
+            (
+                Error::AlertReceived(AlertDescription::HandshakeFailure),
+                FailureCategory::TlsHandshake,
+            ),
+            (Error::DecryptError, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&failed(error)), category);
+        }
+        for (kind, category) in [
+            (
+                io::ErrorKind::UnexpectedEof,
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (io::ErrorKind::TimedOut, FailureCategory::TimedOut),
+            (io::ErrorKind::InvalidData, FailureCategory::TlsHandshake),
+            (io::ErrorKind::Other, FailureCategory::TlsHandshake),
+        ] {
+            assert_eq!(tls_category(&io::Error::from(kind)), category, "{kind:?}");
+        }
+        // A non-rustls error inside the I/O error is not a certificate fault.
+        assert_eq!(
+            tls_category(&io::Error::other("certificate expired")),
+            FailureCategory::TlsHandshake
+        );
+    }
 
     const HEAD: &[u8] =
         b"POST /v1 HTTP/1.1\r\nAuthorization: Bearer real\r\nConnection: close\r\nContent-Length: 2\r\n\r\n";
@@ -663,6 +815,41 @@ mod tests {
         let (_, result, status, _) = answered_with(b"HTTP/1.1 5");
         assert!(result.is_err());
         assert_eq!(status, None);
+    }
+
+    /// The category an exchange is named by depends on how the upstream ended it: closing before
+    /// a whole head is `closed-without-reply`, a head too large or with too many headers is
+    /// `response-too-large`, and text that is not HTTP is `could-not-complete`.
+    #[test]
+    fn an_exchange_that_ends_without_a_response_is_named_by_how_it_ended() {
+        let mut oversized = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', 2 * MAX_HEAD_BYTES));
+        oversized.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for n in 0..100 {
+            many.extend_from_slice(format!("X-{n}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+        for (response, category) in [
+            (&many[..], FailureCategory::ResponseTooLarge),
+            (&b""[..], FailureCategory::ClosedWithoutReply),
+            (b"HTTP/1.1 5", FailureCategory::ClosedWithoutReply),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Le",
+                FailureCategory::ClosedWithoutReply,
+            ),
+            (&oversized[..], FailureCategory::ResponseTooLarge),
+            (
+                b"SSH-2.0-evil\x1b[2J\r\n\r\n",
+                FailureCategory::CouldNotComplete,
+            ),
+        ] {
+            let (_, result, _, _) = answered_with(response);
+            let Err((_, error)) = result else {
+                panic!("{response:?} answered");
+            };
+            assert_eq!(error.category(), category, "{error}");
+        }
     }
 
     #[test]

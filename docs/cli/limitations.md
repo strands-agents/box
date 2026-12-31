@@ -322,9 +322,13 @@ the next run copies your file again. That throws away what the agent changed in 
 
 A skill that is a link to a folder elsewhere comes in too, unless that folder is in your project,
 in `~/.strands/box`, in a folder the agent can write, or in a folder that a
-[plugin](plugins.md) keeps on your machine. `box` leaves those out and prints a
-line for each one when the run starts. So don't link a folder with secrets into your skills: `box` copies what
-the link points to.
+[plugin](plugins.md) keeps on your machine. A link that passes through your project or a folder the
+agent can write doesn't come in either, even when it ends outside, because the agent can change
+where it leads. `box` leaves all of these out and prints a line for each one when the run starts. To
+bring such a skill in, link straight to its folder. Of your projects, `box` checks only the one you
+run in, and it follows a link that passes through another one. So keep the skills you link outside
+every project folder. Don't link a folder with secrets into your skills: `box` copies what the link
+points to.
 
 To turn a copy off, set the agent pack's option under `[options]`, such as
 `claude.import-skills = false`. `box profile show` lists the options a profile takes. An agent pack
@@ -338,7 +342,11 @@ machine, from the files its pack names, and gives them to the agent in the box. 
 profile, for example, reads the servers in `~/.claude.json`: your own, and the ones you added for
 the current project. `box` doesn't read the MCP settings in your project, such as `.mcp.json`,
 because the agent can change those in the box. To bring in one of those servers, add it to your
-own configuration instead.
+own configuration instead. `box` also doesn't read a file of yours that it reaches through a link in
+your project or in a folder the agent can write, because the agent can change where that link leads.
+It prints a `did not read` line for it when the run starts. Servers that an earlier run saved stay
+in the agent's settings, but they get no access from `box` by themselves. Link straight to the file
+instead. As with skills, `box` checks only the project you run in, not your other projects.
 
 This affects only a profile with import on. Import is off until you set the agent pack's option
 under `[options]`, such as `claude.import-mcp = true`. To stop, set it to `false`: the servers
@@ -452,20 +460,30 @@ opens:
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
   keys. So `box` looks for paths in each value of a server's `env`, whatever the variable is
-  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with `./`, `../`, or a `~/` that the
-  agent's settings don't fill in, or lies in
-  your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
-  Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
-  the value must be a full path.
+  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with
+  `./`, `../`, or a `~/` that the agent's settings don't fill in, or lies in your project, the
+  run's storage, `~/.strands/box`, or a folder your profile lets the box write. Under a name that
+  ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of the value must be
+  a full path. Under a name that tells `uv` where to get a package or what to run it with, such
+  as `UV_FIND_LINKS` or `UV_CONSTRAINT`, every part must be a full path or an `http`, `https`, or
+  `file` URL, and `UV_PYTHON` must be a full path or a version such as `3.12`
+  ([the names and their rules](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)).
+  A `file:` URL counts as the path it names.
 
   `box` can't find every path. These pass, so check them yourself:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
-    under a name that doesn't end like the name of a path. A program looks for it in your project.
-    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
-    make it, and the server runs it with its own keys. `box` can't tell such a value from
-    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
+    under a name that doesn't end like the name of a path and isn't one of those `uv` names. A
+    program looks for it in your project. With `BUNDLE_GEMFILE=Gemfile` or
+    `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or make it, and the server runs
+    it with its own keys. `box` can't tell such a value from `NODE_ENV=test` or
+    `TZ=America/New_York`. Write a full path outside your project instead. `box` knows the names
+    of `uv` that it lists, and no name of another program that reads a plain word as a file, such
+    as a settings file.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
+  - Arguments. `box` checks a server's `env` only. The same setting given as an argument, such as
+    `--find-links wheels`, `--from ./pkg`, `--with-requirements req.txt`, or `--python venv` for
+    `uvx`, passes, and so does a package written as a path for `uvx`, `bunx`, or `pnpx`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
     in front, such as `agent.jar`, passes. `box` declares the server and names the variable:
@@ -584,6 +602,41 @@ folder that holds a tool's private file, and a file that appears during the run 
 read. To refuse a path to every process, list it in your profile's
 `[filesystem] deny` ([Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process)).
 
+## `box run` asks only about the files it can name
+
+Before a run starts a program or reads a file that an earlier box could write, `box`
+[asks you](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses). It knows what each
+earlier box could write from the `box.toml` in that box's folder in `~/.strands/box/r/`, so it
+doesn't ask about:
+
+- A file from a box whose folder is gone. `box profile clean` and `box profile delete` remove those
+  folders, and the files that the box wrote stay. When you run a box again with `--box-id`, its folder
+  keeps only what the last run could write.
+- A write that a rule in your `policy.dw` allows in a folder that no `write` entry holds.
+- A write by the box's shell or Python while policy is off (**Ctrl+\\**), such as one in a `deny_write`
+  folder.
+- A change that a box makes after `box` has checked the file. When a rule file changes during a run,
+  `box` loads it without a question.
+- A file or folder that was moved, renamed or copied after a box wrote it, or that a second hard link
+  leads to.
+- A box that ran with another `BOX_HOME`.
+- A file that a program loads by itself, such as a `package.json` script, a `Makefile`, a module that
+  a script imports, or a program in an `exec` folder. A folder that a command names is one of these.
+- A version of a file that you said yes to before. A box that can write the file can put it back.
+- A file that an argument or a variable names, when only an earlier box of the same profile could write
+  it and the new box can write it too.
+  `box` compares the profile names, so a profile file that you run by its path counts as the same
+  profile as an earlier one with its name.
+- A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
+- A file that an argument names in another way than by its full path or from the project: from the
+  folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
+  in `awk -fprog.awk`.
+- A link that leads to the profile file you name. `box` checks the file itself.
+- A path in the `args` of an MCP server that `box` imports from your agent's settings.
+- A folder that `box` copies into storage, such as one with your agent's skills. It does ask about a
+  single file that it copies, such as your agent's settings.
+- A file that a starter reads while it creates a profile.
+
 ## Packs get the same trust as the profile
 
 Your profile names the packs it builds on in its `packs` line, such as
@@ -604,4 +657,4 @@ asks for, and each `git pull` reaches your profiles on their next run. So clone 
 whose changes you would accept into your own `packs/` folder. The agent can't change it, because
 each run protects all of `~/.strands/box`.
 
-A profile file that you run by its path ([Run a profile file](cli.md#run-a-profile-file)), such as one that a repository you cloned keeps, can't declare a [secret source](plugins.md) or set the program of a plugin (the [plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) has the rules). But it still chooses which secret goes to which host. With a plugin listed, it can name any item of your vault that your sign-in can read, and a host to send it to, as it can name any variable of your shell with `env://`. Run only a profile file that you trust, as you would a script.
+A profile file that you run by its path ([Run a profile file](cli.md#run-a-profile-file)), such as one that a repository you cloned keeps, can't declare a [secret source](plugins.md) or set the program of a plugin (the [plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) has the rules). But it still chooses which secret goes to which host. With a plugin listed, it can name any item of your vault that your sign-in can read, and a host to send it to, as it can name any variable of your shell with `env://`. It can also give the box your files, such as a key in `~/.ssh`, and have `box` write a log of the run to a file of yours. So `box` [asks before it runs the file](troubleshooting.md#a-profile-file-needs-your-yes), and asks again when the file changes. Your yes covers the text of the file and of its `policies` files, and nothing else in the project, such as a script that the profile runs. `--no-ask` turns the question off for one run, so use it only for a profile file that you trust, as you would a script. In CI, that includes each change to the file that a pull request brings.

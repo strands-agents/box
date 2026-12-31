@@ -10,7 +10,13 @@ the agent a credential for a service. For how the gateway decides and forwards e
 
 A tool or local MCP server with `network.contain_egress = false` can connect directly, outside
 gateway policy. On Linux, this includes IPv4 access to reachable private networks, loopback
-services, and instance metadata endpoints. See [server network settings](./mcp.md#network).
+services, and instance metadata endpoints. On Linux, the program also reads the host's
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has it. For a tool,
+the startup report lists them with its runtime minimum. If you list one of these files yourself,
+name it as it is under `/etc`, such as `/etc/resolv.conf`, and not as the file a symbolic link there
+leads to, such as `/run/systemd/resolve/stub-resolv.conf`. An entry for the link's target takes the
+place of Box's own entry, and the program then has no `/etc/resolv.conf`. See [server network
+settings](./mcp.md#network).
 
 Such a program connects as it would on the host. Box sets no proxy variable and no CA file for it,
 so it uses its own defaults and verifies the real server's certificate. Its table's `env` may set
@@ -19,12 +25,18 @@ proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the p
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
 On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
 
-- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
-  reads the one file it points to.
+- the files `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf` and
+  `/etc/crypto-policies/back-ends/opensslcnf.config`. Where one is a link, the tool also reads the one
+  file it points to.
 - the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/pki/tls/openssl.d`, only where it is a folder of its own.
 - the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
   Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
   the folder it points to.
+
+So on Fedora, Red Hat Enterprise Linux and Amazon Linux, a tool follows the system's crypto policy, also
+when it uses the gateway. A strict policy can refuse the gateway: under `FUTURE` on Red Hat Enterprise
+Linux 10, `curl` in such a tool stops with `alert handshake failure`.
 
 If the program reads its certificates from another path, add an entry for it: a `read_file` entry
 for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
@@ -140,6 +152,21 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+
+The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
+whenever it takes over the request's `Cookie` header. That is a route with
+`secret.header = "Cookie"`, in any letter case, including a re-routed one whose placeholder the
+gateway strips before the backend sees the request, and a backend whose `backends.auth.header` is
+`Cookie`. It is also a route with [several credentials](#several-credentials-on-one-route) when one
+of them has `header = "Cookie"`, whatever the others attach. On such a route no cookie of the
+agent's own reaches the server, because the gateway replaces or removes the request's `Cookie`
+header, or refuses the request. A request that goes on without a `required = false` credential in
+`Cookie` has no `Cookie` header, and its response keeps `Set-Cookie`. A value that the server sends
+only in `Set-Cookie`, such as a CSRF token that the agent copies into a request header, does not
+reach the agent on such a route, so a request that needs that value fails, and no setting keeps the
+header. A new credential can still reach the agent on a route that puts its credential elsewhere,
+in a response body, in a `Location` URL, or in another header. The gateway does not carry forward a
+session that the server rotates. The route keeps sending the value from `secret.ref`.
 
 ### A credential in a response header name
 
@@ -670,7 +697,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
-  box again. Until then, a request keeps the last credentials that are still valid, or fails.
+  box again. Until then, a request keeps the last credentials until they expire, or fails. Credentials
+  with no expiry are not kept.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
@@ -799,6 +827,15 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 ``invalid Box configuration: `[gateway] upgrade_http` entry "<entry>" is not a host name: <reason>``.
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
+
+A tool that takes its server address from a reply can't be pointed at `http://`. hf-xet, which
+`huggingface_hub` uses to download model files, is one. In 1.3.0 and later it checks certificates
+against the macOS keychain and ignores `SSL_CERT_FILE`, so each storage request from a box on macOS
+fails with `OSStatus -26276` and is retried with backoff, and the download looks hung. Set
+`[agent] env.HF_HUB_DISABLE_XET = "1"`, and `huggingface_hub` downloads the same files over HTTPS
+through the gateway. The download then comes from `huggingface.co`, which redirects each Xet-backed
+file to a CDN host under `hf.co` that changes by region, so the [policy](./policy.md) must permit
+`huggingface.co` and `*.hf.co`. hf-xet 1.1.5 reads `SSL_CERT_FILE` and works in a box.
 
 ## Clients that ignore the proxy credentials
 
@@ -953,25 +990,34 @@ token separates.
 Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
-`x-strands-box-egress: failed`. The body says why, for example:
+`x-strands-box-egress: failed`. The body is one word naming the category of the failure, never the
+failure's own text, which can carry words the server chose:
 
 | Body | Cause |
 |---|---|
-| `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
-| `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
-| `effect interceptor unavailable` | The box's policy check failed. |
+| `did-not-resolve` | The host's name did not resolve. |
+| `connection-refused` | The host refused the connection. |
+| `unreachable` | The network or host was unreachable. |
+| `timed-out` | The connection, or the reply within the upstream deadline, took too long. A large upload shares the deadline with the reply. |
+| `certificate-expired` | The server's certificate has expired. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
+| `certificate-wrong-name` | The server's certificate is for a different name. |
+| `certificate-unknown-issuer` | The server's certificate chains to no root the gateway trusts. |
+| `certificate-refused` | The server's certificate was refused for another reason. |
+| `tls-handshake-failed` | The TLS handshake with the server failed. |
+| `closed-without-reply` | The server closed the connection before it replied. |
+| `dropped-mid-response` | The connection dropped part way through a reply the gateway had to read whole before relaying, such as an encoded reply on a credential route. When the reply is already on its way, Shell `curl` reports this itself. |
+| `response-too-large` | The reply broke one of the gateway's limits. |
+| `could-not-complete` | Any other failure, including the box's policy check failing. |
 
-Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
-the server. The box also prints the reason on stderr, naming the backend when the destination
-re-routes to one:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`.
+When several addresses of a host fail, the body names how the first one failed. Policy permitted
+the request, so it may have reached the server; `could-not-complete` may also mean the policy
+check itself failed. The box prints the full reason on stderr, naming the backend when the
+destination re-routes to one:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`. When the host
+doesn't resolve, the record is the permit, because policy permitted the host, and the reason is the
+resolver's error: `upstream connect failed: resolving <host>: <reason>`.
 
-A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
-the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
-When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
-box prints the resolver's error on stderr:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
+A 502 without the `x-strands-box-egress` header comes from the server.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and
@@ -1004,10 +1050,11 @@ The later telemetry drain has a separate ten-second timeout and runs after Box r
 the signal handlers saved before these stages.
 
 Without forced termination, Box waits for active upstream exchanges and other work that
-produces policy records to finish before its final history flush. An unfinished response can keep cleanup waiting until the remaining part
-of the 300-second exchange deadline expires. That deadline limits the upstream exchange,
-not the whole shutdown: policy callbacks, history writes, and other shutdown work have no
-shared completion deadline.
+produces policy records to finish before its final history flush. Box ends a response that is
+still arriving, such as an event stream the agent left open, and records its outcome. A request
+that has no response yet can keep cleanup waiting until the remaining part of the 300-second
+exchange deadline expires. That deadline limits the upstream exchange, not the whole shutdown:
+policy callbacks, history writes, and other shutdown work have no shared completion deadline.
 
 ## See also
 
