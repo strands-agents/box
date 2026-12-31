@@ -15,13 +15,13 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 39 names, 33 unconditional and 6
+The crate root is the complete public API — 40 names, 34 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
 |---|---|
 | Audit values | `AuditDecision`, `EgressDecision`, `RequestId` |
-| Boundary values | `HeaderMap`, `InterceptedRequest`, `Mutation`, `MutationTarget`, `Target` |
+| Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
@@ -136,13 +136,15 @@ A capability returns either its mutations — empty when it does not apply to th
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
-The intercepting gateway keeps the scrubber for each credential, a rotating token and the
-credentials a signed AWS request carried among them, with the request through response delivery.
-It also removes `Set-Cookie` from the response to a request whose `Cookie` header a credential
-took over.
+The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
+signed AWS request carried, with the request through response delivery. The separate
+`apply_to_request` and `apply_to_response` calls cannot carry that state.
+`apply_to_request` refuses rotating credentials before applying any edits. It still signs an AWS
+request, but `apply_to_response` does not scan its response for the signing credentials.
 
-Any fault denies the exchange, whatever the order of the capabilities. The gateway applies the
-mutations only when no capability faults. Two set-like mutations on one header, path, or query
+Any fault denies the exchange, whatever the order of the capabilities.
+`apply_to_request` and `apply_to_response` apply the mutations only when no
+capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
 strip-then-set swap is not a collision. A response header is scrubbed by every matching
 capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
@@ -165,8 +167,9 @@ A capability governs the requests its `credentials::DestinationPattern` matches.
 This crate adds no matcher of its own. `Target::as_destination()` borrows a `Target` as a
 `credentials::Destination` (`host`, `port`, `path`), with the path the server receives. The
 adapter matches the path that `EffectAttempt::HttpRequest` reports instead, and a
-capability whose pattern does not match returns no mutations on either leg. A response has no
-target of its own, so the capabilities that matched its request scrub it.
+capability whose pattern does not match returns no mutations on either leg. On
+the response leg the caller passes the request's target to `apply_to_response`,
+because a response has no target of its own.
 
 `DestinationPattern::parse` reads `host[:port][/path]`:
 

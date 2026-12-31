@@ -711,6 +711,7 @@ impl fmt::Debug for ResponseRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Destination, Inbound, Redactions};
 
     fn secret(value: &str) -> Secret {
         Secret::new(Zeroizing::new(value.to_owned()), "test://redaction").unwrap()
@@ -721,34 +722,22 @@ mod tests {
         InjectMode::header("Bearer {}", None).unwrap()
     }
 
-    /// `body` scrubbed in one piece, which a stream must equal at every chunk split.
     fn whole_body(secret: &Secret, inject: &InjectMode, body: &[u8]) -> Vec<u8> {
-        let forms = crate::legs::spellings(inject, secret.as_str());
-        if crate::legs::scans_forms_together(inject) {
-            let body = std::str::from_utf8(body).unwrap();
-            let masked = mask_in_str(body, forms.iter().map(Spelling::parts));
-            return masked.map_or_else(|| body.into(), String::into_bytes);
-        }
-        // Each form is scanned over the output of the pass before it.
-        forms.iter().fold(body.to_vec(), |scanned, form| {
-            replaced(&scanned, form.text.as_bytes())
-        })
-    }
-
-    /// `body` with each occurrence of `needle` replaced, from the left.
-    fn replaced(body: &[u8], needle: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut rest = body;
-        while let Some((first, after)) = rest.split_first() {
-            if let Some(after) = rest.strip_prefix(needle) {
-                out.extend_from_slice(REDACTION.as_bytes());
-                rest = after;
-            } else {
-                out.push(*first);
-                rest = after;
-            }
-        }
-        out
+        Redactions::scan(
+            &Inbound {
+                destination: Destination {
+                    host: "api.example.com",
+                    port: 443,
+                    path: "/",
+                },
+                headers: &[],
+                body,
+            },
+            secret,
+            inject,
+        )
+        .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
+        .unwrap_or_else(|| body.to_vec())
     }
 
     #[test]

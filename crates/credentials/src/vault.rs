@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::attach::{Attachment, Outbound};
+use crate::attach::{Attachment, Inbound, Outbound, Redactions};
 use crate::config::MissingRoutePolicy;
 use crate::model::RouteKind;
 use crate::rotating::{CachedToken, Clock, RotatingToken, TokenSource};
@@ -689,6 +689,23 @@ impl Vault {
         match self.resolve_opaque(&req.destination)? {
             Some(binding) => self.swap_phantom(binding, &req, paired).map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// Scan for the secret bound to this destination, if any, and every token it still redacts.
+    pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
+        match self.response_secret(&res.destination)? {
+            (Held::Fixed(secret), inject) => Redactions::scan(&res, secret, inject),
+            (Held::Rotating(token), inject) => {
+                let forms: Vec<_> = token
+                    .redactable()
+                    .iter()
+                    .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+                    .collect();
+                // One pass over the original body, as a streamed one gets, so a token that starts
+                // with another is replaced whole in both.
+                Redactions::scan_forms(&res, &forms, crate::legs::scans_tokens_together(inject))
+            }
         }
     }
 
@@ -1677,17 +1694,22 @@ mod tests {
             scrubbed(redactor.unwrap(), body),
             b"old [REDACTED] new [REDACTED]"
         );
-        let scrub = || {
-            let destination = dest("first.example.com", 443, "/");
-            scrubbed(vault.response_redactor(destination).unwrap(), body)
+        let scrub = |vault: &Vault| {
+            vault
+                .redact_leaks(Inbound {
+                    destination: dest("first.example.com", 443, "/"),
+                    headers: &[],
+                    body,
+                })
+                .and_then(|found| found.body().map(<[u8]>::to_vec))
         };
-        assert_eq!(scrub(), b"old [REDACTED] new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
 
         // Kept for 30 seconds past its expiry at 100s, then forgotten.
         clock.set(129);
-        assert_eq!(scrub(), b"old [REDACTED] new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old [REDACTED] new [REDACTED]");
         clock.set(130);
-        assert_eq!(scrub(), b"old first-token new [REDACTED]");
+        assert_eq!(scrub(&vault).unwrap(), b"old first-token new [REDACTED]");
     }
 
     #[test]
@@ -1760,11 +1782,14 @@ mod tests {
         // 86 s of real time have passed, so the first token is valid until 100 s; the wall clock
         // alone steps to 200 s.
         clock.set_split(86, 200);
-        let redactor = vault.response_redactor(dest("first.example.com", 443, "/"));
-        assert_eq!(
-            scrubbed(redactor.unwrap(), b"old first-token"),
-            b"old [REDACTED]"
-        );
+        let found = vault
+            .redact_leaks(Inbound {
+                destination: dest("first.example.com", 443, "/"),
+                headers: &[],
+                body: b"old first-token",
+            })
+            .and_then(|found| found.body().map(<[u8]>::to_vec));
+        assert_eq!(found.as_deref(), Some(&b"old [REDACTED]"[..]));
     }
 
     /// A response that stays open stops scanning for a token once it is past its grace and Box
@@ -1810,7 +1835,7 @@ mod tests {
     }
 
     /// A `query_param` token route hides each encoded spelling of the held token and of a
-    /// replaced one, in a response that streams across the read, in one split anywhere, and in a header.
+    /// replaced one, in a response that streams across the read, in a whole body, and in a header.
     #[test]
     fn a_rotating_query_param_token_is_redacted_in_each_encoded_spelling() {
         let clock = crate::rotating::tests::ManualClock::install();
@@ -1852,8 +1877,22 @@ mod tests {
         assert_eq!(String::from_utf8(body).unwrap(), expected);
 
         let whole = format!("{before}{after}");
-        let redactor = vault.response_redactor(destination).unwrap();
-        assert_eq!(redactor.redact_header(&whole).as_deref(), Some(expected));
+        let headers = [("x-request-url".to_owned(), whole.clone())];
+        let found = vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &headers,
+                body: whole.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            found.set_headers().collect::<Vec<_>>(),
+            [("x-request-url", expected)]
+        );
         for split in 0..=whole.len() {
             let mut redactor = vault.response_redactor(destination).unwrap();
             let mut body = redactor.push(&whole.as_bytes()[..split]);
@@ -1923,10 +1962,16 @@ mod tests {
             ]
         );
         let body = "token-0 token-1 token-2 token-3 token-4 token-5 token-6";
-        let redactor = vault.response_redactor(dest("first.example.com", 443, "/"));
+        let found = vault
+            .redact_leaks(Inbound {
+                destination: dest("first.example.com", 443, "/"),
+                headers: &[],
+                body: body.as_bytes(),
+            })
+            .unwrap();
         assert_eq!(
-            scrubbed(redactor.unwrap(), body.as_bytes()),
-            ["[REDACTED]"; 7].join(" ").as_bytes()
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            ["[REDACTED]"; 7].join(" ")
         );
     }
 
@@ -2250,8 +2295,22 @@ mod tests {
         let destination = dest("first.example.com", 443, "/");
         let whole = "x tok-a-longer y tok-a z";
         let expected = "x [REDACTED] y [REDACTED] z";
-        let redactor = vault.response_redactor(destination).unwrap();
-        assert_eq!(redactor.redact_header(whole).as_deref(), Some(expected));
+        let headers = [("x-echoed-text".to_owned(), whole.to_owned())];
+        let found = vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &headers,
+                body: whole.as_bytes(),
+            })
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(found.body().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            found.set_headers().collect::<Vec<_>>(),
+            [("x-echoed-text", expected)]
+        );
         for split in 0..=whole.len() {
             let mut redactor = vault.response_redactor(destination).unwrap();
             let mut body = redactor.push(&whole.as_bytes()[..split]);

@@ -64,16 +64,17 @@ attaches.
 |---|---|
 | `attach_with_redactor(req)` | The request edits and the optional response scrubber for this exchange. Returns `Ok(None)` if no route matches. |
 | `attach_for(req)` | The request edits alone. Refuses routes with rotating tokens. |
+| `redact_leaks(res)` | Edits for echoes of a fixed secret in a complete response. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
 Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned
 scrubber with the request until its response completes. Looking up the destination again cannot
-identify which token an earlier request sent, or which credentials signed it, so
-`response_redactor` is not enough for either.
+identify which token an earlier request sent, or which credentials signed it. Neither
+destination-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
-`[REDACTED]`. It searches for the literal secret. Under `InjectMode::BasicAuth`
-and `InjectMode::QueryParam` it also searches for
+`[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
+and `InjectMode::QueryParam` they also search for
 [the other forms of the credential](../../docs/user/egress.md#placement).
 A signed route's scrubber searches for the session token, the secret access key, and the access
 key id it signed with, and also for some forms only in an error response: their percent-encodings
