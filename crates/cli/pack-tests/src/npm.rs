@@ -152,7 +152,7 @@ fn every_node_pack_reads_sh_once_as_a_tool_and_npx_as_an_mcp_launcher() {
     }
     write(
         &host.home().join(".claude.json"),
-        r#"{"mcpServers":{"memory":{"command":"npx"}}}"#,
+        r#"{"mcpServers":{"memory":{"command":"npx","args":["memory"]}}}"#,
     );
     let search = format!("{}:{}", bin.display(), host.search_path());
     host.profile()
