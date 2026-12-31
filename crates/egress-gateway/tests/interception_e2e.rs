@@ -2139,7 +2139,7 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn a_reply_in_a_charset_the_scan_cannot_read_is_refused() {
     let host = "api.echo.test";
-    let cases: [&[&str]; 33] = [
+    let cases: [&[&str]; 37] = [
         &["application/json; charset=utf-7"],
         &["application/json; charset=UTF-7"],
         &["application/json; charset=\"utf-7\""],
@@ -2168,6 +2168,12 @@ fn a_reply_in_a_charset_the_scan_cannot_read_is_refused() {
         // A `,` in the name with no second media type after it, or with no name before it.
         &["text/plain; charset=utf-8,utf-7"],
         &["text/plain; charset=,utf-7"],
+        // A quoted name that holds a `;`, in either quote, one whose quote is never closed, and
+        // one with text after its closing quote.
+        &["text/plain; charset=\";utf-7\""],
+        &["text/plain; charset=';utf-7'"],
+        &["text/plain; charset=\"utf-7"],
+        &["text/plain; charset=\"utf-8\"utf-7"],
         // The other charsets the scan cannot read.
         &["text/plain; charset=x-imap4-modified-utf7"],
         &["text/plain; charset=ibm037"],

@@ -1177,6 +1177,23 @@ pub(super) mod tests {
                 vec![("Content-Type", "text/plain; charset*=iso-8859-1'en'utf-7")],
                 Some("iso-8859-1'en'utf-7"),
             ),
+            (
+                vec![("Content-Type", "text/plain; charset=\";utf-7\"")],
+                Some(";utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=';utf-7'")],
+                Some(";utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=\"utf-7")],
+                Some("\"utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=\"utf-8\"utf-7")],
+                Some("\"utf-8\"utf-7"),
+            ),
+            (vec![("Content-Type", "text/plain; charset=\"utf-8")], None),
         ] {
             assert_eq!(unread_charset(&headers_of(&pairs)), unread, "{pairs:?}");
         }

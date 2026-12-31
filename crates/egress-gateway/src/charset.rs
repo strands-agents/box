@@ -3,7 +3,7 @@
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan looks for a value's bytes as written and with zero bytes between its characters, so it finds a value in a body in any charset that writes an ASCII character as its own byte, alone or beside zero bytes; a few charsets write it as other bytes or put bytes between two characters, and a body in one of those cannot be scanned | [`hides_ascii`] knows the names of those charsets, and every other name, known or not, is one the scan reads |
-//! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, or up to a `,` that a second media type follows, without quotes |
+//! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, or up to a `,` that a second media type follows, without quotes, and a value that starts with a quote up to the quote that closes it |
 
 /// The parts of a charset name that mark a charset the scan cannot read, in a name's letters and
 /// digits in lower case: UTF-7 writes any character as base64 text, an EBCDIC charset writes every
