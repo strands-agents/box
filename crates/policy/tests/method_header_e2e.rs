@@ -1,5 +1,5 @@
-//! A rule on `context.input.method`, and a request whose header names another method, through the
-//! gateway and the policy engine to a server that acts on the header.
+//! A request whose header names another method than its request line, through the gateway and
+//! the policy engine to a server that acts on the header.
 
 #![cfg(feature = "egress-adapter")]
 
@@ -12,32 +12,35 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egress_gateway::{
-    AuditDecision, CapabilitySet, MitmConfig, MitmHandle, MitmInterceptor, StubEmitter,
+    AuditDecision, CapabilitySet, EgressDecision, MitmConfig, MitmHandle, MitmInterceptor,
+    StubEmitter,
 };
 use harness::{TlsUpstream, WorkloadClient};
 use policy::{EgressPolicyInterceptor, GovernedBox, Policy, Principal};
 
 const HOST: &str = "api.items.test";
 
-/// A permit for the host, and a rule that forbids `DELETE` there.
-const NO_DELETE: &str = r#"
+const CONNECT: &str = r#"
 permit(principal, action == Box::Action::"net:connect", resource)
 when { context.input.host == "api.items.test" };
+"#;
 
+/// A permit for every request to the host.
+const WHOLE_HOST: &str = r#"
 @id("items")
 permit(principal, action == Box::Action::"http:request", resource)
 when { context.input.host == "api.items.test" };
+"#;
 
+/// A rule that forbids `DELETE` on the host.
+const NO_DELETE: &str = r#"
 @id("no_delete")
 forbid(principal, action == Box::Action::"http:request", resource)
 when { context.input.host == "api.items.test" && context.input.method == "DELETE" };
 "#;
 
-/// A policy that permits only `GET` and `POST` on the host.
+/// A policy that permits only `GET` and `POST` on the host, each by a rule of its own.
 const GET_AND_POST: &str = r#"
-permit(principal, action == Box::Action::"net:connect", resource)
-when { context.input.host == "api.items.test" };
-
 @id("items_read")
 permit(principal, action == Box::Action::"http:request", resource)
 when { context.input.host == "api.items.test" && context.input.method == "GET" };
@@ -88,10 +91,11 @@ fn acting_upstream() -> TlsUpstream {
     })
 }
 
+/// A gateway under the rules in `source`, with a permit to connect to the host.
 fn gateway(source: &str, upstream: &TlsUpstream, log_only: bool) -> (MitmHandle, StubEmitter) {
     let engine = support::open_policy(vec![Policy {
         origin: PathBuf::from("method-header.dw"),
-        text: source.to_string(),
+        text: format!("{CONNECT}{source}"),
     }])
     .unwrap();
     let engine = if log_only { engine.log_only() } else { engine };
@@ -137,7 +141,7 @@ fn ran(method: &str) -> String {
 }
 
 fn refusal(header: &str) -> String {
-    let body = format!("a method named in {header} must match the request line");
+    let body = format!("policy depends on the request method, and {header} names another one");
     format!(
         "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\n\
          content-length: {}\r\n\r\n{body}",
@@ -145,12 +149,66 @@ fn refusal(header: &str) -> String {
     )
 }
 
-/// Under a rule that forbids `DELETE`, a `POST` whose header names `DELETE` reaches no server,
-/// so a server that acts on the header runs only the methods the rule permits.
+/// The decision records of requests, leaving out those of connections.
+fn request_records(records: &StubEmitter) -> Vec<EgressDecision> {
+    records
+        .records()
+        .into_iter()
+        .filter(|record| !record.method.is_empty())
+        .collect()
+}
+
+/// Under a permit for the whole host, a long `GET` sent as a `POST` with
+/// `x-http-method-override: GET` reaches the server as written, and policy decides it once, as
+/// a `POST`.
 #[test]
-fn a_rule_that_forbids_a_method_holds_when_a_header_names_that_method() {
+fn a_permit_for_the_whole_host_sends_on_a_header_that_names_another_method() {
     let upstream = acting_upstream();
-    let (handle, records) = gateway(NO_DELETE, &upstream, false);
+    let (handle, records) = gateway(WHOLE_HOST, &upstream, false);
+    let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, upstream.port());
+    client.send_request(
+        "POST",
+        "/items/42",
+        &[
+            ("x-http-method-override", "GET"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        b"q=fake-long-query&fields=id",
+    );
+
+    assert_eq!(client.read_response(), ran("GET"));
+    assert_eq!(
+        upstream.last_request().raw,
+        format!(
+            "POST /items/42 HTTP/1.1\r\nHost: {HOST}:{}\r\nx-http-method-override: GET\r\n\
+             content-type: application/x-www-form-urlencoded\r\nConnection: close\r\n\
+             Content-Length: 27\r\n\r\nq=fake-long-query&fields=id",
+            upstream.port()
+        )
+    );
+    let records = request_records(&records);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].decision, AuditDecision::Allow);
+    assert_eq!(records[0].method, "POST");
+
+    for header in HEADERS {
+        for method in ["DELETE", "PATCH", "delete"] {
+            let reply = exchange(&handle, &upstream, "POST", &[(header, method)]);
+            assert_eq!(
+                reply,
+                ran(&method.to_ascii_uppercase()),
+                "{header}: {method}"
+            );
+        }
+    }
+}
+
+/// Under a rule that forbids `DELETE`, a `POST` whose header names `DELETE` reaches no server
+/// and is recorded as a denial, and a header that names a method the rule permits is sent on.
+#[test]
+fn a_rule_that_forbids_a_method_refuses_a_header_that_names_that_method() {
+    let upstream = acting_upstream();
+    let (handle, records) = gateway(&format!("{WHOLE_HOST}{NO_DELETE}"), &upstream, false);
 
     assert_eq!(exchange(&handle, &upstream, "GET", &[]), ran("GET"));
     assert_eq!(exchange(&handle, &upstream, "POST", &[]), ran("POST"));
@@ -160,26 +218,45 @@ fn a_rule_that_forbids_a_method_holds_when_a_header_names_that_method() {
     assert_eq!(upstream.request_count(), 2);
 
     for header in HEADERS {
-        let reply = exchange(&handle, &upstream, "POST", &[(header, "DELETE")]);
+        for method in ["DELETE", "delete", "PUT, DELETE"] {
+            let before = request_records(&records).len();
 
-        assert_eq!(reply, refusal(header), "{header}");
-        assert_eq!(upstream.request_count(), 2, "{header}");
-        let record = records.records().pop().unwrap();
-        assert_eq!(record.decision, AuditDecision::Deny, "{header}");
-        assert_eq!(record.method, "POST", "{header}");
-        assert!(record.reason.starts_with(header), "{}", record.reason);
+            let reply = exchange(&handle, &upstream, "POST", &[(header, method)]);
+
+            assert_eq!(reply, refusal(header), "{header}: {method}");
+            assert_eq!(upstream.request_count(), 2, "{header}: {method}");
+            let records = request_records(&records);
+            assert_eq!(records.len(), before + 1, "{header}: {method}");
+            let record = records.last().unwrap();
+            assert_eq!(record.decision, AuditDecision::Deny, "{header}");
+            assert_eq!(record.method, "POST", "{header}");
+            assert_eq!(
+                record.reason,
+                format!(
+                    "HTTP access depends on the request method, and {header} names another one; \
+                     refused — a server can act on the method a header names"
+                )
+            );
+        }
     }
 
-    // A header that names the request line's method changes nothing.
-    let same = [("X-HTTP-Method-Override", "POST")];
-    assert_eq!(exchange(&handle, &upstream, "POST", &same), ran("POST"));
-    assert_eq!(upstream.request_count(), 3);
+    // A `DELETE` whose header names `POST` is decided differently too, so it is refused for its
+    // header.
+    let reply = exchange(&handle, &upstream, "DELETE", &[("X-HTTP-Method", "POST")]);
+    assert_eq!(reply, refusal("X-HTTP-Method"));
+
+    // The rule decides `PUT` and `GET` as it decides `POST`, so those are sent on as written.
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
+    let get = [("x-http-method-override", "get")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &get), ran("GET"));
+    assert_eq!(upstream.request_count(), 4);
 }
 
-/// Under a policy that permits only `GET` and `POST`, a `POST` whose header names `DELETE` or
-/// `PUT` reaches no server.
+/// Under a policy that permits only `GET` and `POST`, each by its own rule, a `POST` whose
+/// header names `GET` is sent on, and one whose header names `DELETE` or `PUT` reaches no server.
 #[test]
-fn a_policy_that_permits_two_methods_holds_when_a_header_names_a_third() {
+fn a_permit_for_both_methods_sends_on_a_header_that_names_the_other() {
     let upstream = acting_upstream();
     let (handle, _records) = gateway(GET_AND_POST, &upstream, false);
 
@@ -188,29 +265,104 @@ fn a_policy_that_permits_two_methods_holds_when_a_header_names_a_third() {
     assert!(direct.contains("[default-deny]"), "{direct}");
 
     for header in HEADERS {
-        for method in ["DELETE", "PUT", "delete"] {
+        let reply = exchange(&handle, &upstream, "POST", &[(header, "GET")]);
+        assert_eq!(reply, ran("GET"), "{header}");
+        let reply = exchange(&handle, &upstream, "GET", &[(header, "post")]);
+        assert_eq!(reply, ran("POST"), "{header}");
+        let before = upstream.request_count();
+        for method in ["DELETE", "PUT", "delete", "GET, DELETE"] {
             let reply = exchange(&handle, &upstream, "POST", &[(header, method)]);
             assert_eq!(reply, refusal(header), "{header}: {method}");
         }
+        assert_eq!(upstream.request_count(), before, "{header}");
     }
+}
+
+/// A rule on another action that reads the method of an earlier request from history refuses
+/// the header, because history holds the request line's method and not the one the server ran.
+#[test]
+fn a_rule_that_reads_the_recorded_method_refuses_a_header_that_names_another() {
+    let later = r#"
+permit(principal, action == Box::Action::"fs:read", resource);
+
+@id("no_read_after_delete")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.method: "DELETE" } ) };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{later}"), &upstream, false);
+
+    assert_eq!(exchange(&handle, &upstream, "POST", &[]), ran("POST"));
+    let named = [("X-HTTP-Method-Override", "GET")];
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
+    );
     assert_eq!(upstream.request_count(), 1);
 }
 
-/// Log-only mode lets a request that policy denies go ahead; a request whose header names
-/// another method is still refused there, because policy did not decide that method.
+/// A history rule that counts requests to the host, whatever their method, decides both methods
+/// alike, so the header is sent on; one that applies to a single method refuses it.
 #[test]
-fn a_header_that_names_another_method_is_refused_in_log_only_mode() {
+fn a_history_rule_refuses_a_header_only_when_it_reads_the_method() {
+    let any_method = r#"
+@id("few_requests")
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.host: "other.items.test" } ) };
+"#;
     let upstream = acting_upstream();
-    let (handle, _records) = gateway(NO_DELETE, &upstream, true);
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{any_method}"), &upstream, false);
+    let named = [("X-HTTP-Method-Override", "DELETE")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &named), ran("DELETE"));
+
+    let one_method = r#"
+@id("no_delete_after_other")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "DELETE" }
+when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.host: "other.items.test" } ) };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{one_method}"), &upstream, false);
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
+    );
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
+    assert_eq!(upstream.request_count(), 1);
+
+    // A clause that compares an earlier event with the method of the request being decided
+    // gives each method an answer of its own.
+    let compares = r#"
+@id("no_method_named_by_a_read")
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal { formerly within 1h ( Box::Action::"fs:read"::request{ input.path: context.input.method } ) };
+"#;
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{compares}"), &upstream, false);
+    assert_eq!(exchange(&handle, &upstream, "POST", &[]), ran("POST"));
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &put),
+        refusal("X-HTTP-Method-Override")
+    );
+    assert_eq!(upstream.request_count(), 1);
+}
+
+/// Log-only mode lets a request that policy denies go ahead; a request whose header names a
+/// method decided differently is still refused there, because no decision records that method.
+#[test]
+fn a_header_that_names_a_method_decided_differently_is_refused_in_log_only_mode() {
+    let upstream = acting_upstream();
+    let (handle, _records) = gateway(&format!("{WHOLE_HOST}{NO_DELETE}"), &upstream, true);
 
     assert_eq!(exchange(&handle, &upstream, "DELETE", &[]), ran("DELETE"));
-    let reply = exchange(
-        &handle,
-        &upstream,
-        "POST",
-        &[("X-HTTP-Method-Override", "DELETE")],
+    let named = [("X-HTTP-Method-Override", "DELETE")];
+    assert_eq!(
+        exchange(&handle, &upstream, "POST", &named),
+        refusal("X-HTTP-Method-Override")
     );
-
-    assert_eq!(reply, refusal("X-HTTP-Method-Override"));
     assert_eq!(upstream.request_count(), 1);
+
+    let put = [("X-HTTP-Method-Override", "PUT")];
+    assert_eq!(exchange(&handle, &upstream, "POST", &put), ran("PUT"));
 }

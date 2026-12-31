@@ -517,6 +517,27 @@ impl Authority {
             .check(principal, request)
     }
 
+    /// Refuse when the decision for `request` at `path` could differ if its method were `named`.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn check_http_method_in_header(
+        &self,
+        principal: &Principal,
+        request: egress_gateway::HttpPathContext<'_>,
+        path: &str,
+        named: &str,
+    ) -> std::io::Result<()> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| std::io::Error::other("policy authority lock poisoned"))?;
+        // Log-only mode keeps this refusal: `decide` never learns the method a header names, so
+        // it has no denial to record in its place.
+        live.engine
+            .request_schema()
+            .http_paths
+            .check_method(principal, request, path, named)
+    }
+
     /// Decides one request; in log-only mode, a recorded policy denial is let through.
     pub(super) fn decide(
         &self,

@@ -442,22 +442,40 @@ binding sends the request with a placeholder in place of the secret, which the p
 
 `context.input.method` is the method of the request line. Some servers act on a method that a
 request header names instead: `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override`.
-A `POST` with `X-HTTP-Method-Override: DELETE` runs as a `DELETE` on such a server. So the
-gateway refuses a request whose header names a method other than the request line's. The agent
-receives a `403` response, and the request never leaves the box:
+A `POST` with `X-HTTP-Method-Override: DELETE` runs as a `DELETE` on such a server.
+
+So the gateway refuses a request whose header names another method when your policy could decide
+that method differently from the request line's. With a rule that forbids `DELETE` on a host, a
+`POST` there with `X-HTTP-Method-Override: DELETE` is refused. The agent receives a `403`
+response, and the request never leaves the box:
 
 ```text
-a method named in X-HTTP-Method-Override must match the request line
+policy depends on the request method, and X-HTTP-Method-Override names another one
 ```
 
-The refusal does not depend on the policy, and [log-only mode](#log-only-mode) keeps it. A
-header that names the request line's own method, in any letter case, is sent on. A client that
-needs `PATCH` or `DELETE` must send it on the request line, where a rule can permit it.
+A request is sent on as the agent wrote it when the policy decides both methods alike:
 
-The gateway reads those three headers and nothing else. A server that takes the method from a
-form field or a query parameter, such as `_method=DELETE`, still acts on a method that no rule
-decided. For such a server, write rules on the host and the path.
-[Policy limitations](security.md#policy-limitations) lists this limit.
+- A permit for the whole host with no rule on the method sends on every such request. Some
+  clients need this: `google-api-python-client` sends a `GET` with a long URL as a `POST` with
+  `x-http-method-override: GET`.
+- A policy that permits `GET` and `POST` sends on a `POST` whose header names `GET`, and refuses
+  one whose header names `DELETE`.
+- A header that names the request line's own method, in any letter case, is always sent on.
+
+A rule with a `when temporal` clause that reads the method of an earlier request, such as
+`Box::Action::"http:request"::request{ input.method: "DELETE" }`, refuses every request to a
+matching host whose header names another method. History holds the method of the request line,
+so the rule could not see the method the server ran.
+
+[Log-only mode](#log-only-mode) keeps the refusal, because no decision records the method that a
+header names. To let a client through, permit both methods, or send the method on the request
+line.
+
+The gateway reads those three headers, in any letter case and with `_` for `-`, and nothing
+else. It does not read a header name written with another separator, such as
+`X-HTTP-Method.Override`. A server that takes the method from a form field or a query
+parameter, such as `_method=DELETE`, still acts on a method that no rule decided. For such a
+server, write rules on the host and the path.
 
 ### Reach a service on your machine
 

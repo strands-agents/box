@@ -130,12 +130,9 @@ records why, the item links it.
   the same requests load without a word. Write every cap as a `forbid`.
   [A cap written as a permit](policy.md#a-cap-written-as-a-permit) describes what the load does
   catch. See [what refuses to load](../design/policy.md#what-refuses-to-load).
-- **A rule on `context.input.method` decides the method of the request line.** The gateway
-  refuses a request whose `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` header
-  names another method. It does not read a method from anywhere else, so a server that takes the
-  method from a form field or a query parameter, such as `_method=DELETE`, can run a method that
-  no rule decided. For such a server, write rules on the host and the path. See
-  [a rule on a method](policy.md#a-rule-on-a-method-and-a-method-in-a-header).
+- **A rule on `context.input.method` decides the method of the request line.** A server can take
+  the method from elsewhere in the request; see
+  [a rule on a method and a method in a header](policy.md#a-rule-on-a-method-and-a-method-in-a-header).
 - **A rule that requires an earlier event sees refused attempts too.** A `::request` event is
   recorded for every attempt, permitted or refused. Key the condition on `::response`, which is
   recorded only for an operation that ran. See

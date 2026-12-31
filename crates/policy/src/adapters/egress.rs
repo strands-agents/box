@@ -223,6 +223,16 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
             .check_ambiguous_http_path(&self.principal, request)
     }
 
+    fn check_http_method_in_header(
+        &self,
+        request: egress_gateway::HttpPathContext<'_>,
+        path: &str,
+        named: &str,
+    ) -> io::Result<()> {
+        self.policy
+            .check_http_method_in_header(&self.principal, request, path, named)
+    }
+
     fn intercept(
         &self,
         effect: &EgressEffectAttempt<'_>,

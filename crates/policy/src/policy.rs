@@ -488,6 +488,18 @@ impl PolicyEngine {
         self.authority.check_ambiguous_http_path(principal, request)
     }
 
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn check_http_method_in_header(
+        &self,
+        principal: &Principal,
+        request: egress_gateway::HttpPathContext<'_>,
+        path: &str,
+        named: &str,
+    ) -> std::io::Result<()> {
+        self.authority
+            .check_http_method_in_header(principal, request, path, named)
+    }
+
     /// Decide whether `principal` may perform `request`, returning its identifier after confirmed submission.
     ///
     /// An installed [`DecisionObserver`](crate::DecisionObserver) sees every verdict this
