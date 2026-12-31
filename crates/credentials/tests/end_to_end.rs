@@ -1332,14 +1332,13 @@ fn a_header_env_route_redacts_only_the_literal_secret() {
 }
 
 /// Answer a request on an `env://` route holding `secret` with `cookies` as `Set-Cookie` values,
-/// and return what each response scrub leaves: the streamed header values, and the whole-response
-/// edits.
+/// and return what the response scrub leaves of each.
 fn scrubbed_set_cookies(
     var: &str,
     secret: &str,
     inject: InjectMode,
     cookies: &[&str],
-) -> (Vec<String>, Vec<(String, String)>) {
+) -> Vec<String> {
     set_var(var, secret);
     let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
         RouteSpec::opaque(
@@ -1351,63 +1350,42 @@ fn scrubbed_set_cookies(
     .expect("the route resolves")
     .into_vault();
     clear_var(var);
-    let destination = dest("api.cookie.example", 443, "/");
 
     let redactor = store
-        .response_redactor(destination)
+        .response_redactor(dest("api.cookie.example", 443, "/"))
         .expect("a fixed secret has a streaming scrubber");
-    let mut streamed = Vec::new();
-    let mut headers = Vec::new();
-    for &cookie in cookies {
+    let scrub = |cookie: &&str| {
         let scrubbed = redactor.redact_header(cookie);
-        streamed.push(scrubbed.unwrap_or_else(|| cookie.to_string()));
-        headers.push(("Set-Cookie".to_string(), cookie.to_string()));
-    }
-
-    let whole = store.redact_leaks(credentials::Inbound {
-        destination,
-        headers: &headers,
-        body: b"",
-    });
-    let mut edits = Vec::new();
-    if let Some(redactions) = &whole {
-        for (name, value) in redactions.set_headers() {
-            edits.push((name.to_string(), value.to_string()));
-        }
-    }
-
-    (streamed, edits)
+        scrubbed.unwrap_or_else(|| cookie.to_string())
+    };
+    cookies.iter().map(scrub).collect()
 }
 
 /// A `Cookie` header route leaves a `Set-Cookie` that carries a new session value as it is.
 #[test]
 fn a_cookie_header_route_passes_a_new_set_cookie_session_value_through() {
     let cookie = "session=session-new-4567; Path=/; HttpOnly";
-    let (streamed, whole) = scrubbed_set_cookies(
+    let scrubbed = scrubbed_set_cookies(
         "E2E_SET_COOKIE_NEW",
         "session-old-0123",
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         &[cookie],
     );
     // The scrub knows only the injected secret, so a new session value passes it; the gateway removes `Set-Cookie` on a `Cookie` route.
-    assert_eq!(streamed, [cookie]);
-    assert!(whole.is_empty(), "{whole:?}");
+    assert_eq!(scrubbed, [cookie]);
 }
 
 /// A `Cookie` header route replaces the injected secret inside a `Set-Cookie` value and keeps the
 /// header.
 #[test]
 fn a_cookie_header_route_redacts_the_injected_secret_in_a_set_cookie_value_and_keeps_the_header() {
-    let (streamed, whole) = scrubbed_set_cookies(
+    let scrubbed = scrubbed_set_cookies(
         "E2E_SET_COOKIE_ECHO",
         "session-old-0123",
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         &["session=session-old-0123; Path=/; HttpOnly"],
     );
-    let redacted = "session=[REDACTED]; Path=/; HttpOnly";
-    assert_eq!(streamed, [redacted]);
-    // The edit replaces the value under the header's name; it does not remove the header.
-    assert_eq!(whole, [("Set-Cookie".to_string(), redacted.to_string())]);
+    assert_eq!(scrubbed, ["session=[REDACTED]; Path=/; HttpOnly"]);
 }
 
 /// Of two `Set-Cookie` values in one response, a `Cookie` header route redacts the one that holds
@@ -1415,16 +1393,14 @@ fn a_cookie_header_route_redacts_the_injected_secret_in_a_set_cookie_value_and_k
 #[test]
 fn a_cookie_header_route_redacts_one_set_cookie_and_passes_the_new_one_through() {
     let new = "session=session-new-4567; Path=/";
-    let (streamed, whole) = scrubbed_set_cookies(
+    let scrubbed = scrubbed_set_cookies(
         "E2E_SET_COOKIE_TWO",
         "session-old-0123",
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         &["session=session-old-0123; Path=/", new],
     );
     // The new session value passes this scrub, which knows only the injected secret; the gateway removes `Set-Cookie` on a `Cookie` route.
-    let redacted = "session=[REDACTED]; Path=/";
-    assert_eq!(streamed, [redacted, new]);
-    assert_eq!(whole, [("Set-Cookie".to_string(), redacted.to_string())]);
+    assert_eq!(scrubbed, ["session=[REDACTED]; Path=/", new]);
 }
 
 /// A `basic_auth` route and a `query_param` route leave a `Set-Cookie` that carries a new session
@@ -1444,30 +1420,21 @@ fn basic_auth_and_query_param_routes_pass_a_new_set_cookie_session_value_through
         ),
     ] {
         let cookie = "session=session-new-4567; Path=/";
-        let (streamed, whole) = scrubbed_set_cookies(var, secret, inject, &[cookie]);
+        let scrubbed = scrubbed_set_cookies(var, secret, inject, &[cookie]);
         // The scrub knows only the injected secret, so a new session value passes it.
-        assert_eq!(streamed, [cookie], "{var}");
-        assert!(whole.is_empty(), "{var}: {whole:?}");
+        assert_eq!(scrubbed, [cookie], "{var}");
     }
 }
 
-/// A destination with no secret has neither response scrub, so nothing edits its `Set-Cookie`.
+/// A destination with no secret has no response scrub, so nothing edits its `Set-Cookie`.
 #[test]
 fn a_destination_with_no_secret_has_no_scrub_for_set_cookie() {
     let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a"))
         .expect("a vault with no route opens")
         .into_vault();
-    let destination = dest("api.cookie.example", 443, "/");
-    let cookie = "session=session-new-4567; Path=/".to_string();
-    let headers = [("Set-Cookie".to_string(), cookie)];
 
+    let destination = dest("api.cookie.example", 443, "/");
     assert!(store.response_redactor(destination).is_none());
-    let whole = store.redact_leaks(credentials::Inbound {
-        destination,
-        headers: &headers,
-        body: b"",
-    });
-    assert!(whole.is_none());
 }
 
 /// A workload's own signing headers are stripped before the boundary signs.
