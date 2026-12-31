@@ -22,6 +22,7 @@ mod error;
 )]
 mod grammar;
 mod history_flush;
+mod http_path;
 mod mcp_input;
 mod mcp_schema;
 mod observe;
@@ -51,7 +52,7 @@ pub use adapters::script::{
 pub use adapters::shell::ShellPolicyInterceptor;
 pub use catalog::{
     CatalogRefusal, CatalogStage, CompleteCatalog, DiscoveryFailure, ListPage, MAXIMUM_LIST_BYTES,
-    MAXIMUM_LIST_PAGES, McpServerKind, ServerDiscovery, ToolCatalogs,
+    MAXIMUM_LIST_PAGES, McpServerKind, RemoteListOutcome, ServerDiscovery, ToolCatalogs,
 };
 pub use check::{Finding, Location, PolicyCheck, RuleRef};
 pub use decision::{Decision, DenyReason, PolicyAttribution, RuleId};

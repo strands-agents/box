@@ -8,7 +8,7 @@ use nix::libc;
 
 use crate::error::Error;
 
-pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -21,6 +21,16 @@ pub(crate) fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 
 pub fn read_regular(path: &Path) -> std::io::Result<String> {
     std::io::read_to_string(open_regular(path)?)
+}
+
+/// The text of the regular file `path`, which a box can write, when it is at most 1 MiB.
+pub(crate) fn read_small(path: &Path) -> std::io::Result<String> {
+    const MOST: u64 = 1_048_576;
+    let text = std::io::read_to_string(std::io::Read::take(open_regular(path)?, MOST + 1))?;
+    if text.len() as u64 > MOST {
+        return Err(std::io::Error::other("larger than 1 MiB"));
+    }
+    Ok(text)
 }
 
 /// Whether `path` is a regular file with one link, not a symbolic link, that already holds exactly

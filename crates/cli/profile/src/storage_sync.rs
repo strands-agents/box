@@ -15,7 +15,7 @@ use crate::files::{
 };
 use crate::host::tilde;
 use crate::lang::Storage;
-use crate::storage_files::{self, HostFile, Refusals, State, StorageFile, host_tree};
+use crate::storage_files::{self, HostFile, Refusals, Source, State, StorageFile, host_tree};
 
 /// The name of the record in the storage root, where no grant reaches.
 pub const RECORD: &str = "copies.json";
@@ -140,12 +140,18 @@ pub struct Update {
     pub(crate) gone: Vec<String>,
     /// Files `box` copied before that the row's `exclude` now names, kept as the box left them.
     pub(crate) excluded: Vec<String>,
+    /// Files `box` copied before that the host still has and this copy leaves out, kept as the box
+    /// left them.
+    pub(crate) left_out: Vec<String>,
+    /// Whether the copy leaves out the source of the row, rather than an entry in it.
+    pub(crate) source_left_out: bool,
     /// Files `box` could not update, with the reason.
     pub(crate) blocked: Vec<(String, String)>,
     /// Each link or entry on the host that the copy leaves out, as `(host path, reason)`.
     pub skipped: Vec<(PathBuf, String)>,
-    /// The record of the row after this run.
-    pub(crate) record: BTreeMap<String, Entry>,
+    /// The record of the row after this run, or `None` when the row still has none, because the run
+    /// did not compare its copy with the host.
+    pub(crate) record: Option<BTreeMap<String, Entry>>,
 }
 
 impl Update {
@@ -182,12 +188,29 @@ impl Update {
                 self.excluded.join(", ")
             ));
         }
+        if !self.left_out.is_empty() {
+            lines.push(format!(
+                "kept {}, which box no longer copies from {source}; delete it in storage to take it out \
+                 of the box",
+                self.left_out.join(", ")
+            ));
+        }
         lines.extend(
             self.blocked
                 .iter()
                 .map(|(path, why)| format!("did not update {path}: {why}")),
         );
         lines
+    }
+
+    /// Each entry of `skipped` that the load of `storage` did not name.
+    pub fn newly_skipped<'a>(
+        &'a self,
+        storage: &'a Storage,
+    ) -> impl Iterator<Item = &'a (PathBuf, String)> {
+        self.skipped
+            .iter()
+            .filter(|entry| !storage.skipped.contains(entry))
     }
 
     /// What `box profile show` says the row does.
@@ -226,12 +249,21 @@ impl Update {
                 self.excluded.join(", ")
             ));
         }
+        if !self.left_out.is_empty() {
+            parts.push(format!(
+                "keeps {}, which box no longer copies from the host; delete it in storage to take it out \
+                 of the box",
+                self.left_out.join(", ")
+            ));
+        }
         parts.extend(
             self.blocked
                 .iter()
                 .map(|(path, why)| format!("cannot update {path}: {why}")),
         );
-        if parts.is_empty() {
+        if parts.is_empty() && self.source_left_out {
+            "left out of the copy".to_string()
+        } else if parts.is_empty() {
             "in sync with the host".to_string()
         } else {
             parts.join("; ")
@@ -239,14 +271,49 @@ impl Update {
     }
 }
 
-/// The copy of one file in storage, as the box left it.
+/// One part of a copy in storage, as the box left it: a file, a kept value, or an MCP server.
 #[derive(Debug, PartialEq)]
-enum Copy {
+pub(crate) enum Copy {
     Missing,
     /// A link, a folder, a file with another hard link, a file below a link, a file `box` cannot
     /// read, or a file of a size that matches neither the host nor the record.
     Other,
     Same(Entry),
+}
+
+/// What a run does with one part of a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The copy holds what the host holds.
+    Same,
+    /// The box changed its copy and the host did not, so the box's edit stays.
+    Kept,
+    /// With no record, the copy differs from the host; it stays, and the record takes the host.
+    Adopted,
+    /// The host changed and the copy holds what `box` last copied, so the host's part comes in.
+    Copied,
+    /// The host and the box both changed the part, so the host's part replaces the box's edit.
+    Replaced,
+}
+
+/// The step for one part, from the host's part now (`None` when the host lacks it), what `box`
+/// last copied (`None` with no record, `Some(None)` when the host lacked it then), and the copy.
+pub(crate) fn step(host: Option<&Entry>, last: Option<Option<&Entry>>, copy: &Copy) -> Step {
+    let held = |entry: Option<&Entry>| match (entry, copy) {
+        (None, Copy::Missing) => true,
+        (Some(entry), Copy::Same(held)) => entry == held,
+        _ => false,
+    };
+    if held(host) {
+        return Step::Same;
+    }
+    match last {
+        None if *copy == Copy::Missing => Step::Copied,
+        None => Step::Adopted,
+        Some(last) if last == host => Step::Kept,
+        Some(last) if held(last) => Step::Copied,
+        Some(_) => Step::Replaced,
+    }
 }
 
 /// The folders above the file a run reaches, each opened from the storage root down without
@@ -465,29 +532,43 @@ pub fn update(
         }
     };
     let mut update = Update::default();
+    let mut folders = Folders::new(root);
     let tree = match host_tree(file, refusals) {
-        Ok(tree) => tree,
+        Ok(Source::Found(tree)) => tree,
+        Ok(Source::Absent) => {
+            for key in last.into_iter().flat_map(BTreeMap::keys) {
+                if in_storage(&mut folders, file, key)? {
+                    update.gone.push(shown(key));
+                }
+            }
+            update.record = Some(BTreeMap::new());
+            return Ok(update);
+        }
+        Ok(Source::LeftOut { reason, absent }) => {
+            for key in last.into_iter().flat_map(BTreeMap::keys) {
+                if in_storage(&mut folders, file, key)? {
+                    update.left_out.push(shown(key));
+                }
+            }
+            update.source_left_out = true;
+            if !absent || !update.left_out.is_empty() {
+                update.skipped.push((file.source.clone(), reason));
+            }
+            update.record = last.cloned();
+            return Ok(update);
+        }
         Err(reason) => {
             update.blocked.push((file.relative.clone(), reason));
-            update.record = last.cloned().unwrap_or_default();
+            update.record = last.cloned();
             return Ok(update);
         }
     };
-    let Some(tree) = tree else {
-        update.gone = last
-            .into_iter()
-            .flat_map(BTreeMap::keys)
-            .map(|key| shown(key))
-            .collect();
-        return Ok(update);
-    };
     let target = names(Path::new(&file.relative)).unwrap_or_default();
-    let mut folders = Folders::new(root);
     let block = |update: &mut Update, why: &str| {
         update
             .blocked
             .push((file.relative.clone(), why.to_string()));
-        update.record = last.cloned().unwrap_or_default();
+        update.record = last.cloned();
     };
     match (tree.is_folder(), top(&mut folders, &target)?) {
         (true, Top::File) => {
@@ -521,6 +602,7 @@ pub fn update(
         .map(|(path, why)| (file.source.join(path), why.clone()))
         .collect();
     let mut seen = Vec::new();
+    let mut record = BTreeMap::new();
     for host in tree.files() {
         let Some((path, key)) = place(file, &host) else {
             update.skipped.push((
@@ -540,7 +622,7 @@ pub fn update(
                 };
                 update.blocked.push((shown(&key), why));
                 if let Some(recorded) = recorded {
-                    update.record.insert(key, recorded.clone());
+                    record.insert(key, recorded.clone());
                 }
                 continue;
             }
@@ -550,39 +632,15 @@ pub fn update(
             .chain(recorded.map(|entry| entry.size))
             .collect();
         let copy = read_copy(&mut folders, &path, &sizes)?;
-        let in_copy = copy == Copy::Same(now.clone());
-        let take = match recorded {
-            Some(recorded) if *recorded == now => {
-                if !in_copy {
-                    update.kept.push(shown(&key));
-                }
-                false
-            }
-            Some(recorded) => {
-                if in_copy {
-                    false
-                } else if copy == Copy::Same(recorded.clone()) {
-                    update.copied.push(shown(&key));
-                    true
-                } else {
-                    update.replaced.push(shown(&key));
-                    true
-                }
-            }
-            None if in_copy => false,
-            None if copy == Copy::Missing => {
-                update.copied.push(shown(&key));
-                true
-            }
-            None if last.is_none() => {
-                update.adopted.push(shown(&key));
-                false
-            }
-            None => {
-                update.replaced.push(shown(&key));
-                true
-            }
-        };
+        let step = step(Some(&now), last.map(|_| recorded), &copy);
+        match step {
+            Step::Same => {}
+            Step::Kept => update.kept.push(shown(&key)),
+            Step::Adopted => update.adopted.push(shown(&key)),
+            Step::Copied => update.copied.push(shown(&key)),
+            Step::Replaced => update.replaced.push(shown(&key)),
+        }
+        let take = matches!(step, Step::Copied | Step::Replaced);
         if take
             && write
             && let Err(why) = write_copy(&mut folders, &path, &bytes, host.mode)
@@ -592,36 +650,49 @@ pub fn update(
             }
             update.blocked.push((shown(&key), why));
             if let Some(recorded) = recorded {
-                update.record.insert(key, recorded.clone());
+                record.insert(key, recorded.clone());
             }
             continue;
         }
-        update.record.insert(key, now);
+        record.insert(key, now);
     }
-    // A key the walk did not see because `exclude` names a part of it is still on the host, so
-    // it is not gone. The copy in storage stays: `box` deletes nothing the box may hold. The
-    // record keeps the key while the copy is there, so each run and `box profile show` name it
-    // until the operator deletes it.
+    // A key the walk did not see because `exclude` names a part of it, or because the copy leaves
+    // out an entry that the host still has, is not gone. The copy in storage stays: `box` deletes
+    // nothing the box may hold. Each run and `box profile show` name it until the operator deletes
+    // it. The record keeps a key that the copy leaves out even then, because this run did not read
+    // the file, so a file that the box deleted stays deleted when a later run reads it.
     let unseen = last
         .into_iter()
         .flatten()
         .filter(|(key, _)| !seen.contains(key));
     for (key, recorded) in unseen {
-        if !excluded_by(file, key) {
-            update.gone.push(shown(key));
-            continue;
+        let stored = in_storage(&mut folders, file, key)?;
+        let (list, keep) = if excluded_by(file, key) {
+            (&mut update.excluded, stored)
+        } else if tree.leaves_out(Path::new(key)) {
+            (&mut update.left_out, true)
+        } else {
+            (&mut update.gone, false)
+        };
+        if stored {
+            list.push(shown(key));
         }
-        let path = names(Path::new(&file.relative))
-            .into_iter()
-            .chain(names(Path::new(key.as_str())))
-            .flatten()
-            .collect::<Vec<_>>();
-        if read_copy(&mut folders, &path, &[])? != Copy::Missing {
-            update.excluded.push(shown(key));
-            update.record.insert(key.clone(), recorded.clone());
+        if keep {
+            record.insert(key.clone(), recorded.clone());
         }
     }
+    update.record = Some(record);
     Ok(update)
+}
+
+/// Whether the copy of `file` in storage holds anything at `key`, a `/`-separated path in the copy.
+fn in_storage(folders: &mut Folders<'_>, file: &StorageFile, key: &str) -> Result<bool, Error> {
+    let path: Vec<String> = names(Path::new(&file.relative))
+        .into_iter()
+        .chain(names(Path::new(key)))
+        .flatten()
+        .collect();
+    Ok(read_copy(folders, &path, &[])? != Copy::Missing)
 }
 
 /// Whether the row's `exclude` names a part of `key`, a `/`-separated path in the copy. A name
@@ -642,6 +713,44 @@ pub const SYNC_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(6
 pub struct Copied {
     pub not_copied: Vec<(String, String)>,
     pub synced: Vec<String>,
+}
+
+/// Each turned-off row of `storage` with a file that `record` names still in storage, as
+/// `(source, how to copy it again or take it out)`.
+pub fn left_copies(storage: &Storage, record: &Record, home: &Path) -> Vec<(String, String)> {
+    storage
+        .turned_off
+        .iter()
+        .filter(|row| {
+            // Only a file that the record names counts: the agent may have written its own
+            // files to the same place.
+            record.row(&row.relative).is_some_and(|files| {
+                files.keys().any(|key| {
+                    let path = if key.is_empty() {
+                        row.target.clone()
+                    } else {
+                        row.target.join(key)
+                    };
+                    std::fs::symlink_metadata(path).is_ok()
+                })
+            })
+        })
+        .map(|row| {
+            let turn_on = row
+                .turn_on
+                .as_ref()
+                .map(|option| format!("set `{option}` under `[options]` to copy it again, or "))
+                .unwrap_or_default();
+            (
+                tilde(home, &row.source),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: {turn_on}delete {} to take it out",
+                    tilde(home, &row.target)
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Copy each `[[storage.files]]` row whose target storage lacks, building each copy in the run
@@ -673,7 +782,7 @@ pub(crate) fn copy_files_waiting(
         ..Copied::default()
     };
     let not_copied = &mut copied.not_copied;
-    let syncs = storage.files.iter().any(|file| file.sync);
+    let syncs = storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty();
     let _lock = if syncs {
         Some(lock(&storage.root, wait)?)
     } else {
@@ -685,6 +794,7 @@ pub(crate) fn copy_files_waiting(
         Record::default()
     };
     let before = record.clone();
+    not_copied.extend(left_copies(storage, &record, home));
     for file in &storage.files {
         clear_tool_link(file, &storage.root)?;
     }
@@ -699,12 +809,13 @@ pub(crate) fn copy_files_waiting(
             )?;
             not_copied.extend(
                 update
-                    .skipped
-                    .iter()
+                    .newly_skipped(storage)
                     .map(|(path, why)| (tilde(home, path), why.clone())),
             );
             copied.synced.extend(update.notices(file, home));
-            record.set(&file.relative, update.record);
+            if let Some(files) = update.record {
+                record.set(&file.relative, files);
+            }
             continue;
         }
         let state = match copy_state(file, storage)? {
@@ -735,6 +846,13 @@ pub(crate) fn copy_files_waiting(
                 }
             }
             State::Absent => {
+                // Storage holds no copy, so a file that the box makes there is not an earlier copy.
+                if file.sync
+                    && record.row(&file.relative).is_some()
+                    && storage_files::leaves_out_source(file, &storage.refusals)
+                {
+                    record.set(&file.relative, BTreeMap::new());
+                }
                 storage_files::create(file, &run.join(format!("copy-{index}")), base)?;
             }
         }
@@ -929,6 +1047,7 @@ mod tests {
                 launcher_caches: Vec::new(),
                 files: vec![file.clone()],
                 skipped: Vec::new(),
+                turned_off: Vec::new(),
                 links: Vec::new(),
                 hooks: Vec::new(),
                 hook_scripts: Vec::new(),
@@ -940,6 +1059,7 @@ mod tests {
                     ],
                     shipped: None,
                     protected: Vec::new(),
+                    cloned: None,
                 },
             }
         }
@@ -1274,6 +1394,59 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_off_row_is_checked_against_the_record_when_no_other_row_syncs() {
+        let fixture = Fixture::new();
+        fixture.write(".claude/agents/a.md", "host");
+        fixture.write(".claude/agents/b.md", "host");
+        fixture.write(".claude/CLAUDE.md", "host");
+        // A run copies the row, and then the row is off and no row syncs.
+        let left = |source: &str, target: &str| {
+            let file = fixture.row(source, target, true);
+            fixture.run(&file);
+            let mut storage = fixture.storage(&file);
+            storage.files.clear();
+            storage.turned_off = vec![crate::lang::TurnedOff {
+                source: file.source.clone(),
+                target: file.target.clone(),
+                relative: file.relative.clone(),
+                turn_on: None,
+            }];
+            storage
+        };
+        let named = |storage: &Storage| {
+            let run = fixture.home.join(".strands/box/r/r");
+            copy_files(storage, &run, &fixture.home, &fixture.home)
+                .expect("the copies")
+                .not_copied
+        };
+        let line = |source: &str, target: &str| {
+            vec![(
+                format!("~/{source}"),
+                format!(
+                    "this profile no longer copies it, and the copy an earlier run made stays \
+                     in the box: delete ~/.strands/box/storage/p/default/{target} to take it out"
+                ),
+            )]
+        };
+        let folder = left(".claude/agents", "config/agents");
+        assert_eq!(named(&folder), line(".claude/agents", "config/agents"));
+        std::fs::remove_file(fixture.root.join("config/agents/a.md")).expect("delete one");
+        assert_eq!(
+            named(&folder),
+            line(".claude/agents", "config/agents"),
+            "one copied file is still there"
+        );
+        std::fs::remove_file(fixture.root.join("config/agents/b.md")).expect("delete the other");
+        assert!(named(&folder).is_empty(), "no copied file is left");
+        let file = left(".claude/CLAUDE.md", "config/CLAUDE.md");
+        assert_eq!(
+            named(&file),
+            line(".claude/CLAUDE.md", "config/CLAUDE.md"),
+            "a row that copies one file"
+        );
+    }
+
+    #[test]
     fn a_copy_made_before_the_record_is_kept_until_the_host_changes() {
         let fixture = Fixture::new();
         fixture.write(".claude/CLAUDE.md", "host 1");
@@ -1526,9 +1699,7 @@ mod tests {
             home: fixture.home.clone(),
             ..Refusals::default()
         };
-        let tree = host_tree(&file, &refusals)
-            .expect("a tree")
-            .expect("a host file");
+        let tree = host_tree(&file, &refusals).expect("a tree").found();
         let source = fixture.home.join(".claude/CLAUDE.md");
         let swapped = fixture.write(".claude/swapped.md", "swapped");
         std::fs::rename(&swapped, &source).expect("a swapped file");
@@ -1643,6 +1814,457 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(fixture.read("config/CLAUDE.md"), "host 1");
+    }
+
+    #[test]
+    fn a_linked_skill_whose_project_folder_becomes_a_link_stays_left_out() {
+        let fixture = Fixture::new();
+        fixture.write(".claude/skills/own/SKILL.md", "own 1");
+        fixture.write("work/app/skills/deploy/SKILL.md", "deploy");
+        fixture.write("notes/private.md", "private");
+        let deploy = fixture.home.join("work/app/skills/deploy");
+        symlink(&deploy, fixture.home.join(".claude/skills/deploy")).expect("a link");
+        let file = fixture.row(".claude/skills", "config/skills", true);
+        fixture.run(&file);
+        assert!(!fixture.root.join("config/skills/deploy").exists());
+
+        std::fs::remove_dir_all(&deploy).expect("remove");
+        symlink(fixture.home.join("notes"), &deploy).expect("a link out of the project");
+        fixture.write(".claude/skills/own/SKILL.md", "own 2");
+        let copied = fixture.run(&file);
+
+        assert!(!fixture.root.join("config/skills/deploy").exists());
+        assert_eq!(
+            fixture.read("config/skills/own/SKILL.md"),
+            "own 2",
+            "the other skills still follow the host"
+        );
+        assert_eq!(
+            copied.not_copied,
+            [(
+                "~/.claude/skills/deploy".to_string(),
+                "the link passes through the workspace, ~/work/app; box copies nothing through there; \
+                 to bring it in, link straight to a place outside it"
+                    .to_string()
+            )]
+        );
+
+        let linked = fixture.home.join(".claude/skills/deploy");
+        std::fs::remove_file(&linked).expect("remove");
+        symlink(fixture.home.join("notes"), &linked).expect("a link straight to the folder");
+        assert!(fixture.run(&file).not_copied.is_empty());
+        assert_eq!(fixture.read("config/skills/deploy/private.md"), "private");
+    }
+
+    /// What `box profile show` says of `file`, and the keys that the record of the row holds.
+    fn shown_and_recorded(fixture: &Fixture, file: &StorageFile) -> (String, Vec<String>) {
+        let record = load(&fixture.root).expect("a record");
+        let row = record.row(&file.relative);
+        let refusals = fixture.storage(file).refusals;
+        let update = update(file, row, &refusals, &fixture.root, false).expect("an update");
+        let keys = row.into_iter().flat_map(BTreeMap::keys).cloned().collect();
+        (update.summary(), keys)
+    }
+
+    #[test]
+    fn an_earlier_copy_of_a_link_that_is_left_out_is_named_on_each_run_until_it_is_deleted() {
+        let fixture = Fixture::new();
+        fixture.write(".claude/skills/own/SKILL.md", "own");
+        fixture.write("shared/deploy/SKILL.md", "deploy 1");
+        fixture.write("shared/deploy-old/SKILL.md", "old");
+        fixture.write("work/app/README.md", "project");
+        let shared = fixture.home.join("shared/deploy");
+        let step = fixture.home.join("work/app/deploy");
+        symlink(&shared, &step).expect("a link out of the project");
+        let skills = fixture.home.join(".claude/skills");
+        let point_at = |to: &Path| {
+            let _ = std::fs::remove_file(skills.join("deploy"));
+            symlink(to, skills.join("deploy")).expect("a link");
+        };
+        point_at(&shared);
+        symlink(
+            fixture.home.join("shared/deploy-old"),
+            skills.join("deploy-old"),
+        )
+        .expect("a link");
+        let file = fixture.row(".claude/skills", "config/skills", true);
+        fixture.run(&file);
+        assert_eq!(fixture.read("config/skills/deploy/SKILL.md"), "deploy 1");
+
+        point_at(&step);
+        std::fs::remove_file(skills.join("deploy-old")).expect("a host delete");
+        let kept = "kept config/skills/deploy/SKILL.md, which box no longer \
+                    copies from ~/.claude/skills; delete it in storage to take it out of the box";
+        let shows = "keeps config/skills/deploy/SKILL.md, which box no longer \
+                     copies from the host; delete it in storage to take it out of the box";
+        let gone = "config/skills/deploy-old/SKILL.md, which";
+        assert_eq!(
+            shown_and_recorded(&fixture, &file).0,
+            format!("keeps {gone} the host no longer has; {shows}")
+        );
+        assert_eq!(
+            fixture.run(&file).synced,
+            [
+                format!("kept {gone} ~/.claude/skills no longer has"),
+                kept.to_string()
+            ],
+            "a name that starts with the name of the link is its own entry"
+        );
+        for _ in 0..2 {
+            let (summary, keys) = shown_and_recorded(&fixture, &file);
+            assert_eq!(summary, shows);
+            assert_eq!(keys, ["deploy/SKILL.md", "own/SKILL.md"]);
+            let copied = fixture.run(&file);
+            assert_eq!(copied.synced, [kept]);
+            assert_eq!(copied.not_copied.len(), 1, "{:?}", copied.not_copied);
+            assert_eq!(fixture.read("config/skills/deploy/SKILL.md"), "deploy 1");
+        }
+
+        let reason = "the link passes through the workspace, ~/work/app; box copies nothing \
+                      through there; to bring it in, link straight to a place outside it";
+        let left_out = [("~/.claude/skills/deploy".to_string(), reason.to_string())];
+        let aside = fixture.home.join("shared/aside");
+        std::fs::rename(&shared, &aside).expect("the link leads to nothing");
+        let copied = fixture.run(&file);
+        assert_eq!(
+            (copied.synced, copied.not_copied),
+            (vec![kept.into()], left_out.to_vec())
+        );
+        std::fs::rename(&aside, &shared).expect("the link leads somewhere again");
+        let copied = fixture.run(&file);
+        assert_eq!(
+            (copied.synced, copied.not_copied),
+            (vec![kept.into()], left_out.to_vec())
+        );
+
+        std::fs::remove_dir_all(fixture.root.join("config/skills/deploy")).expect("a delete");
+        assert!(fixture.run(&file).synced.is_empty());
+        let (summary, keys) = shown_and_recorded(&fixture, &file);
+        assert_eq!(summary, "in sync with the host");
+        assert_eq!(keys, ["deploy/SKILL.md", "own/SKILL.md"]);
+        std::fs::create_dir_all(fixture.root.join("config/skills/deploy")).expect("a folder");
+        std::fs::write(fixture.root.join("config/skills/deploy/SKILL.md"), "box").expect("a file");
+        assert_eq!(
+            fixture.run(&file).synced,
+            [kept],
+            "the line also holds for a file that the box made there"
+        );
+        std::fs::remove_dir_all(fixture.root.join("config/skills/deploy")).expect("a delete");
+
+        point_at(&shared);
+        assert!(fixture.run(&file).synced.is_empty());
+        assert_eq!(
+            shown_and_recorded(&fixture, &file).0,
+            "keeps the box's edit of config/skills/deploy/SKILL.md"
+        );
+        fixture.write("shared/deploy/SKILL.md", "deploy 2");
+        assert_eq!(
+            fixture.run(&file).synced,
+            [
+                "replaced the box's edit of config/skills/deploy/SKILL.md with the host's version \
+                 from ~/.claude/skills"
+            ]
+        );
+        assert_eq!(fixture.read("config/skills/deploy/SKILL.md"), "deploy 2");
+
+        point_at(&step);
+        std::fs::remove_dir_all(fixture.root.join("config/skills/deploy")).expect("a delete");
+        fixture.run(&file);
+        std::fs::remove_file(skills.join("deploy")).expect("a host delete");
+        assert!(
+            fixture.run(&file).synced.is_empty(),
+            "storage holds no copy of the entry that the host lacks"
+        );
+        assert_eq!(shown_and_recorded(&fixture, &file).1, ["own/SKILL.md"]);
+        std::fs::remove_dir_all(fixture.root.join("config/skills/own")).expect("a delete");
+        std::fs::remove_dir_all(&skills).expect("a host delete");
+        assert!(
+            fixture.run(&file).synced.is_empty(),
+            "storage holds no copy of the source that the host lacks"
+        );
+    }
+
+    #[test]
+    fn an_earlier_copy_of_a_file_that_is_left_out_is_named_on_each_run_until_it_is_deleted() {
+        let fixture = Fixture::new();
+        let shared = fixture.write("shared/CLAUDE.md", "host 1");
+        fixture.write("work/app/README.md", "project");
+        let step = fixture.home.join("work/app/CLAUDE.md");
+        symlink(&shared, &step).expect("a link out of the project");
+        let source = fixture.home.join(".claude/CLAUDE.md");
+        std::fs::create_dir_all(source.parent().expect("a folder")).expect("a folder");
+        let point_at = |to: &Path| {
+            let _ = std::fs::remove_file(&source);
+            symlink(to, &source).expect("a link");
+        };
+        point_at(&shared);
+        let file = fixture.row(".claude/CLAUDE.md", "config/CLAUDE.md", true);
+        fixture.run(&file);
+        assert_eq!(fixture.read("config/CLAUDE.md"), "host 1");
+
+        point_at(&step);
+        fixture.write("shared/CLAUDE.md", "host 2");
+        let reason = "~/.claude/CLAUDE.md passes through the workspace, ~/work/app; box copies \
+                      nothing through there; to bring it in, link straight to a place outside it";
+        let aside = fixture.home.join("shared/aside.md");
+        for run in 0..3 {
+            if run == 1 {
+                std::fs::rename(&shared, &aside).expect("the link leads to nothing");
+            }
+            let (summary, keys) = shown_and_recorded(&fixture, &file);
+            assert_eq!(
+                summary,
+                "keeps config/CLAUDE.md, which box no longer copies from the \
+                 host; delete it in storage to take it out of the box"
+            );
+            assert_eq!(keys, [""]);
+            let copied = fixture.run(&file);
+            assert_eq!(
+                copied.not_copied,
+                [("~/.claude/CLAUDE.md".to_string(), reason.to_string())]
+            );
+            assert_eq!(
+                copied.synced,
+                ["kept config/CLAUDE.md, which box no longer copies from \
+                     ~/.claude/CLAUDE.md; delete it in storage to take it out of the box"]
+            );
+            assert_eq!(fixture.read("config/CLAUDE.md"), "host 1");
+            if run == 1 {
+                std::fs::rename(&aside, &shared).expect("the link leads somewhere again");
+            }
+        }
+
+        std::fs::remove_file(&file.target).expect("a delete");
+        assert!(fixture.run(&file).synced.is_empty());
+        assert!(!file.target.exists(), "nothing comes in through the link");
+        std::fs::write(&file.target, "box").expect("a file of the box");
+        assert!(
+            fixture.run(&file).synced.is_empty(),
+            "a file that the box made is no earlier copy"
+        );
+        assert_eq!(
+            shown_and_recorded(&fixture, &file).0,
+            "left out of the copy"
+        );
+        std::fs::rename(&shared, &aside).expect("the link leads to nothing");
+        let copied = fixture.run(&file);
+        assert!(
+            copied.synced.is_empty() && copied.not_copied.is_empty(),
+            "an absent file with no earlier copy gives no line: {copied:?}"
+        );
+        assert_eq!(
+            shown_and_recorded(&fixture, &file).0,
+            "left out of the copy"
+        );
+        std::fs::rename(&aside, &shared).expect("the link leads somewhere again");
+
+        std::fs::remove_file(&file.target).expect("a delete");
+        point_at(&shared);
+        fixture.run(&file);
+        assert_eq!(fixture.read("config/CLAUDE.md"), "host 2");
+    }
+
+    #[test]
+    fn a_file_the_box_deleted_stays_deleted_after_a_run_that_does_not_read_it() {
+        // The source ends in the project, it passes through the project, and a link in it does.
+        for (link, folder, ends_there) in [
+            (".claude/skills", "shared/a", true),
+            (".claude/skills", "shared/a", false),
+            (".claude/skills/a", "shared", false),
+        ] {
+            let fixture = Fixture::new();
+            for name in ["x", "y"] {
+                fixture.write(&format!("{folder}/{name}.md"), name);
+            }
+            let shared = fixture.home.join("shared");
+            let step = fixture.home.join("work/app/step");
+            std::fs::create_dir_all(step.parent().expect("a folder")).expect("a workspace");
+            if ends_there {
+                std::fs::create_dir(&step).expect("a folder in the project");
+            } else {
+                symlink(&shared, &step).expect("a link out of the project");
+            }
+            let link = fixture.home.join(link);
+            std::fs::create_dir_all(link.parent().expect("a folder")).expect("a folder");
+            let point_at = |to: &Path| {
+                let _ = std::fs::remove_file(&link);
+                symlink(to, &link).expect("a link");
+            };
+            let case = format!("{} ends there: {ends_there}", link.display());
+
+            point_at(&shared);
+            let file = fixture.row(".claude/skills", "config/skills", true);
+            fixture.run(&file);
+            let deleted = fixture.root.join("config/skills/a/y.md");
+            std::fs::remove_file(&deleted).expect("a delete in the box");
+            point_at(&step);
+            let unread = fixture.run(&file);
+            assert!(
+                !unread.synced.is_empty() && !unread.synced.concat().contains("y.md"),
+                "{case}: {unread:?}"
+            );
+
+            point_at(&shared);
+            assert!(fixture.run(&file).synced.is_empty(), "{case}");
+            assert!(!deleted.exists(), "{case}");
+            fixture.write(&format!("{folder}/y.md"), "y 2");
+            fixture.run(&file);
+            assert_eq!(fixture.read("config/skills/a/y.md"), "y 2", "{case}");
+        }
+    }
+
+    #[test]
+    fn a_row_with_no_record_still_has_none_after_a_run_that_does_not_read_its_source() {
+        for ends_in_the_project in [false, true] {
+            let fixture = Fixture::new();
+            let shared = fixture.write("shared/CLAUDE.md", "host");
+            let step = fixture.home.join("work/app/CLAUDE.md");
+            if ends_in_the_project {
+                fixture.write("work/app/CLAUDE.md", "project");
+            } else {
+                std::fs::create_dir_all(step.parent().expect("a folder")).expect("a workspace");
+                symlink(&shared, &step).expect("a link out of the project");
+            }
+            let source = fixture.home.join("CLAUDE.md");
+            let point_at = |to: &Path| {
+                let _ = std::fs::remove_file(&source);
+                symlink(to, &source).expect("a link");
+            };
+            point_at(&shared);
+            fixture.run(&fixture.row("CLAUDE.md", "config/CLAUDE.md", false));
+            let file = fixture.row("CLAUDE.md", "config/CLAUDE.md", true);
+            std::fs::write(&file.target, "box").expect("a box edit");
+
+            point_at(&step);
+            fixture.run(&file);
+            point_at(&shared);
+            assert_eq!(
+                fixture.run(&file).synced,
+                [
+                    "kept the box's copy of config/CLAUDE.md, which differs from ~/CLAUDE.md; a \
+                     later edit on the host replaces it"
+                ],
+                "{ends_in_the_project}"
+            );
+            assert_eq!(fixture.read("config/CLAUDE.md"), "box");
+        }
+    }
+
+    #[test]
+    fn a_file_the_box_made_gives_way_to_a_source_that_was_left_out_and_not_to_one_that_was_absent()
+    {
+        for left_out in [true, false] {
+            let fixture = Fixture::new();
+            let shared = fixture.write("shared/CLAUDE.md", "host");
+            let step = fixture.home.join("work/app/CLAUDE.md");
+            std::fs::create_dir_all(step.parent().expect("a folder")).expect("a workspace");
+            symlink(&shared, &step).expect("a link out of the project");
+            let source = fixture.home.join("CLAUDE.md");
+            symlink(&shared, &source).expect("a link");
+            let file = fixture.row("CLAUDE.md", "config/CLAUDE.md", true);
+            fixture.run(&file);
+
+            std::fs::remove_file(&file.target).expect("a delete in the box");
+            std::fs::remove_file(&source).expect("remove");
+            if left_out {
+                symlink(&step, &source).expect("a link through the project");
+            }
+            fixture.run(&file);
+            std::fs::write(&file.target, "box").expect("a file of the box");
+            let _ = std::fs::remove_file(&source);
+            symlink(&shared, &source).expect("a link");
+            fixture.run(&file);
+            let expected = if left_out { "host" } else { "box" };
+            assert_eq!(fixture.read("config/CLAUDE.md"), expected, "{left_out}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_copy_is_gone_only_when_the_host_lacks_the_entry() {
+        let fixture = Fixture::new();
+        for name in ["dangling", "hidden", "locked", "socket"] {
+            fixture.write(&format!(".claude/skills/{name}/SKILL.md"), name);
+        }
+        let file = fixture.row(".claude/skills", "config/skills", true);
+        fixture.run(&file);
+
+        let skills = fixture.home.join(".claude/skills");
+        for name in ["dangling", "hidden", "socket"] {
+            std::fs::remove_dir_all(skills.join(name)).expect("remove");
+        }
+        symlink(fixture.home.join("nowhere"), skills.join("dangling")).expect("a link");
+        let _socket =
+            std::os::unix::net::UnixListener::bind(skills.join("socket")).expect("a socket");
+        let locked = skills.join("locked");
+        fixture.write("closed/hidden/SKILL.md", "hidden");
+        let closed = fixture.home.join("closed");
+        symlink(closed.join("hidden"), skills.join("hidden")).expect("a link");
+        for folder in [&locked, &closed] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000))
+                .expect("a folder that box cannot open");
+        }
+        let copied = fixture.run(&file);
+        let again = fixture.run(&file);
+        for folder in [&locked, &closed] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+                .expect("a readable folder");
+        }
+
+        let kept = "kept config/skills/hidden/SKILL.md, config/skills/locked/SKILL.md, \
+                    config/skills/socket/SKILL.md, which box no longer copies from ~/.claude/skills; delete it in \
+                    storage to take it out of the box";
+        assert_eq!(
+            copied.synced,
+            [
+                "kept config/skills/dangling/SKILL.md, which ~/.claude/skills no longer has",
+                kept
+            ]
+        );
+        assert_eq!(again.synced, [kept]);
+        assert!(
+            copied
+                .not_copied
+                .iter()
+                .all(|(_, reason)| !reason.contains("passes through")),
+            "{:?}",
+            copied.not_copied
+        );
+    }
+
+    #[test]
+    fn a_source_through_the_project_still_gives_its_copy_the_set_values() {
+        let fixture = Fixture::new();
+        fixture.write("notes/settings.json", r#"{"theme": "dark"}"#);
+        fixture.write("work/app/README.md", "project");
+        let step = fixture.home.join("work/app/settings.json");
+        symlink(fixture.home.join("notes/settings.json"), &step).expect("a link");
+        std::fs::create_dir_all(fixture.home.join(".claude")).expect("a folder");
+        symlink(&step, fixture.home.join(".claude/settings.json")).expect("a link");
+        let file = StorageFile {
+            edit: Some(crate::storage_edit::Edit {
+                kind: crate::mcp::Format::Json,
+                keep: None,
+                set: vec![crate::storage_edit::Setting {
+                    key: vec!["checks".into()],
+                    value: "off".into(),
+                }],
+                fill: false,
+            }),
+            ..fixture.row(".claude/settings.json", "config/settings.json", false)
+        };
+        let stored = || -> serde_json::Value {
+            serde_json::from_str(&fixture.read("config/settings.json")).expect("JSON")
+        };
+        fixture.run(&file);
+        assert_eq!(stored(), serde_json::json!({"checks": "off"}), "a new copy");
+
+        std::fs::write(&file.target, r#"{"checks": "on", "own": 1}"#).expect("a box edit");
+        fixture.run(&file);
+        assert_eq!(
+            stored(),
+            serde_json::json!({"checks": "off", "own": 1}),
+            "a copy in storage"
+        );
     }
 
     #[test]

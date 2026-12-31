@@ -37,7 +37,8 @@ use credentials::{
 };
 use egress_gateway::{
     AuditDecision, BackendDial, CapabilitySet, CredentialCapability, EffectAttempt,
-    EffectInterceptor, EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
+    EffectInterceptor, EffectOutcome, EffectPermit, HttpPathContext, MitmConfig, MitmInterceptor,
+    StubEmitter,
 };
 
 use harness::{SeenRequest, TlsUpstream, WorkloadClient};
@@ -54,12 +55,22 @@ use harness::{SeenRequest, TlsUpstream, WorkloadClient};
 /// real `policy` crate plugs in (that crate depends on this one, never the reverse).
 struct FixedPolicy {
     allowed_hosts: Vec<String>,
+    reads_path: bool,
 }
 
 impl FixedPolicy {
     fn allowing(hosts: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            reads_path: false,
+        })
+    }
+
+    /// Permit `host`, with a rule whose answer depends on the request path.
+    fn reading_the_path_on(host: &str) -> Arc<Self> {
+        Arc::new(Self {
+            allowed_hosts: vec![host.to_string()],
+            reads_path: true,
         })
     }
 
@@ -67,11 +78,22 @@ impl FixedPolicy {
     fn denying_all() -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: Vec::new(),
+            reads_path: false,
         })
     }
 }
 
 impl EffectInterceptor for FixedPolicy {
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        if self.reads_path {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the test policy reads the path",
+            ));
+        }
+        Ok(())
+    }
+
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         if let EffectAttempt::Resolve { host, .. } | EffectAttempt::Connect { host, .. } = attempt
             && !self
@@ -961,6 +983,98 @@ fn a_backend_reroute_refuses_a_path_that_could_escape_the_prefix() {
     }
 }
 
+/// Where a key is limited to a path, or a rule reads the path, a path that servers split in more than
+/// one way is refused before the key is attached. Otherwise the server receives that path unchanged.
+#[test]
+fn a_path_that_servers_split_differently_is_refused_where_a_key_or_a_rule_reads_the_path() {
+    let host = "labels.example.test";
+    for path in [
+        "/cards/blue//green",
+        "/cards/blue%2Fgreen",
+        "/cards/blue;v=1",
+        "/cards/blue%3Bv=1",
+        "/cards/blue%5Cgreen",
+        "/cards/blue%252Fgreen",
+    ] {
+        for (limit, policy, status) in [
+            ("/cards/", FixedPolicy::allowing(&[host]), 403),
+            ("", FixedPolicy::reading_the_path_on(host), 403),
+            ("", FixedPolicy::allowing(&[host]), 200),
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let port = upstream.port();
+            let pattern = DestinationPattern::parse(&format!("{host}:{port}{limit}")).unwrap();
+            let (store, phantom) = opaque_store_for(pattern.clone(), "sample-label");
+            let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+            let handle = start_gateway(host, &upstream, controls, policy);
+            let before = upstream.request_count();
+
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            let placeholder = format!("Bearer {phantom}");
+            client.send_request("GET", path, &[("Authorization", &placeholder)], b"");
+            assert_eq!(
+                client.read_status(),
+                status,
+                "{path} with a key on {host}{limit}"
+            );
+
+            if status == 403 {
+                assert_eq!(
+                    upstream.request_count(),
+                    before,
+                    "{path} never left the box"
+                );
+            } else {
+                let seen = upstream.last_request();
+                assert!(
+                    seen.raw.starts_with(&format!("GET {path} ")),
+                    "{}",
+                    seen.raw
+                );
+                assert_eq!(
+                    seen.header("authorization").as_deref(),
+                    Some("Bearer sample-label")
+                );
+            }
+        }
+    }
+}
+
+/// A key limited to a path attaches where the path spells a character as it is or as its escape,
+/// and the server receives the workload's spelling.
+#[test]
+fn a_path_limited_key_attaches_to_a_path_whose_characters_are_spelled_as_escapes() {
+    let host = "labels.example.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let route = DestinationPattern::parse(&format!("{host}:{port}/@cards/")).unwrap();
+    let (store, phantom) = opaque_store_for(route.clone(), "sample-label");
+    let handle = start_gateway(
+        host,
+        &upstream,
+        CapabilitySet::new(vec![CredentialCapability::new(route, store)]),
+        FixedPolicy::allowing(&[host]),
+    );
+    for path in ["/@cards/v1:0", "/%40cards/v1%3A0"] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        let placeholder = format!("Bearer {phantom}");
+        client.send_request("GET", path, &[("Authorization", &placeholder)], b"");
+        assert_eq!(client.read_status(), 200, "{path}");
+
+        let seen = upstream.last_request();
+        assert!(
+            seen.raw.starts_with(&format!("GET {path} ")),
+            "{}",
+            seen.raw
+        );
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer sample-label"),
+            "{path}"
+        );
+    }
+}
+
 /// A re-route with no path prefix forwards a double-encoded separator, because no join exists.
 #[test]
 fn a_backend_reroute_without_a_prefix_forwards_a_double_encoded_separator() {
@@ -1220,7 +1334,7 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
 }
 
 /// A signing credential signs after the header credentials of its destination are attached, so the
-/// signature covers the real header value the upstream receives.
+/// signature covers the real header value and the path spelling the upstream receives.
 #[test]
 fn a_signing_credential_signs_after_header_credentials_are_attached() {
     let _env = harness::AwsEnvGuard::set(
@@ -1228,13 +1342,15 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
         None,
     );
-    let host = "execute-api.us-west-2.amazonaws.com";
+    // S3 signs the path as it is sent, where other services escape it again
+    let host = "s3.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start(host);
     let port = upstream.port();
+    let route = DestinationPattern::parse(&format!("{host}:{port}/@orders/")).unwrap();
 
     let opened = Vault::open(
         VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
-            pat(host, port),
+            route.clone(),
             env_locator("xk_REALKEY"),
             InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
         )),
@@ -1251,20 +1367,25 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "sign")
-                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+                .route(RouteSpec::signed_aws(route.clone(), aws_auth)),
         )
         .unwrap()
         .into_vault(),
     );
     // The signer is registered first, so the order of the set does not decide the order of edits.
     let controls = CapabilitySet::new(vec![
-        CredentialCapability::new(pat(host, port), signer),
-        CredentialCapability::new(pat(host, port), header_store),
+        CredentialCapability::new(route.clone(), signer),
+        CredentialCapability::new(route, header_store),
     ]);
     let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
 
     let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
-    client.send_request("POST", "/prod/orders", &[("x-api-key", &phantom)], b"{}");
+    client.send_request(
+        "POST",
+        "/%40orders/v1%3A0",
+        &[("x-api-key", &phantom)],
+        b"{}",
+    );
     assert_eq!(client.read_status(), 200);
 
     let seen = upstream.last_request();
@@ -1300,6 +1421,274 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
         ),
         "the signature is over the real header value"
     );
+}
+
+/// The fixed credential the whole-response tests bind.
+const WHOLE_VALUE: &str = "fake-whole-value-0001";
+
+/// An upstream reply that returns [`WHOLE_VALUE`] in its body.
+const WHOLE_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// What the workload receives for [`WHOLE_ECHO_RESPONSE`] once the copy is replaced.
+const WHOLE_ECHO_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// An upstream reply that is the first 19 bytes of a 39-byte body, marked in each usual way.
+const PARTIAL_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`PARTIAL_RESPONSE`] as the gateway delivers it untouched: `Connection: close` first.
+const PARTIAL_RESPONSE_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`PARTIAL_RESPONSE`] as the gateway delivers it on a signed route, whose body it scans.
+const PARTIAL_RESPONSE_DELIVERED_SCANNED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes 0-18/39\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by its status alone.
+const PARTIAL_BY_STATUS: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by `Content-Range` alone.
+const PARTIAL_BY_CONTENT_RANGE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by its `multipart/byteranges` media type alone.
+const PARTIAL_BY_MEDIA_TYPE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: Multipart/Byteranges; boundary=part\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply whose `Content-Range` names bytes in another letter case, with `=` after it.
+const PARTIAL_BY_CONTENT_RANGE_OTHER_CASE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Range: BYTES=0-18/39\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply that says so by status, with an empty `Content-Range`.
+const PARTIAL_BY_STATUS_EMPTY_CONTENT_RANGE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: \r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A whole listing of rows, `200` with a `Content-Range` that has no unit, as a server that
+/// pages by rows sends on every read. The body returns [`WHOLE_VALUE`].
+const ROWS_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRange-Unit: items\r\nContent-Range: 0-14/*\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`ROWS_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const ROWS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nRange-Unit: items\r\nContent-Range: 0-14/*\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// A page of rows with a known total: `206` with a `Content-Range` that has no unit.
+const ROWS_PAGE_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Range: 0-24/3573458\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`ROWS_PAGE_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const ROWS_PAGE_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Range: 0-24/3573458\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// A page of rows whose `Content-Range` unit is the name of the listing.
+const NAMED_ROWS_RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// [`NAMED_ROWS_RESPONSE`] as the gateway delivers it, with the copy replaced.
+const NAMED_ROWS_DELIVERED: &str = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\ntransfer-encoding: chunked\r\n\r\n{\"echo\":\"Bearer [REDACTED]\"}";
+
+/// [`PARTIAL_BY_CONTENT_RANGE`] with a `Connection` field that names `Content-Range`.
+const PARTIAL_BY_NAMED_CONTENT_RANGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Range: bytes 0-18/39\r\nContent-Length: 19\r\nConnection: close, Content-Range\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// A partial reply marked by its media type alone, with a second `Connection` field that names
+/// `Content-Type`.
+const PARTIAL_BY_NAMED_MEDIA_TYPE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/byteranges; boundary=part\r\nContent-Length: 19\r\nConnection: close\r\nConnection: CONTENT-TYPE\r\n\r\n{\"echo\":\"Bearer fak";
+
+/// [`NAMED_ROWS_RESPONSE`] with a `Connection` field that names `Content-Range`. The gateway
+/// delivers it as [`NAMED_ROWS_DELIVERED`].
+const NAMED_ROWS_RESPONSE_NAMED_BY_CONNECTION: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Range: posts 0-24/319\r\nContent-Length: 39\r\nConnection: close, Content-Range\r\n\r\n{\"echo\":\"Bearer fake-whole-value-0001\"}";
+
+/// What the workload receives when the gateway refuses a partial reply.
+const PARTIAL_REPLY_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
+
+/// The request fields that ask for part of a response.
+const RANGE_FIELDS: [&str; 4] = ["range", "if-range", "request-range", "x-ms-range"];
+
+/// A signed route keeps each of the workload's range fields and signs it, and the partial reply
+/// to it is delivered, so an S3-style ranged read still gets its part.
+#[test]
+fn aws_sigv4_keeps_and_signs_each_range_field() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    for (name, value) in [
+        ("Range", "bytes=0-18"),
+        ("If-Range", "\"v1\""),
+        ("Request-Range", "bytes=0-18"),
+        ("x-ms-range", "bytes=0-18"),
+    ] {
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/bucket/key", &[(name, value)], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        let field = name.to_ascii_lowercase();
+        assert_eq!(seen.header(&field).as_deref(), Some(value), "{name}");
+        let authz = seen.header("authorization").expect("a signed request");
+        let signed_headers = authz
+            .split("SignedHeaders=")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .expect("signed headers");
+        assert!(
+            signed_headers.split(';').any(|signed| signed == field),
+            "{name}: {signed_headers}"
+        );
+        assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED, "{name}");
+    }
+}
+
+/// On a route with a header credential and a signer, the range fields are removed before signing,
+/// so the upstream gets none and the signature neither names nor needs one.
+#[test]
+fn a_header_credential_beside_a_signer_drops_range_before_signing() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("fake-api-key-0001"),
+            InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let header_store = Arc::new(opened.into_vault());
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(pat(host, port), header_store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/prod/orders",
+        &[
+            ("x-api-key", &phantom),
+            ("Range", "bytes=0-9"),
+            ("If-Range", "\"v1\""),
+            ("Request-Range", "bytes=0-9"),
+            ("x-ms-range", "bytes=0-9"),
+        ],
+        b"",
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request();
+    for field in RANGE_FIELDS {
+        assert_eq!(seen.header(field), None, "{field}");
+    }
+    assert_eq!(
+        seen.header("x-api-key").as_deref(),
+        Some("fake-api-key-0001")
+    );
+    let authz = seen.header("authorization").expect("a signed request");
+    let credential = authz
+        .split("Credential=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap();
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .unwrap();
+    assert!(
+        !signed_headers
+            .split(';')
+            .any(|name| RANGE_FIELDS.contains(&name)),
+        "{signed_headers}"
+    );
+    let signature = authz.rsplit("Signature=").next().unwrap();
+    assert_eq!(
+        signature,
+        recompute_sigv4(
+            &seen,
+            "fake-signing-key-0001",
+            credential,
+            signed_headers,
+            b""
+        )
+    );
+}
+
+/// On a route with a header credential and a signer, a partial reply is refused, as it is with
+/// the header credential alone.
+#[test]
+fn a_partial_reply_to_a_header_credential_beside_a_signer_is_refused() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("fake-api-key-0001"),
+            InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let header_store = Arc::new(opened.into_vault());
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(pat(host, port), header_store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/prod/orders",
+        &[
+            ("x-api-key", &phantom),
+            ("Range", "bytes=0-9"),
+            ("If-Range", "\"v1\""),
+            ("Request-Range", "bytes=0-9"),
+            ("x-ms-range", "bytes=0-9"),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+    let seen = upstream.last_request();
+    for field in RANGE_FIELDS {
+        assert_eq!(seen.header(field), None, "{field}");
+    }
+    assert_eq!(response, PARTIAL_REPLY_REFUSAL);
 }
 
 /// The trace and agent headers get to the upstream with no change, and the signature does not
@@ -1677,6 +2066,632 @@ fn a_gzip_echo_of_the_real_secret_is_refused_not_delivered() {
     );
 }
 
+/// A request on a credential route reaches the server without each field that asks for part of
+/// the response, sent alone and in any letter case, and the workload gets the whole response.
+#[test]
+fn each_range_field_is_removed_from_a_request_on_a_credential_route() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, WHOLE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    for name in [
+        "Range",
+        "range",
+        "RANGE",
+        "If-Range",
+        "if-range",
+        "Request-Range",
+        "REQUEST-RANGE",
+        "x-ms-range",
+        "X-Ms-Range",
+    ] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[
+                ("Authorization", &format!("Bearer {phantom}")),
+                (name, "bytes=0-18"),
+            ],
+            b"",
+        );
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        for field in RANGE_FIELDS {
+            assert_eq!(seen.header(field), None, "{name}: {field}");
+        }
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer fake-whole-value-0001"),
+            "{name}"
+        );
+        assert_eq!(response, WHOLE_ECHO_DELIVERED, "{name}");
+    }
+}
+
+/// A `HEAD` on a credential route reaches the server without each field that asks for part of
+/// the response, as a `GET` does.
+#[test]
+fn each_range_field_is_removed_from_a_head_on_a_credential_route() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "HEAD",
+        "/v1/echo",
+        &[
+            ("Authorization", &format!("Bearer {phantom}")),
+            ("Range", "bytes=0-18"),
+            ("If-Range", "\"v1\""),
+            ("Request-Range", "bytes=0-18"),
+            ("x-ms-range", "bytes=0-18"),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert!(seen.raw.starts_with("HEAD /v1/echo "), "{:?}", seen.raw);
+    for field in RANGE_FIELDS {
+        assert_eq!(seen.header(field), None, "{field}");
+    }
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-whole-value-0001")
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
+}
+
+/// A write on a credential route keeps its range fields, which say where its bytes go: a `PUT`
+/// with `x-ms-range`, a `PUT` with `Range`, and a `POST` and a `PATCH` with all four reach the
+/// server with them, and the workload gets the whole response.
+#[test]
+fn a_write_on_a_credential_route_keeps_its_range_fields() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, WHOLE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let all: &[(&str, &str)] = &[
+        ("Range", "bytes=0-1"),
+        ("If-Range", "\"v1\""),
+        ("Request-Range", "bytes=0-1"),
+        ("x-ms-range", "bytes=0-1"),
+    ];
+    for (method, fields) in [
+        ("PUT", &[("x-ms-range", "bytes=0-1")][..]),
+        ("PUT", &[("Range", "bytes=0-1")]),
+        ("POST", all),
+        ("PATCH", all),
+    ] {
+        let authorization = format!("Bearer {phantom}");
+        let mut headers = vec![("Authorization", authorization.as_str())];
+        headers.extend_from_slice(fields);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(method, "/v1/blob?comp=range", &headers, b"ok");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert!(seen.raw.starts_with(method), "{:?}", seen.raw);
+        for field in RANGE_FIELDS {
+            let sent = fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(field))
+                .map(|(_, value)| (*value).to_string());
+            assert_eq!(seen.header(field), sent, "{method} {fields:?}: {field}");
+        }
+        assert_eq!(
+            seen.header("authorization").as_deref(),
+            Some("Bearer fake-whole-value-0001"),
+            "{method}"
+        );
+        assert_eq!(response, WHOLE_ECHO_DELIVERED, "{method} {fields:?}");
+    }
+}
+
+/// A partial reply to a write on a credential route is refused, with or without a range field
+/// on the request. The write itself reached the server with its fields.
+#[test]
+fn a_partial_reply_to_a_write_on_a_credential_route_is_refused() {
+    let host = "api.echo.test";
+    for (marked, reply) in [
+        ("status", PARTIAL_BY_STATUS),
+        ("content-range", PARTIAL_BY_CONTENT_RANGE),
+        ("media type", PARTIAL_BY_MEDIA_TYPE),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for (method, range) in [
+            ("PUT", Some("x-ms-range")),
+            ("PUT", Some("Range")),
+            ("POST", None),
+        ] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if let Some(name) = range {
+                headers.push((name, "bytes=0-1"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request(method, "/v1/blob?comp=range", &headers, b"ok");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            assert!(seen.raw.starts_with(method), "{:?}", seen.raw);
+            if let Some(name) = range {
+                assert_eq!(
+                    seen.header(name).as_deref(),
+                    Some("bytes=0-1"),
+                    "{marked}: {method} {name}"
+                );
+            }
+            assert_eq!(
+                response, PARTIAL_REPLY_REFUSAL,
+                "{marked}: {method} {range:?}"
+            );
+        }
+    }
+}
+
+/// A partial reply on a credential route is refused, whichever way it is marked and whether or
+/// not the request carried a range field. The request itself reached the server without one.
+#[test]
+fn a_partial_reply_on_a_credential_route_is_refused() {
+    let host = "api.echo.test";
+    for (marked, reply) in [
+        ("status", PARTIAL_BY_STATUS),
+        ("content-range", PARTIAL_BY_CONTENT_RANGE),
+        (
+            "content-range in another case",
+            PARTIAL_BY_CONTENT_RANGE_OTHER_CASE,
+        ),
+        (
+            "status and an empty content-range",
+            PARTIAL_BY_STATUS_EMPTY_CONTENT_RANGE,
+        ),
+        ("media type", PARTIAL_BY_MEDIA_TYPE),
+        ("status and content-range", PARTIAL_RESPONSE),
+        (
+            "content-range that Connection names",
+            PARTIAL_BY_NAMED_CONTENT_RANGE,
+        ),
+        (
+            "media type that Connection names",
+            PARTIAL_BY_NAMED_MEDIA_TYPE,
+        ),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for with_range in [true, false] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if with_range {
+                headers.push(("Range", "bytes=0-18"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request("GET", "/v1/echo", &headers, b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            for field in RANGE_FIELDS {
+                assert_eq!(seen.header(field), None, "{marked}: {field}");
+            }
+            assert_eq!(
+                response, PARTIAL_REPLY_REFUSAL,
+                "{marked}, with a range field: {with_range}"
+            );
+        }
+    }
+}
+
+/// A reply whose `Content-Range` counts rows, with no unit or with a unit other than bytes, is a
+/// whole body: it is delivered on a credential route, scanned as one, with status `200` or
+/// `206`. A `Range` on the request is still removed, and `Range-Unit` stays.
+#[test]
+fn a_reply_whose_range_counts_rows_is_delivered_on_a_credential_route() {
+    let host = "api.echo.test";
+    for (reply, delivered) in [
+        (ROWS_RESPONSE, ROWS_DELIVERED),
+        (ROWS_PAGE_RESPONSE, ROWS_PAGE_DELIVERED),
+        (NAMED_ROWS_RESPONSE, NAMED_ROWS_DELIVERED),
+        (
+            NAMED_ROWS_RESPONSE_NAMED_BY_CONNECTION,
+            NAMED_ROWS_DELIVERED,
+        ),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, WHOLE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for with_range in [true, false] {
+            let authorization = format!("Bearer {phantom}");
+            let mut headers = vec![("Authorization", authorization.as_str())];
+            if with_range {
+                headers.push(("Range-Unit", "items"));
+                headers.push(("Range", "0-24"));
+            }
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request("GET", "/rows?limit=25", &headers, b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            for field in RANGE_FIELDS {
+                assert_eq!(seen.header(field), None, "{field}");
+            }
+            assert_eq!(
+                seen.header("range-unit").as_deref(),
+                with_range.then_some("items")
+            );
+            assert_eq!(response, delivered, "with a range field: {with_range}");
+        }
+    }
+}
+
+/// The response check a library caller runs without the gateway refuses a partial reply on a
+/// credential route, and passes one on a signed route.
+#[test]
+fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route() {
+    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let partial = || InterceptedResponse::http(206, HeaderMap::new(), b"part".to_vec());
+
+    let host = "api.echo.test";
+    let (store, _phantom) = opaque_store(host, 443, WHOLE_VALUE);
+    let set = CapabilitySet::new(vec![CredentialCapability::new(pat(host, 443), store)]);
+    let mut reply = partial();
+    assert_eq!(
+        set.apply_to_response(&mut reply, &Target::new(host, 443))
+            .unwrap_err(),
+        "credential denied: the response to a request on a credential route is partial \
+         (status 206 with no Content-Range field); it is refused rather than delivered in part"
+    );
+
+    let signed_host = "s3.us-west-2.amazonaws.com";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(signed_host, 443), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let set = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(signed_host, 443),
+        signer,
+    )]);
+    let mut reply = partial();
+    set.apply_to_response(&mut reply, &Target::new(signed_host, 443))
+        .unwrap();
+    assert_eq!(reply.body, b"part");
+}
+
+/// The library response check on a host and port that a signed route and a header route share:
+/// a partial reply to a request that only the signer matches is delivered, and one on the header
+/// route or on a path no route matches is refused.
+#[test]
+fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_route_names() {
+    use egress_gateway::{HeaderMap, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signed = DestinationPattern::parse(&format!("{host}:443/@bucket/")).unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(signed.clone(), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{host}:443/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let set = CapabilitySet::new(vec![
+        CredentialCapability::new(signed, signer),
+        CredentialCapability::new(other, store),
+    ]);
+
+    for (path, delivered) in [
+        ("/@bucket/key", true),
+        ("/%40bucket/key", true),
+        ("/v1/items", false),
+        ("/other", false),
+    ] {
+        let mut target = Target::new(host, 443);
+        target.path = path.to_string();
+        let mut reply = InterceptedResponse::http(206, HeaderMap::new(), b"part".to_vec());
+        let checked = set.apply_to_response(&mut reply, &target);
+        if delivered {
+            assert_eq!(checked, Ok(()), "{path}");
+            assert_eq!(reply.body, b"part", "{path}");
+        } else {
+            assert_eq!(
+                checked,
+                Err(
+                    "credential denied: the response to a request on a credential route is \
+                     partial (status 206 with no Content-Range field); it is refused rather than \
+                     delivered in part"
+                        .to_string()
+                ),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// A gateway that re-routes `original` to the upstream at `backend_host`, with `controls`.
+fn start_rerouted(
+    original: &str,
+    backend_host: &str,
+    upstream: &TlsUpstream,
+    controls: CapabilitySet,
+) -> egress_gateway::MitmHandle {
+    let port = upstream.port();
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap()
+}
+
+/// A re-routed request that gets the backend's token leaves without its range fields, and a
+/// partial reply from the backend is refused.
+#[test]
+fn a_rerouted_request_with_a_backend_token_loses_its_range_fields() {
+    let backend_host = "gw.example.test";
+    let original = "api.files.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        backend_store(original, port, "fake-backend-token-0001"),
+    )]);
+    let handle = start_rerouted(original, backend_host, &upstream, controls);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/file", &[("Range", "bytes=0-18")], b"");
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None);
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-backend-token-0001")
+    );
+    assert_eq!(response, PARTIAL_REPLY_REFUSAL);
+}
+
+/// A re-routed request that only the backend's `aws://` auth signs keeps its range field, which
+/// is signed, and its partial reply is delivered.
+#[test]
+fn a_rerouted_request_that_only_a_backend_signer_edits_keeps_its_range_fields() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let original = "api.files.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let handle = start_rerouted(original, backend_host, &upstream, controls);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/file", &[("Range", "bytes=0-18")], b"");
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range").as_deref(), Some("bytes=0-18"));
+    let authz = seen.header("authorization").expect("a signed request");
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("signed headers");
+    assert!(
+        signed_headers.split(';').any(|name| name == "range"),
+        "{signed_headers}"
+    );
+    assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED);
+}
+
+/// A re-routed `GET` that only the backend's `aws://` auth signs loses its range fields before
+/// that signature, and its partial reply is refused, when another route's credential is scanned
+/// on the host and port the workload named.
+#[test]
+fn a_rerouted_request_on_a_host_another_route_names_loses_its_range_fields() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let original = "api.files.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{original}:{port}/v1/")).unwrap();
+    let (other_store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(original, port), store),
+        CredentialCapability::new(other, other_store),
+    ]);
+    let handle = start_rerouted(original, backend_host, &upstream, controls);
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/file", &[("Range", "bytes=0-18")], b"");
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None);
+    let authz = seen.header("authorization").expect("a signed request");
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("signed headers");
+    assert!(
+        !signed_headers.split(';').any(|name| name == "range"),
+        "{signed_headers}"
+    );
+    assert_eq!(response, PARTIAL_REPLY_REFUSAL);
+}
+
+/// A request no route matches keeps its range fields, and its partial reply is delivered as the
+/// server sent it.
+#[test]
+fn a_request_no_route_matches_keeps_its_range_fields_and_its_partial_reply() {
+    let host = "files.unbound.test";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let (store, _phantom) = opaque_store("api.echo.test", port, WHOLE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat("api.echo.test", port),
+        store,
+    )]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/file",
+        &[("Range", "bytes=0-18"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range").as_deref(), Some("bytes=0-18"));
+    assert_eq!(seen.header("if-range").as_deref(), Some("\"v1\""));
+    assert_eq!(response, PARTIAL_RESPONSE_DELIVERED);
+}
+
+#[test]
+fn a_gzip_echo_is_refused_when_connection_names_its_content_encoding() {
+    let sized = format!("Content-Length: {}\r\n", GZIP_ECHO_BODY.len());
+    let chunked = "Transfer-Encoding: chunked\r\n";
+    for (framing, connection) in [
+        (sized.as_str(), "Connection: close, Content-Encoding\r\n"),
+        (sized.as_str(), "Connection: Content-Encoding\r\n"),
+        (
+            sized.as_str(),
+            "Connection: close\r\nConnection: CONTENT-ENCODING\r\n",
+        ),
+        (chunked, "Connection: close, Content-Encoding\r\n"),
+    ] {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\
+             {framing}{connection}\r\n"
+        )
+        .into_bytes();
+        if framing == chunked {
+            reply.extend_from_slice(format!("{:x}\r\n", GZIP_ECHO_BODY.len()).as_bytes());
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+            reply.extend_from_slice(b"\r\n0\r\n\r\n");
+        } else {
+            reply.extend_from_slice(GZIP_ECHO_BODY);
+        }
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(host, Box::leak(reply.into_boxed_slice()));
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-token-value");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+
+        assert_eq!(
+            client.read_response(),
+            "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\n\
+             content-length: 34\r\n\r\nresponse blocked by egress control",
+            "{framing:?} {connection:?}: only the refusal may reach the workload"
+        );
+    }
+}
+
 #[test]
 fn a_plain_echo_of_the_real_secret_is_redacted() {
     let host = "api.echo.test";
@@ -1699,6 +2714,1545 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     assert!(
         !response.contains("sk_live_REALSECRET") && response.contains("[REDACTED]"),
         "the echoed secret must be redacted: {response:?}"
+    );
+}
+
+/// The fixed credential the host-and-port scrub tests bind.
+const ROUTE_VALUE: &str = "fake-route-value-0001";
+
+/// An upstream reply that returns [`ROUTE_VALUE`] in a header and in its body.
+const ROUTE_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
+
+/// What the workload receives for [`ROUTE_ECHO_RESPONSE`] once each copy is replaced, with the
+/// chunked body joined.
+const ROUTE_ECHO_SCRUBBED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer [REDACTED]\r\ntransfer-encoding: chunked\r\n\r\n{\"last\":\"Bearer [REDACTED]\"}";
+
+/// What the workload receives when the gateway refuses a response.
+const RESPONSE_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\nx-strands-box-egress: refused\r\ncontent-length: 34\r\n\r\nresponse blocked by egress control";
+
+/// `reply` with its chunked body joined, as [`WorkloadClient::read_response`] returns one.
+fn with_chunks_joined(reply: &str) -> String {
+    let (head, mut rest) = reply.split_once("\r\n\r\n").expect("a complete head");
+    let mut body = String::new();
+    loop {
+        let (size, after) = rest.split_once("\r\n").expect("a chunk size line");
+        let size = usize::from_str_radix(size, 16).expect("a hex chunk size");
+        if size == 0 {
+            break;
+        }
+        body.push_str(&after[..size]);
+        rest = &after[size + 2..];
+    }
+    format!("{head}\r\n\r\n{body}")
+}
+
+/// A request on another path of a host and port a route binds attaches nothing, asks for an
+/// unencoded response, and gets its response with each copy of the route's credential replaced.
+/// A request to another port of that host keeps its own `Accept-Encoding` and its response.
+#[test]
+fn an_echo_on_another_path_of_a_bound_host_is_redacted_and_one_on_another_port_is_not() {
+    let host = "api.echo.test";
+    // Another path of the bound port, then another port of the bound host.
+    for (other_port, path) in [(false, "/last"), (true, "/v1/echo")] {
+        let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", path, &[("Accept-Encoding", "gzip")], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert_eq!(seen.header("authorization"), None, "{path}");
+        if other_port {
+            assert_eq!(seen.header("accept-encoding").as_deref(), Some("gzip"));
+            assert_eq!(
+                response.as_bytes(),
+                ROUTE_ECHO_RESPONSE_AS_DELIVERED,
+                "{path}"
+            );
+        } else {
+            assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+            assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{path}");
+        }
+    }
+}
+
+/// [`ROUTE_ECHO_RESPONSE`] as the gateway delivers it untouched: the same fields and body, with
+/// `Connection: close` first.
+const ROUTE_ECHO_RESPONSE_AS_DELIVERED: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer fake-route-value-0001\r\nContent-Length: 39\r\n\r\n{\"last\":\"Bearer fake-route-value-0001\"}";
+
+/// Under a wildcard route, a request to a sibling host on a path the route does not bind attaches
+/// nothing, asks for an unencoded response, and gets each copy of the route's credential replaced.
+/// The host the wildcard is written under keeps its response and its own `Accept-Encoding`.
+#[test]
+fn an_echo_from_a_wildcard_sibling_is_redacted_and_one_from_the_wildcards_own_host_is_not() {
+    for (host, scanned) in [("sibling.wild.test", true), ("wild.test", false)] {
+        let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
+        let port = upstream.port();
+        let pattern = DestinationPattern::parse(&format!("*.wild.test:{port}/v1/")).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        assert_eq!(seen.header("authorization"), None, "{host}");
+        assert_eq!(
+            seen.header("accept-encoding").as_deref(),
+            Some(if scanned { "identity" } else { "gzip" }),
+            "{host}"
+        );
+        if scanned {
+            assert_eq!(response, ROUTE_ECHO_SCRUBBED, "{host}");
+        } else {
+            assert_eq!(
+                response.as_bytes(),
+                ROUTE_ECHO_RESPONSE_AS_DELIVERED,
+                "{host}"
+            );
+        }
+    }
+}
+
+/// A host no route names keeps its response and its own `Accept-Encoding`, byte for byte.
+#[test]
+fn an_echo_from_a_host_no_route_names_is_delivered_unchanged() {
+    let host = "api.unbound.test";
+    let upstream = TlsUpstream::start_with_response(host, ROUTE_ECHO_RESPONSE);
+    let port = upstream.port();
+    let pattern = DestinationPattern::parse(&format!("api.echo.test:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.last_request().header("accept-encoding").as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(response.as_bytes(), ROUTE_ECHO_RESPONSE_AS_DELIVERED);
+}
+
+/// A plain `http://` request to another path of a host and port a route binds goes through the
+/// same response path: it asks for an unencoded response, and each copy of the credential is
+/// replaced.
+#[test]
+fn a_plain_http_echo_on_another_path_of_a_bound_host_is_redacted() {
+    let host = "api.plain-echo.test";
+    let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
+    let port = origin.port;
+    // The route binds `/v1/` on the origin's port, so `/last` is another path of that port.
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!(
+            "GET http://{host}:{port}/last HTTP/1.1\r\nHost: {host}:{port}\r\n\
+             Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        ),
+    );
+
+    let requests = origin.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let sent = requests[0].to_ascii_lowercase();
+    assert!(sent.contains("\r\naccept-encoding: identity\r\n"), "{sent}");
+    assert!(!sent.contains("accept-encoding: gzip"), "{sent}");
+    assert_eq!(with_chunks_joined(&reply), ROUTE_ECHO_SCRUBBED);
+}
+
+/// What an HTTP/1.0 workload receives for [`ROUTE_ECHO_RESPONSE`] once each copy is replaced: no
+/// `Content-Length` and no chunk framing, with the body ended by the close of the connection.
+const ROUTE_ECHO_SCRUBBED_HTTP_1_0: &str = "HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nX-Last-Authorization: Bearer [REDACTED]\r\n\r\n{\"last\":\"Bearer [REDACTED]\"}";
+
+/// The same plain `http://` request sent as HTTP/1.0 gets the replaced body with no chunk framing.
+#[test]
+fn a_plain_http_1_0_echo_on_another_path_of_a_bound_host_ends_with_the_connection() {
+    let host = "api.plain-echo-1-0.test";
+    let origin = PlainOrigin::start_with_response(ROUTE_ECHO_RESPONSE);
+    let port = origin.port;
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!("GET http://{host}:{port}/last HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"),
+    );
+
+    assert_eq!(origin.requests().len(), 1);
+    assert_eq!(reply, ROUTE_ECHO_SCRUBBED_HTTP_1_0);
+}
+
+/// An encoded reply on another path of a bound host and port is refused, as on the bound route.
+#[test]
+fn a_gzip_echo_on_another_path_of_a_bound_host_is_refused() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, GZIP_ECHO_RESPONSE);
+    let port = upstream.port();
+    let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/last", &[], b"");
+    let response = client.read_response();
+
+    assert_eq!(response, RESPONSE_REFUSAL);
+}
+
+// ============================================================================================
+// `Set-Cookie` on a credential route
+// ============================================================================================
+
+/// An upstream reply that sets a new session cookie.
+const NEW_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=session-new-4567; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// An upstream reply whose `Set-Cookie` echoes the injected session secret.
+const ECHO_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=session-old-0123; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// An upstream reply with two `Set-Cookie` headers that both echo the injected session secret.
+const TWO_ECHO_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=session-old-0123; Path=/\r\nSet-Cookie: session=session-old-0123; Path=/v1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Answer one `GET target` on an opaque route that places `secret` by `inject` with `response`,
+/// where `{}` in `target` or in the value of `header` stands for the route's phantom, and return
+/// what the upstream saw and the response the workload read.
+fn set_cookie_exchange(
+    inject: InjectMode,
+    check: PhantomCheck,
+    secret: &str,
+    target: &str,
+    header: Option<(&str, &str)>,
+    response: &'static [u8],
+) -> (SeenRequest, String) {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, response);
+    let port = upstream.port();
+    let route = RouteSpec::opaque(pat(host, port), env_locator(secret), inject);
+    let config = VaultConfig::new(Backend::local(), "tenant");
+    let opened = Vault::open(config.route(route.phantom_check(check))).unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = Arc::new(opened.into_vault());
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let header = header.map(|(name, value)| (name, value.replace("{}", &phantom)));
+    let headers: Vec<(&str, &str)> = header
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    client.send_request("GET", &target.replace("{}", &phantom), &headers, b"");
+    let response = client.read_response();
+
+    (upstream.last_request(), response)
+}
+
+#[test]
+fn a_cookie_route_removes_a_new_set_cookie_session_value_from_the_response() {
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        NEW_SET_COOKIE_RESPONSE,
+    );
+
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    assert!(!response.contains("session-new-4567"), "{response:?}");
+    // The body is unchanged.
+    assert!(response.ends_with("ok"), "{response:?}");
+}
+
+#[test]
+fn a_cookie_route_removes_a_set_cookie_echo_of_the_injected_secret() {
+    let (_, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        ECHO_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    assert!(!response.contains("session-old-0123"), "{response:?}");
+    assert!(!response.contains("[REDACTED]"), "{response:?}");
+}
+
+#[test]
+fn a_cookie_route_removes_two_set_cookie_echoes_and_does_not_refuse_the_response() {
+    let (_, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        TWO_ECHO_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    assert!(!response.contains("session-old-0123"), "{response:?}");
+    assert!(response.ends_with("ok"), "{response:?}");
+}
+
+#[test]
+fn a_new_set_cookie_session_value_reaches_the_workload_on_basic_auth_and_query_param_routes() {
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::query_param("key").unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x?key={}",
+        None,
+        NEW_SET_COOKIE_RESPONSE,
+    );
+    assert!(seen.raw.contains("key=session-old-0123"));
+    // The route does not take over the `Cookie` header, so `Set-Cookie` still reaches the workload.
+    let set_cookie = harness::header_value(&response, "set-cookie");
+    assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+
+    // The route is advisory, so the workload sends no `Basic` placeholder and this needs no base64 helper.
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::basic_auth(),
+        PhantomCheck::Advisory,
+        "fake-user:fake-pass-0123",
+        "/v1/x",
+        None,
+        NEW_SET_COOKIE_RESPONSE,
+    );
+    let sent = seen.header("authorization").unwrap_or_default();
+    assert!(sent.starts_with("Basic "));
+    let set_cookie = harness::header_value(&response, "set-cookie");
+    assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+}
+
+#[test]
+fn set_cookie_reaches_the_workload_unchanged_with_no_credential_route() {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let controls = CapabilitySet::default();
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1/x", &[], b"");
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    let set_cookie = harness::header_value(&response, "set-cookie");
+    assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+}
+
+/// An upstream reply with three `Set-Cookie` headers: a new session value, the injected session secret, then an unrelated cookie.
+const ONE_ECHO_OF_THREE_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=session-new-4567; Path=/\r\nSet-Cookie: session=session-old-0123; Path=/\r\nSet-Cookie: theme=dark\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+#[test]
+fn a_cookie_route_removes_all_three_set_cookie_headers() {
+    let (_, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        ONE_ECHO_OF_THREE_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    let set_cookies: Vec<&str> = response
+        .split("\r\n")
+        .filter(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .collect();
+    assert!(set_cookies.is_empty(), "{set_cookies:?}");
+    assert!(response.ends_with("ok"), "{response:?}");
+}
+
+/// An upstream redirect that sets a new session cookie.
+const REDIRECT_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 302 Found\r\nLocation: /v1/next\r\nSet-Cookie: session=session-new-4567; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[test]
+fn a_cookie_route_removes_set_cookie_from_a_302_and_keeps_location() {
+    let (_, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        REDIRECT_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 302"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    let location = harness::header_value(&response, "location");
+    assert_eq!(location, Some("/v1/next"));
+}
+
+#[test]
+fn a_cookie_route_is_matched_without_regard_to_the_case_of_its_header_name() {
+    for name in ["cookie", "COOKIE"] {
+        let (seen, response) = set_cookie_exchange(
+            InjectMode::header("session={}", Some(name.to_string())).unwrap(),
+            PhantomCheck::Strict,
+            "session-old-0123",
+            "/v1/x",
+            Some(("Cookie", "session={}")),
+            NEW_SET_COOKIE_RESPONSE,
+        );
+
+        let sent = seen.header("cookie");
+        assert_eq!(sent.as_deref(), Some("session=session-old-0123"), "{name}");
+        let set_cookie = harness::header_value(&response, "set-cookie");
+        assert_eq!(set_cookie, None, "{name}");
+    }
+}
+
+#[test]
+fn an_advisory_cookie_route_removes_set_cookie_when_the_request_carries_no_cookie() {
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Advisory,
+        "session-old-0123",
+        "/v1/x",
+        None,
+        NEW_SET_COOKIE_RESPONSE,
+    );
+
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_cookie_route_matched_second_of_two_still_removes_set_cookie() {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let other = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant").route(RouteSpec::opaque(
+            pat("other.test", port),
+            env_locator("other-secret-0123"),
+            InjectMode::header("Bearer {}", None).unwrap(),
+        )),
+    )
+    .unwrap();
+    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+        RouteSpec::opaque(
+            pat(host, port),
+            env_locator("session-old-0123"),
+            InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        ),
+    ))
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    // The first capability matches and attaches nothing, so the `Cookie` route's flag must survive
+    // being captured second.
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(
+            DestinationPattern::parse(&format!("{host}:{port}/v1")).unwrap(),
+            Arc::new(other.into_vault()),
+        ),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let cookie = format!("session={phantom}");
+    client.send_request("GET", "/v1/x", &[("Cookie", &cookie)], b"");
+    let response = client.read_response();
+
+    let sent = upstream.last_request().header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_new_set_cookie_session_value_reaches_the_workload_on_other_header_routes() {
+    let routes = [
+        (
+            InjectMode::header("Bearer {}", None),
+            ("Authorization", "Bearer {}"),
+        ),
+        (
+            InjectMode::header("{}", Some("X-Api-Key".to_string())),
+            ("X-Api-Key", "{}"),
+        ),
+    ];
+    for (inject, header) in routes {
+        let (_, response) = set_cookie_exchange(
+            inject.unwrap(),
+            PhantomCheck::Strict,
+            "session-old-0123",
+            "/v1/x",
+            Some(header),
+            NEW_SET_COOKIE_RESPONSE,
+        );
+
+        let set_cookie = harness::header_value(&response, "set-cookie");
+        assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+    }
+}
+
+#[test]
+fn a_backend_credential_in_the_cookie_header_removes_set_cookie_from_the_response() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant")
+            .route(RouteSpec::strip_phantom(
+                pat(original, port),
+                InjectMode::header("Bearer {}", None).unwrap(),
+            ))
+            .route(RouteSpec::box_owned(
+                pat(original, port),
+                env_locator("gw-session-0123"),
+                InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+            )),
+    )
+    .unwrap();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        Arc::new(opened.into_vault()),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request(
+        "GET",
+        "/zen",
+        &[
+            ("Authorization", "Bearer strands_box_workloadphantom"),
+            ("Cookie", "mine=1"),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=gw-session-0123"));
+    assert!(!seen.raw.contains("mine=1"), "{:?}", seen.raw);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_rerouted_cookie_route_strips_the_workloads_cookie_and_removes_set_cookie() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant")
+            .route(RouteSpec::strip_phantom(
+                pat(original, port),
+                InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+            ))
+            .route(RouteSpec::box_owned(
+                pat(original, port),
+                env_locator("gw-token-0123"),
+                InjectMode::header("Bearer {}", None).unwrap(),
+            )),
+    )
+    .unwrap();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        Arc::new(opened.into_vault()),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    // The strip is unconditional, so the workload can send a made-up placeholder.
+    client.send_request(
+        "GET",
+        "/zen",
+        &[("Cookie", "session=strands_box_workloadphantom; mine=1")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    let sent = seen.header("authorization");
+    assert_eq!(sent.as_deref(), Some("Bearer gw-token-0123"));
+    assert_eq!(seen.header("cookie"), None);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_cookie_beside_the_placeholder_is_refused_on_a_cookie_route_before_the_upstream() {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let inject = InjectMode::header("session={}", Some("Cookie".to_string())).unwrap();
+    let route = RouteSpec::opaque(pat(host, port), env_locator("session-old-0123"), inject);
+    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(route)).unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = Arc::new(opened.into_vault());
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let cookie = format!("session={phantom}; other=1");
+    client.send_request("GET", "/v1/x", &[("Cookie", &cookie)], b"");
+    let response = client.read_response();
+
+    // The request is refused because `<placeholder>; other=1` does not match the placeholder. This
+    // pins the premise the `Set-Cookie` removal depends on: the workload cannot send a cookie of its
+    // own on such a route.
+    assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
+    assert!(
+        response.contains("blocked by egress control"),
+        "{response:?}"
+    );
+    assert_eq!(upstream.request_count(), 0);
+}
+
+#[test]
+fn an_advisory_cookie_route_replaces_the_whole_cookie_header_and_drops_the_workloads_own_cookie() {
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Advisory,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}; other=1")),
+        NEW_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    // The injection replaces the whole `Cookie` header, so the workload's `other=1` is dropped. This
+    // pins the premise the `Set-Cookie` removal depends on: the workload cannot send a cookie of its
+    // own on such a route.
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(!seen.raw.contains("other=1"), "{:?}", seen.raw);
+}
+
+/// Answer one `GET /v1/x` with `NEW_SET_COOKIE_RESPONSE` on one route that attaches `credentials`,
+/// each a secret, its placement, and its phantom check. `sent` names the request's headers, each
+/// with the index of the credential whose phantom stands for `{}` in its value. Returns what the
+/// upstream saw and the response the workload read.
+fn set_cookie_exchange_with_credentials(
+    credentials: Vec<(&str, InjectMode, PhantomCheck)>,
+    sent: &[(&str, &str, usize)],
+) -> (SeenRequest, String) {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let mut phantoms = Vec::new();
+    let mut capabilities = Vec::new();
+    for (secret, inject, check) in credentials {
+        let route = RouteSpec::opaque(pat(host, port), env_locator(secret), inject);
+        let config = VaultConfig::new(Backend::local(), "tenant");
+        let opened = Vault::open(config.route(route.phantom_check(check))).unwrap();
+        phantoms.push(opened.phantoms()[0].token().to_string());
+        capabilities.push(CredentialCapability::new(
+            pat(host, port),
+            Arc::new(opened.into_vault()),
+        ));
+    }
+    let controls = CapabilitySet::new(capabilities);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let values: Vec<String> = sent
+        .iter()
+        .map(|(_, value, credential)| value.replace("{}", &phantoms[*credential]))
+        .collect();
+    let headers: Vec<(&str, &str)> = sent
+        .iter()
+        .zip(&values)
+        .map(|((name, _, _), value)| (*name, value.as_str()))
+        .collect();
+    client.send_request("GET", "/v1/x", &headers, b"");
+    let response = client.read_response();
+
+    (upstream.last_request(), response)
+}
+
+/// The `Cookie` credential of a route with two credentials.
+fn session_in_cookie(check: PhantomCheck) -> (&'static str, InjectMode, PhantomCheck) {
+    (
+        "session-old-0123",
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        check,
+    )
+}
+
+/// A credential of a route with two credentials that goes in `X-Api-Key`.
+fn key_in_x_api_key() -> (&'static str, InjectMode, PhantomCheck) {
+    (
+        "api-key-0123",
+        InjectMode::header("{}", Some("X-Api-Key".to_string())).unwrap(),
+        PhantomCheck::Strict,
+    )
+}
+
+/// One credential of a route takes over `Cookie` and another sets `X-Api-Key`: the response loses
+/// `Set-Cookie`, whichever of the two the gateway evaluates first.
+#[test]
+fn a_route_with_a_cookie_credential_and_another_credential_removes_set_cookie() {
+    for cookie_first in [true, false] {
+        let (credentials, sent) = if cookie_first {
+            (
+                vec![session_in_cookie(PhantomCheck::Strict), key_in_x_api_key()],
+                [("Cookie", "session={}", 0), ("X-Api-Key", "{}", 1)],
+            )
+        } else {
+            (
+                vec![key_in_x_api_key(), session_in_cookie(PhantomCheck::Strict)],
+                [("X-Api-Key", "{}", 0), ("Cookie", "session={}", 1)],
+            )
+        };
+        let (seen, response) = set_cookie_exchange_with_credentials(credentials, &sent);
+
+        assert_eq!(
+            seen.header("cookie").as_deref(),
+            Some("session=session-old-0123"),
+            "cookie_first={cookie_first}"
+        );
+        assert_eq!(
+            seen.header("x-api-key").as_deref(),
+            Some("api-key-0123"),
+            "cookie_first={cookie_first}"
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+        assert_eq!(
+            harness::header_value(&response, "set-cookie"),
+            None,
+            "cookie_first={cookie_first}: {response:?}"
+        );
+    }
+}
+
+/// Neither credential of a route goes in `Cookie`, so the gateway leaves `Set-Cookie` alone.
+#[test]
+fn a_route_with_two_credentials_and_none_in_cookie_keeps_set_cookie() {
+    let (seen, response) = set_cookie_exchange_with_credentials(
+        vec![
+            (
+                "bearer-token-0123",
+                InjectMode::header("Bearer {}", None).unwrap(),
+                PhantomCheck::Strict,
+            ),
+            key_in_x_api_key(),
+        ],
+        &[("Authorization", "Bearer {}", 0), ("X-Api-Key", "{}", 1)],
+    );
+
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer bearer-token-0123")
+    );
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("api-key-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
+/// A `Cookie` credential that a request may skip: a request that carries its placeholder loses
+/// `Set-Cookie`, and a request with no `Cookie` header, which the gateway does not edit, keeps it.
+#[test]
+fn an_optional_cookie_credential_removes_set_cookie_only_when_the_request_carries_its_placeholder()
+{
+    let credentials = || {
+        vec![
+            key_in_x_api_key(),
+            session_in_cookie(PhantomCheck::Optional),
+        ]
+    };
+
+    let (seen, response) = set_cookie_exchange_with_credentials(
+        credentials(),
+        &[("X-Api-Key", "{}", 0), ("Cookie", "session={}", 1)],
+    );
+    assert_eq!(
+        seen.header("cookie").as_deref(),
+        Some("session=session-old-0123")
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+
+    let (seen, response) =
+        set_cookie_exchange_with_credentials(credentials(), &[("X-Api-Key", "{}", 0)]);
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("api-key-0123"));
+    assert_eq!(seen.header("cookie"), None);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
+/// A re-route whose backend signs with `aws://` adds its scrubbers after the request leg, and
+/// they carry no `Cookie` flag: the backend's `Set-Cookie` reaches the workload.
+#[test]
+fn a_signed_backend_reroute_keeps_set_cookie() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.cookie.test";
+
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "tenant").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/v1/x", &[], b"");
+    let response = client.read_response();
+
+    let signature = upstream.last_request().header("authorization");
+    assert!(
+        signature
+            .as_deref()
+            .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")),
+        "the backend leg was signed: {signature:?}"
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
+/// A reply whose header name holds the route's credential, in any letter case and with or without
+/// other text around it, is refused, because a name cannot be replaced in place. The request has
+/// already reached the server.
+#[test]
+fn a_credential_echoed_as_a_header_name_is_refused() {
+    for name in [
+        "fake-OperatorValue42",
+        "FAKE-OPERATORVALUE42",
+        "x-fake-operatorvalue42-echo",
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.last_request().header("authorization").as_deref(),
+            Some("Bearer fake-OperatorValue42"),
+            "{name}: the request reached the server with the credential"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
+/// The whole reply the workload gets when a response header name holds a credential.
+const HEADER_NAME_REFUSAL: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+     x-strands-box-egress: refused\r\ncontent-length: 68\r\n\r\n\
+     response blocked by egress control: a header name holds a credential";
+
+/// A reply on another path of a route's host and port whose header name holds the route's
+/// credential is refused like one on the route. The same reply from another port of the host is
+/// delivered as the server sent it.
+#[test]
+fn a_credential_echoed_as_a_header_name_on_another_path_is_refused_and_on_another_port_is_not() {
+    const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nx-fake-route-value-0001-echo: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REPLY_AS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nx-fake-route-value-0001-echo: 1\r\nContent-Length: 2\r\n\r\nok";
+    let host = "api.echo.test";
+    for other_port in [false, true] {
+        let upstream = TlsUpstream::start_with_response(host, REPLY);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}/v1/", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", "/last", &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "other port {other_port}: the request reached the server"
+        );
+        if other_port {
+            assert_eq!(response, REPLY_AS_DELIVERED);
+        } else {
+            assert_eq!(response, HEADER_NAME_REFUSAL);
+        }
+    }
+}
+
+/// A ranged `GET` to another path of a route's host and port reaches the server without its range
+/// fields, and a partial reply to it is refused like one on the route. On another port of the host
+/// the request keeps its fields and the partial reply is delivered as the server sent it.
+#[test]
+fn a_ranged_request_on_another_path_loses_its_range_fields_and_on_another_port_keeps_them() {
+    let host = "api.echo.test";
+    for other_port in [false, true] {
+        let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+        let port = upstream.port();
+        let pattern = if other_port {
+            format!("{host}:{}/v1/", port.wrapping_add(1))
+        } else {
+            format!("{host}:{port}/v1/")
+        };
+        let pattern = DestinationPattern::parse(&pattern).unwrap();
+        let (store, _phantom) = opaque_store_for(pattern.clone(), ROUTE_VALUE);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/file",
+            &[
+                ("Range", "bytes=0-18"),
+                ("If-Range", "\"v1\""),
+                ("Request-Range", "bytes=0-18"),
+                ("x-ms-range", "bytes=0-18"),
+            ],
+            b"",
+        );
+        let response = client.read_response();
+
+        let seen = upstream.last_request();
+        let kept: Vec<&str> = RANGE_FIELDS
+            .into_iter()
+            .filter(|name| seen.header(name).is_some())
+            .collect();
+        if other_port {
+            assert_eq!(kept, RANGE_FIELDS);
+            assert_eq!(response, PARTIAL_RESPONSE_DELIVERED);
+        } else {
+            assert_eq!(kept, [""; 0]);
+            assert_eq!(response, PARTIAL_REPLY_REFUSAL);
+        }
+    }
+}
+
+/// A request that only a signer edits keeps its range fields and its partial reply on a host and
+/// port that another route's credential is scanned on, as it does where no other route names the
+/// host.
+#[test]
+fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "s3.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    // The request spells the route's `@` percent-encoded.
+    let signed = DestinationPattern::parse(&format!("{host}:{port}/@bucket/")).unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(signed.clone(), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let other = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+    let (store, _phantom) = opaque_store_for(other.clone(), ROUTE_VALUE);
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(signed, signer),
+        CredentialCapability::new(other, store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/%40bucket/key",
+        &[("Range", "bytes=0-18"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range").as_deref(), Some("bytes=0-18"));
+    assert_eq!(seen.header("if-range").as_deref(), Some("\"v1\""));
+    assert!(seen.header("authorization").is_some(), "a signed request");
+    assert_eq!(response, PARTIAL_RESPONSE_DELIVERED_SCANNED);
+}
+
+/// A partial reply whose header name also holds the route's credential gets the header-name
+/// refusal, and the same reply without that header gets the plain one.
+#[test]
+fn a_partial_reply_with_a_credential_in_a_header_name_gets_the_header_name_refusal() {
+    let host = "api.echo.test";
+    for (reply, refusal) in [
+        (
+            &b"HTTP/1.1 206 Partial Content\r\nx-fake-operatorvalue42: 1\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"[..],
+            HEADER_NAME_REFUSAL,
+        ),
+        (
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            PARTIAL_REPLY_REFUSAL,
+        ),
+    ] {
+        let upstream = TlsUpstream::start_with_response(host, reply);
+        let port = upstream.port();
+        let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(
+            "GET",
+            "/v1/echo",
+            &[("Authorization", &format!("Bearer {phantom}"))],
+            b"",
+        );
+        assert_eq!(client.read_response(), refusal);
+    }
+}
+
+/// A reply whose header name holds only part of the route's credential is delivered, with the
+/// whole credential in the header's value replaced as before.
+#[test]
+fn a_header_name_with_part_of_a_credential_is_delivered() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nx-fake-operatorvalue4: fake-OperatorValue42\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "fake-OperatorValue42");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    let response = client.read_response();
+
+    assert_eq!(
+        response,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nx-fake-operatorvalue4: [REDACTED]\r\n\
+         transfer-encoding: chunked\r\n\r\nok"
+    );
+}
+
+/// A signed route's reply is refused when a header name holds the access key id it was signed
+/// with, or the percent-encoded session token or secret access key, on a success status as on an
+/// error status.
+#[test]
+fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "fake/secret+access-key-0123456789",
+        Some(ECHO_TOKEN),
+    );
+    // `ECHO_TOKEN` percent-encoded: the text form holds `/`, `+` and `=`, which a name cannot.
+    let encoded_token = "FwoGZXIvYXdzEExampleSession%2FToken%2BValue%3D%3D";
+    let encoded_secret_key = "fake%2Fsecret%2Baccess-key-0123456789";
+    for (status, name) in [
+        ("200 OK", "x-asiaechoexample".to_string()),
+        ("200 OK", format!("x-{encoded_token}")),
+        ("200 OK", format!("x-{encoded_secret_key}")),
+        ("403 Forbidden", format!("x-{encoded_token}")),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 {status}\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "s3.us-east-1.amazonaws.com";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let aws_auth = Locator::structured(
+            [("source".to_string(), "aws".to_string())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let store = Arc::new(
+            Vault::open(
+                VaultConfig::new(Backend::local(), "t")
+                    .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+            )
+            .unwrap()
+            .into_vault(),
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{status} {name}: the signed request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{status} {name}");
+    }
+}
+
+/// A `query_param` route's reply is refused when a header name holds the credential as stored,
+/// or its percent-encoded spelling with the hex digits in either case. The request has already
+/// reached the server.
+#[test]
+fn a_query_param_credential_echoed_as_a_header_name_is_refused() {
+    for (value, name) in [
+        ("fake-query-value-0123", "x-fake-query-value-0123"),
+        ("fake/query+value-0123", "x-fake%2Fquery%2Bvalue-0123"),
+        ("fake/query+value-0123", "x-fake%2fquery%2bvalue-0123"),
+    ] {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n{name}: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        let host = "api.echo.test";
+        let upstream = TlsUpstream::start_with_response(
+            host,
+            Box::leak(reply.into_bytes().into_boxed_slice()),
+        );
+        let port = upstream.port();
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(RouteSpec::opaque(
+                pat(host, port),
+                env_locator(value),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            )),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        assert_eq!(
+            upstream.request_count(),
+            1,
+            "{name}: the request reached the server"
+        );
+        assert_eq!(response, HEADER_NAME_REFUSAL, "{name}");
+    }
+}
+
+/// `target` with the hex digits of each `%XX` in lowercase, or of every second one when
+/// `every_second` is set, so both cases appear in one value.
+fn lowercase_hex(target: &str, every_second: bool) -> String {
+    let mut out = String::with_capacity(target.len());
+    let mut hex_left = 0;
+    let mut encoded = 0;
+    for ch in target.chars() {
+        if hex_left > 0 {
+            let lower = !every_second || encoded % 2 == 0;
+            out.push(if lower { ch.to_ascii_lowercase() } else { ch });
+            hex_left -= 1;
+        } else {
+            if ch == '%' {
+                hex_left = 2;
+                encoded += 1;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// The body [`request_line_echo_upstream`] sends for the request target `target`: the target as
+/// received, with lowercase hex, with each `%20` written as `+`, with both hex cases in one
+/// value, and encoded once more.
+fn request_line_echo_body(target: &str) -> String {
+    format!(
+        "{{\"url\":\"{target}\",\"lower\":\"{}\",\"form\":\"{}\",\"mixed\":\"{}\",\"twice\":\"{}\"}}",
+        lowercase_hex(target, false),
+        target.replace("%20", "+"),
+        lowercase_hex(target, true),
+        target.replace('%', "%25"),
+    )
+}
+
+/// An upstream that echoes the request target it received as a redirect, and in the body
+/// [`request_line_echo_body`] builds, sent with a `Content-Length` or in two chunks, a moment
+/// apart, that split it four bytes before the end of the first copy of the query value.
+fn request_line_echo_upstream(host: &str, chunked: bool) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        let target = request
+            .raw
+            .split(' ')
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let body = request_line_echo_body(&target);
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nLocation: {target}\r\nContent-Type: application/json\r\n"
+        )
+        .unwrap();
+        if chunked {
+            let value = target.split_once('=').map_or("", |(_, value)| value);
+            let split = body.find('=').map_or(0, |at| at + 1 + value.len() - 4);
+            let (first, rest) = body.split_at(split);
+            write!(
+                tls,
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{first}\r\n",
+                first.len()
+            )
+            .unwrap();
+            // The pause lets the gateway read the first chunk before the second is sent, so
+            // the copy arrives in two reads. On a host too slow for it, both chunks can
+            // arrive in one read: the test still passes, since the expected body is the same
+            // at any split, and that run checks only the one-read case.
+            tls.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            write!(tls, "{:X}\r\n{rest}\r\n0\r\n\r\n", rest.len()).unwrap();
+        } else {
+            write!(
+                tls,
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        tls.flush().unwrap();
+    })
+}
+
+/// A query-parameter secret goes upstream percent-encoded, so an upstream that echoes the request
+/// URL returns an encoded spelling; each one the gateway knows reaches the workload redacted, in a
+/// header and in a body sent whole or in chunks.
+#[test]
+fn a_percent_encoded_echo_of_a_query_param_secret_is_redacted() {
+    let host = "api.query-echo.test";
+    let secret = "q+secret/with=chars and space";
+    let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
+    for chunked in [false, true] {
+        let upstream = request_line_echo_upstream(host, chunked);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pat(host, port),
+                env_locator(secret),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            ),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/v1/echo?api_key={phantom}"), &[], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request().raw;
+        assert!(
+            seen.starts_with(&format!("GET /v1/echo?api_key={encoded} ")),
+            "the upstream receives the encoded secret: {seen:?}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert_eq!(
+            harness::header_value(head, "location"),
+            Some("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}: {head:?}"
+        );
+        assert_eq!(
+            body,
+            request_line_echo_body("/v1/echo?api_key=[REDACTED]"),
+            "chunked {chunked}"
+        );
+    }
+}
+
+/// A request on another path of a host whose route places its credential in the query attaches
+/// nothing, and a response that returns the credential there has it replaced: the spelling the
+/// request carried in a header, and each encoded spelling in a body sent whole or in chunks.
+#[test]
+fn a_percent_encoded_echo_of_a_query_param_secret_on_another_path_is_redacted() {
+    let host = "api.query-echo.test";
+    let secret = "q+secret/with=chars and space";
+    let encoded = "q%2Bsecret%2Fwith%3Dchars%20and%20space";
+    for chunked in [false, true] {
+        let upstream = request_line_echo_upstream(host, chunked);
+        let port = upstream.port();
+        let pattern = DestinationPattern::parse(&format!("{host}:{port}/v1/")).unwrap();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pattern.clone(),
+                env_locator(secret),
+                InjectMode::query_param("api_key").expect("a valid query placement"),
+            ),
+        ))
+        .unwrap();
+        let store = Arc::new(opened.into_vault());
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        // The route does not bind `/last`, so the upstream's copy of the value comes from the
+        // target this request names, in the spelling a request on the route carries.
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", &format!("/last?seen={encoded}"), &[], b"");
+        let response = client.read_response();
+
+        let seen = upstream.last_request().raw;
+        assert!(
+            seen.starts_with(&format!("GET /last?seen={encoded} ")),
+            "the request goes out as sent, with nothing attached: {seen:?}"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+        assert_eq!(
+            harness::header_value(head, "location"),
+            Some("/last?seen=[REDACTED]"),
+            "chunked {chunked}: {head:?}"
+        );
+        assert_eq!(
+            body,
+            request_line_echo_body("/last?seen=[REDACTED]"),
+            "chunked {chunked}"
+        );
+    }
+}
+
+/// A route with a header credential and a query-parameter credential: an upstream that echoes the
+/// request target with both hex cases in one value, next to the header credential, has both
+/// replaced in a header and in the body.
+#[test]
+fn a_query_param_secret_beside_a_header_credential_is_redacted_in_mixed_hex_case() {
+    let host = "api.two-keys.test";
+    let upstream = TlsUpstream::start_custom(host, |tls, request| {
+        use std::io::Write as _;
+        let target = request.raw.split(' ').nth(1).unwrap_or_default();
+        let mixed = lowercase_hex(target, true);
+        let bearer = request.header("authorization").unwrap_or_default();
+        let body = format!("{bearer} asked for {mixed}");
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nX-Echo: {mixed} by {bearer}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    });
+    let port = upstream.port();
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("app/key+one=two"),
+            InjectMode::query_param("api_key").expect("a valid query placement"),
+        )),
+    )
+    .unwrap();
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        &format!("/v1/echo?api_key={app_phantom}"),
+        &[("Authorization", &format!("Bearer {bearer_phantom}"))],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert!(
+        seen.raw
+            .starts_with("GET /v1/echo?api_key=app%2Fkey%2Bone%3Dtwo "),
+        "{:?}",
+        seen.raw
+    );
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head:?}");
+    assert_eq!(
+        harness::header_value(head, "x-echo"),
+        Some("/v1/echo?api_key=[REDACTED] by Bearer [REDACTED]"),
+        "{head:?}"
+    );
+    assert_eq!(
+        body,
+        "Bearer [REDACTED] asked for /v1/echo?api_key=[REDACTED]"
     );
 }
 
@@ -1777,6 +4331,16 @@ mod rotating_credsd {
         pattern: DestinationPattern,
         replies: Vec<(&'static str, String)>,
     ) -> (Arc<Vault>, String, JoinHandle<()>) {
+        token_store_checking(pattern, replies, PhantomCheck::Strict)
+    }
+
+    /// A vault with one token route on `pattern`, whose placeholder is checked as `check` says,
+    /// and the daemon that answers each read with the next of `replies`.
+    fn token_store_checking(
+        pattern: DestinationPattern,
+        replies: Vec<(&'static str, String)>,
+        check: PhantomCheck,
+    ) -> (Arc<Vault>, String, JoinHandle<()>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "box-test-token-{}-{}.sock",
@@ -1833,11 +4397,14 @@ mod rotating_credsd {
             VaultConfig::new(Backend::local(), "tenant")
                 .credsd_socket(socket)
                 .require_every_route()
-                .route(RouteSpec::opaque(
-                    pattern,
-                    Locator::parse_uri("credsd://echo").unwrap(),
-                    InjectMode::header("Bearer {}", None).unwrap(),
-                )),
+                .route(
+                    RouteSpec::opaque(
+                        pattern,
+                        Locator::parse_uri("credsd://echo").unwrap(),
+                        InjectMode::header("Bearer {}", None).unwrap(),
+                    )
+                    .phantom_check(check),
+                ),
         )
         .unwrap();
         let phantom = opened.phantoms()[0].token().to_owned();
@@ -1955,6 +4522,178 @@ mod rotating_credsd {
             assert_eq!(header.as_deref(), Some("[REDACTED]"));
             assert_eq!(body, "[REDACTED]");
         }
+        daemon.join().unwrap();
+    }
+
+    /// A reply to a request that carries no placeholder on an optional token route is scrubbed
+    /// for the route's token, in its header and across the chunks of its body.
+    #[test]
+    fn a_reply_to_a_request_without_the_placeholder_on_an_optional_route_is_scrubbed() {
+        let host = "api.optional-echo.test";
+        let (seen, arrivals) = mpsc::sync_channel(1);
+        let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+            seen.send(request.header("authorization")).unwrap();
+            tls.sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let (prefix, suffix) = INITIAL.split_at(INITIAL.len() / 2);
+            let (opening, closing) = (format!("token {prefix}"), format!("{suffix} end"));
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nX-Echo: {INITIAL}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 {:X}\r\n{opening}\r\n{:X}\r\n{closing}\r\n0\r\n\r\n",
+                opening.len(),
+                closing.len()
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        let port = upstream.port();
+        let pattern = pat(host, port);
+        let (store, _phantom, daemon) = token_store_checking(
+            pattern.clone(),
+            vec![(INITIAL, LONG_EXPIRY.into())],
+            PhantomCheck::Optional,
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.set_read_timeout(TIMEOUT);
+        client.send_request("GET", "/", &[], b"");
+        assert_eq!(
+            arrivals.recv_timeout(TIMEOUT).unwrap(),
+            None,
+            "nothing is attached"
+        );
+
+        let response = client.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let header = SeenRequest { raw: head.into() }.header("x-echo");
+        assert_eq!(header.as_deref(), Some("[REDACTED]"));
+        assert_eq!(body, "token [REDACTED] end");
+        daemon.join().unwrap();
+    }
+
+    /// A reply on another path of a token route's host and port has each copy of the token Box
+    /// holds replaced, though the request carried no token. The same reply from another port
+    /// of the host is delivered as the server sent it.
+    #[test]
+    fn a_credsd_token_echoed_on_another_path_is_redacted_and_on_another_port_is_not() {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: test-token-before-refresh\r\nContent-Length: 35\r\nConnection: close\r\n\r\ntoken test-token-before-refresh end";
+        const REPLY_AS_DELIVERED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Echo: test-token-before-refresh\r\nContent-Length: 35\r\n\r\ntoken test-token-before-refresh end";
+        const REPLY_SCRUBBED: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Echo: [REDACTED]\r\ntransfer-encoding: chunked\r\n\r\ntoken [REDACTED] end";
+        let host = "api.rotating-path.test";
+        for other_port in [false, true] {
+            let upstream = TlsUpstream::start_with_response(host, REPLY);
+            let port = upstream.port();
+            let pattern = if other_port {
+                format!("{host}:{}/v1/", port.wrapping_add(1))
+            } else {
+                format!("{host}:{port}/v1/")
+            };
+            let pattern = DestinationPattern::parse(&pattern).unwrap();
+            let (store, _phantom, daemon) =
+                token_store(pattern.clone(), vec![(INITIAL, LONG_EXPIRY.into())]);
+            let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+            let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.set_read_timeout(TIMEOUT);
+            client.send_request("GET", "/last", &[("Accept-Encoding", "gzip")], b"");
+            let response = client.read_response();
+
+            let seen = upstream.last_request();
+            assert_eq!(seen.header("authorization"), None, "nothing is attached");
+            if other_port {
+                assert_eq!(seen.header("accept-encoding").as_deref(), Some("gzip"));
+                assert_eq!(response, REPLY_AS_DELIVERED);
+            } else {
+                assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+                assert_eq!(response, REPLY_SCRUBBED);
+            }
+            daemon.join().unwrap();
+        }
+    }
+
+    /// A reply that is still arriving when Box reads the token again is scrubbed for the new
+    /// token too, and a later reply is still scrubbed for the token that read replaced.
+    #[test]
+    fn a_reply_that_spans_a_token_read_is_scrubbed_for_both_tokens() {
+        let host = "api.rotating-span.test";
+        let (seen, arrivals) = mpsc::sync_channel(2);
+        let (release_first, held) = mpsc::sync_channel(1);
+        let held = Mutex::new(held);
+        let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+            let auth = request.header("authorization").unwrap();
+            let token = auth.strip_prefix("Bearer ").unwrap();
+            seen.send(token.to_owned()).unwrap();
+            tls.sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            if request.raw.starts_with("GET /before ") {
+                // The head and the first chunk leave before the read, the rest after it.
+                let opening = format!("opened with {token}, ");
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:X}\r\n{opening}\r\n",
+                    opening.len()
+                )
+                .unwrap();
+                tls.flush().unwrap();
+                held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                // Text follows the new token, so it is past the held tail before the reply ends.
+                let closing = format!("then {REFRESHED}, and the reply goes on after it");
+                write!(tls, "{:X}\r\n{closing}\r\n0\r\n\r\n", closing.len()).unwrap();
+            } else {
+                let body = format!("now {token}, earlier {INITIAL}");
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nX-Echo: {INITIAL}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            tls.flush().unwrap();
+        });
+        let port = upstream.port();
+        let pattern = pat(host, port);
+        let expiry = SystemTime::now() + Duration::from_secs(10);
+        let (store, phantom, daemon) = token_store(
+            pattern.clone(),
+            vec![(INITIAL, rfc3339(expiry)), (REFRESHED, LONG_EXPIRY.into())],
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let proxy = proxy_port(&handle);
+        let auth = format!("Bearer {phantom}");
+        let mut first = WorkloadClient::connect(proxy, host, port);
+        first.set_read_timeout(TIMEOUT);
+        first.send_request("GET", "/before", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), INITIAL);
+
+        // The second exchange starts once the first token has expired, so it waits for the read.
+        if let Ok(wait) = expiry.duration_since(SystemTime::now()) {
+            thread::sleep(wait.min(TIMEOUT));
+        }
+        assert!(SystemTime::now() >= expiry, "test token must expire");
+        let mut second = WorkloadClient::connect(proxy, host, port);
+        second.set_read_timeout(TIMEOUT);
+        second.send_request("GET", "/after", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), REFRESHED);
+        release_first.send(()).unwrap();
+
+        let response = first.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(
+            body,
+            "opened with [REDACTED], then [REDACTED], and the reply goes on after it"
+        );
+
+        let response = second.read_response();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let header = SeenRequest { raw: head.into() }.header("x-echo");
+        assert_eq!(header.as_deref(), Some("[REDACTED]"));
+        assert_eq!(body, "now [REDACTED], earlier [REDACTED]");
         daemon.join().unwrap();
     }
 }
@@ -2202,6 +4941,13 @@ struct PlainOrigin {
 
 impl PlainOrigin {
     fn start() -> Self {
+        Self::start_with_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+    }
+
+    /// An origin that answers each request with `response`.
+    fn start_with_response(response: &'static [u8]) -> Self {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2222,9 +4968,7 @@ impl PlainOrigin {
                     continue;
                 }
                 record.lock().unwrap().push(head);
-                let _ = reader.get_mut().write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                );
+                let _ = reader.get_mut().write_all(response);
             }
         });
         Self { port, seen }
@@ -2254,11 +4998,11 @@ fn a_path_scoped_secret_never_rides_plain_http() {
     let origin = PlainOrigin::start();
     let port = origin.port;
     let (store, phantom) = opaque_store_for(
-        DestinationPattern::parse(&format!("{host}:{port}/v1/chat")).unwrap(),
+        DestinationPattern::parse(&format!("{host}:{port}/v1/chat:now")).unwrap(),
         "sk_live_REALSECRET",
     );
     let controls = CapabilitySet::new(vec![CredentialCapability::new(
-        DestinationPattern::parse(&format!("{host}:{port}/v1/chat")).unwrap(),
+        DestinationPattern::parse(&format!("{host}:{port}/v1/chat:now")).unwrap(),
         store,
     )]);
     let config = MitmConfig {
@@ -2275,7 +5019,7 @@ fn a_path_scoped_secret_never_rides_plain_http() {
     )
     .unwrap();
 
-    for path in ["/v1/chat", "/%76%31/chat", "/%%3761/chat"] {
+    for path in ["/v1/chat:now", "/%76%31/chat%3Anow", "/%%3761/chat:now"] {
         let reply = plain_exchange(
             proxy_port(&handle),
             &format!(

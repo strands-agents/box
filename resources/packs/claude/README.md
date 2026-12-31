@@ -7,13 +7,14 @@ walks through a first run. This page covers what's different about Claude Code.
 
 `box profile create claude` asks which model provider Claude Code uses, then the region, whether
 to bring in your MCP servers (`claude.import-mcp`), whether to run your command hooks
-(`claude.import-hooks`), and the policy. When your Claude Code settings already name Bedrock, the
+(`claude.import-hooks`), whether to bring in your subagents (`claude.import-agents`), and the
+policy. When your Claude Code settings already name Bedrock, the
 provider question starts with Bedrock selected and still lists the Anthropic API and a Claude
 subscription. It skips the region question when your settings already answer it, as
 [Starters](../../../docs/cli/starters.md#start-from-the-agents-settings)
-shows. It always asks the MCP and hooks questions at a terminal, because each one shows a warning
-first; pass `--option claude.import-mcp=false` or `--option claude.import-hooks=false` to answer
-one ahead of time.
+shows. It always asks the MCP, hooks, and subagents questions at a terminal, because each one
+shows a warning first; pass `--option claude.import-mcp=false`, `--option claude.import-hooks=false`,
+or `--option claude.import-agents=false` to answer one ahead of time.
 
 `box` doesn't read Claude Code's managed settings, the files an admin puts in
 `/Library/Application Support/ClaudeCode/`. If your provider is set there, answer the question
@@ -79,8 +80,9 @@ first. With `false`, the default, the profile changes nothing and your settings 
 The first time you run a profile, `box` copies these into the profile's storage, and Claude Code
 reads them from there in every project:
 
-- Your `~/.claude` `CLAUDE.md`, `rules`, `skills`, `commands`, `agents`, `output-styles`,
-  `themes`, and `keybindings.json`.
+- Your `~/.claude` `CLAUDE.md`, `rules`, `skills`, `commands`, `output-styles`, `themes`, and
+  `keybindings.json`. Your subagents in `~/.claude/agents` stay out unless you
+  [turn them on](#your-subagents).
 - From `~/.claude/settings.json`, only your display preferences, such as `theme`, `outputStyle`,
   `editorMode`, and `tui` (`default` or `fullscreen`), your model (`model`), and your permission
   mode and rules.
@@ -139,8 +141,11 @@ The policy applies whole, so a value your organization sets in its `env`, keys i
 the agent in the box, and its hooks run in the box.
 
 A policy that your organization sets only for your user account on a Mac, rather than for the whole
-device, doesn't reach the box. Neither do server-managed settings, which Claude Code fetches from
-Anthropic, or a file in `managed-settings.d` that is a link to somewhere outside the folder.
+device, doesn't reach the box. Neither does a file in `managed-settings.d` that is a link to
+somewhere outside the folder, or the copy of server-managed settings that Claude Code saved on
+your machine after it fetched them from Anthropic. Whether Claude Code fetches server-managed
+settings in a box and applies them to that run hasn't been tested; it
+[can't save them there](#what-claude-code-doesnt-keep-in-a-box).
 
 ## Your MCP servers
 
@@ -183,6 +188,36 @@ To import your servers again, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the complete top-level `mcpServers` property from `config/.claude.json` for
 your own servers, or `projects["<project path>"].mcpServers` for one project's servers.
+
+## Your subagents
+
+Claude Code in a box doesn't get your subagents in `~/.claude/agents` unless you turn them on. To
+bring them in, set this under `[options]` in the profile:
+
+```toml
+claude.import-agents = true
+```
+
+`box` then copies `~/.claude/agents` into the box and brings it up to date with your machine on
+each run. It is off by default, because each subagent's file comes in whole, with the
+`mcpServers` and `hooks` in its frontmatter, and `box` checks neither. The agent can read any key
+written in a subagent's file, such as an `Authorization` header or an `env` value. Keep keys out
+of those files, or leave the input off.
+
+Before this input, `box` copied `~/.claude/agents` into every Claude Code profile. That copy stays
+in the profile's storage until you delete it, and turning the input off leaves a copy in place too.
+To take it out, delete `config/agents` in each profile's storage folder,
+`~/.strands/box/storage/<profile>/default/agent/`, and change any key that was written in one of
+your subagent files. Until you do, each `box run` that finds a file `box` copied there prints this
+line, with the profile's name in the path:
+
+```text
+box: did not copy ~/.claude/agents: this profile no longer copies it, and the copy an earlier run made stays in the box: set `claude.import-agents = true` under `[options]` to copy it again, or delete ~/.strands/box/storage/<profile>/default/agent/config/agents to take it out
+```
+
+A link to `~/.claude/agents` from a folder that does come in, such as `~/.claude/skills/team`,
+brings your subagent files in through that folder, whatever `claude.import-agents` says. Keep such
+links out of the folders that `box` copies.
 
 ## Your hooks
 
@@ -286,6 +321,39 @@ forbid (principal, action == Tool::git::Action::"push", resource)
 when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 ```
 
+## What Claude Code doesn't keep in a box
+
+A profile is one trust zone, as [Your hooks](#your-hooks) says: the agent can write Claude Code's
+folder in the profile's storage, `agent/config`, and every project you run the profile in shares
+it. A `statusLine` command or a plugin that the agent writes there still runs in later runs. This
+section doesn't change that, and it doesn't keep a profile's projects apart. Use a separate
+profile for projects that must stay apart.
+
+What it covers is four paths in that folder. Claude Code acts on each without asking you, and no
+reset at the start of a run reaches them, as one does for hooks. The box keeps these paths from
+the agent. The agent is Claude Code, so Claude Code in the box neither reads what is in them nor
+writes them. On Linux a kept file reads as empty and a kept folder as an empty folder. On macOS
+a `deny` entry refuses the read, as it does for any path.
+
+| In `agent/config` | What keeping it from the agent stops | What you lose in a box |
+| --- | --- | --- |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings: if Claude Code fetches them in a box, it can't save them. Whether settings that it fetches in a box apply to that run hasn't been tested. |
+| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | Nothing, as of Claude Code 2.1.357: a hook in a box runs in the box's shell, which gets no `CLAUDE_ENV_FILE`, so a hook has no variable file to write. |
+
+`box` puts nothing at `jobs`, `daemon`, or `daemon.json`: Claude Code reads them to resume a
+session.
+
+On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
+holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
+`box profile show` lists each one as a `copy` line from the pack's `placeholder` folder. A file or
+a folder that an earlier run of the profile left there stays on disk as it was, where Claude Code
+in the box no longer reads it, and `box` deletes nothing. A link at one of these paths stops the
+run: delete the link.
+
+These entries are on the agent. The box's shell and Python follow your policy instead, so under a
+policy that lets them write the profile's storage they can still write a file at one of these
+paths. Claude Code in the box doesn't read it while the path is kept from the agent.
+
 ## Claude Code knows it runs in a box
 
 Each time Claude Code starts, `box` tells it how the box works, where your profile is, and that its shell is not a full bash. So when
@@ -338,6 +406,9 @@ back on, remove
   [Scoped](../../policies/scoped/README.md) allows. A condition that
   lists commands must also name each setup command; `box runs history <box-id> --deny --action
   shell:exec` lists the ones a run refused.
+- A copy of this pack in `~/.strands/box/packs` stops the run, because `box` copies no file from
+  the box home and the pack copies its placeholders from its own folder. Write a pack that extends
+  `@box/claude` instead.
 - The agent in the box can change `.claude/settings.json`, `.claude/settings.local.json`, and
   `.mcp.json` in your project, and Claude Code uses them the next time you run it there.
   For more info, check [the limitations section](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later).

@@ -431,7 +431,7 @@ fn accepted_mcp_launcher_chains_reach_the_context() {
         context,
         expected(
             &std::fs::read(&path).unwrap(),
-            Some(&["base", "bedrock", "claude", "node", "npx"]),
+            Some(&["base", "bedrock", "claude", "node", "node-denials", "npx"]),
             Some(false),
             Some(false),
             Some(true),

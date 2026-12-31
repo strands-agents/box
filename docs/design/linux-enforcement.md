@@ -87,6 +87,10 @@ Those capabilities do not grant privileges in a parent user namespace.
 Box's seccomp filters remain active after namespace creation or entry, and child processes inherit them.
 The filters still refuse `mount` and `fsopen`, which mount a filesystem or begin filesystem setup.
 Other permitted operations can use the restored capabilities, such as creation of a nested mount namespace.
+
+The permit set omits `pivot_root` and `umount2`, so the filter refuses both in every namespace.
+The view Box built then stays attached in each mount namespace a process creates, including one that receives [incoming mounts](containment.md#linux-incoming-mounts).
+A workload cannot run a nested sandbox that pivots to a new root or unmounts a filesystem; `chroot` remains permitted.
 These namespaces share the surrounding OS kernel, so [kernel security remains a dependency](security.md#the-operator-and-platform-own-the-environment).
 
 ## How the filesystem view changes access
@@ -152,6 +156,8 @@ Other grants can still expose that directory.
 ## Programs and shared libraries
 
 The agent can execute its command and paths under its `exec` grants.
+A mount that permits execution also permits reads, so the agent can read those programs as well as run them, except where a `deny` entry covers the path.
+macOS [does not expose a program's contents](platform-differences.md#behavior-and-configuration).
 A shared library contains code that another program loads.
 A read grant does not make programs executable, except in the loader directories listed below.
 Linux mounts those directories readable and executable so their shared libraries can load.
@@ -230,6 +236,14 @@ The kernel limits how many files one host user can have in flight in such messag
 A workload that holds many in flight can make the descriptor transfers fail for Box's later sandboxes and for any other process of that user on the host.
 On an IPv4 socket, `sendmsg` sends what `sendto` sends, under the same [network restrictions](#network-access).
 
+For a sandbox with `contain_egress = false`, the permit set also includes `sendmmsg`, which sends several messages in one call.
+glibc sends the IPv4 and IPv6 questions of one name lookup with it when the caller names no address family, as Python and Node do, and it reports a refused call as a failed lookup.
+`sendmmsg` sends what one `sendmsg` call for each message sends, on a socket the workload already has, under the same [network restrictions](#network-access).
+Every other sandbox refuses `sendmmsg`, because a private network namespace holds no name server to ask.
+The filter refuses `recvmmsg` in every sandbox, and glibc reads each answer with a separate call.
+The lookup in a sandbox was measured with glibc 2.34 on ARM64 only.
+On x86-64, a trace of glibc 2.43 shows the same calls: one `sendmmsg` for both questions and one `recvfrom` for each answer.
+
 The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
 `capset` cannot add a capability to the permitted set, which Box empties before the workload starts.
 A process in a [nested user namespace](#capabilities-inside-nested-namespaces) already holds the capabilities that namespace grants.
@@ -285,7 +299,11 @@ See [how traffic reaches the gateway](egress.md#how-traffic-reaches-the-gateway)
 `contain_egress = false` selects the surrounding OS network namespace.
 Direct connections can reach IPv4 destinations, including loopback listeners, and abstract Unix sockets.
 Direct connections bypass the gateway's policy checks, credential injection, and traffic records.
-Box still sets proxy environment variables, so clients that use them can continue through the gateway.
+Box sets no proxy variable and no CA file for this process, so a client connects directly unless the table's `env` names a proxy.
+The filesystem view of this process also holds the surrounding OS's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when it exists, so the C library finds the same name servers and host names as a process outside the box.
+When one of them is a symbolic link, the view shows the file under the link's name and under its own.
+The view holds the file that is there when the sandbox starts, so a running process keeps that file after the surrounding OS replaces it.
+A process in gateway mode has none of the three files.
 
 In both modes, the Linux filter permits Unix and IPv4 sockets and refuses other socket families, including IPv6.
 [Pathname Unix sockets](#terms) remain subject to filesystem visibility and operating system permissions.
@@ -326,6 +344,7 @@ Minimum versions, minimum privileges, package installation, and testing the asse
 | Capability | A Linux privilege for a specific operation. | User namespaces scope these privileges. |
 | `unshare`, `clone`, `clone3`, and `setns` | System calls that create or enter namespaces. | `clone` and `clone3` also create processes. |
 | `mount` and `fsopen` | System calls that mount a filesystem or begin filesystem setup. | Box refuses both after nested namespace creation or entry. |
+| `pivot_root` and `umount2` | System calls that replace a mount namespace's root or detach a mount. | Box refuses both for every workload. |
 | Bind mount | An existing file or directory exposed at another mount point. | Its access flags affect direct file operations. |
 | Seccomp | A Linux mechanism that filters system calls. | Box uses static filters before workload execution. |
 | Shared library | Code that a program loads from a separate file. | The loader needs readable, executable access. |

@@ -5,6 +5,7 @@
 name = "@box/git"
 version = 1
 kind = "tool"
+extend = ["@box/git-denials"]
 
 [inputs.git.path]
 description = "The git program."
@@ -46,4 +47,7 @@ read = [
     # itself, but git-remote-https loads curl's from opt/curl.
     { path = "${{ inputs.homebrew.prefix }}/Cellar", when = "macos" },
     { path = "${{ inputs.homebrew.prefix }}/opt", when = "macos" },
+    # iconv's tables. git converts each file name that is not ASCII, and stops with status 128
+    # without them.
+    { path = "/usr/share/i18n", when = "macos" },
 ]

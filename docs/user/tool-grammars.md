@@ -163,7 +163,7 @@ when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 including `git -C ~/src/project push -f`. The command exits with status `126`:
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [policy: no_force_push]: Force pushes are not allowed.
+strands-shell: effect denied: policy denied this operation on 'git' [policy: no_force_push]: Force pushes are not allowed.
 ```
 
 `git push --dry-run -f` doesn't have the effect, because `--dry-run` removes it, so the forbid
@@ -202,7 +202,7 @@ git grammar:
 command = ["cargo"]
 
 [tool.cargo.filesystem]
-read  = ["~/src/project", "~/.cargo", "~/.rustup"]
+read  = ["~/src/project", "~/.cargo/bin", "~/.cargo/registry", "~/.rustup"]
 write = ["~/src/project/target"]
 
 [tool.cargo.grammar]
@@ -214,6 +214,11 @@ program = "cargo"
 [tool.cargo.grammar.shell.test]
 usage = "cargo test"
 ```
+
+The `read` list names the folders cargo reads inside `~/.cargo`, not `~/.cargo` itself. That
+folder also holds cargo's login file, `~/.cargo/credentials.toml`, and a grant on a folder reaches
+every file in it. Box refuses a path that does not exist, and `~/.cargo/registry` appears only after
+cargo first downloads a crate. On a new install, run `mkdir -p ~/.cargo/registry` first.
 
 With rustup, `~/.cargo/bin/cargo` is a link to `rustup`, and so are `rustc` and `cargo-clippy`.
 The cargo grammar decides only the name `cargo`. A spawn of `rustc` or `cargo-clippy` is still a
@@ -282,7 +287,7 @@ doesn't declare, such as `--delete` in `git push --delete origin main`, or a val
 doesn't allow it. With no rule that names it, it's denied:
 
 ```text
-strands-shell: effect denied: policy denied this operation on '/usr/bin/git' [default-deny]: No permit policy matched this request.
+strands-shell: effect denied: policy denied this operation on 'git' [default-deny]: No permit policy matched this request.
 ```
 
 To allow commands the grammar doesn't model, permit `unmodeled` by name. That permit allows every

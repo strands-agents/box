@@ -402,7 +402,7 @@ scheme. Put it on the route in the profile, and name the agent's variable in `se
 plugin's `[run] command` is `${{ inputs.<name> }}` for its `program` input, which `[options]` can set to
 another path, and one argument holds `{ref}`. A profile file that runs by its path holds no `[secret-source.<scheme>]`, and in `[options]` it sets no plugin's `program` input, and a plugin's other input only when it is a `bool` or the plugin lists its `values`: use a plugin in `~/.strands/box/plugins/<name>/`, the program on `PATH`, or a profile in `~/.strands/box/profiles/<name>/`. Such a file lists no plugin whose `[inputs]` or `[run] command` reads `${{ profile }}` or `${{ profile.file }}`, which there name that file and its folder: write a fixed path in the plugin. A plugin's `[run] command` and its own `[inputs]` read only the plugin's inputs, and no
 pack and no second plugin declares one of them. A `[secret-source.<scheme>]` in the profile reads no input: write its
-program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. Each element that holds `{ref}` passes the same checks with the name of each reference of that scheme in place of `{ref}`, read from `/` when it is a relative path. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
+program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. Each element that holds `{ref}` passes the same checks with the name of each reference of that scheme in place of `{ref}`, read from `/` when it is a relative path. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env`, an argument, or another setting, such as a header, its `url`, or a local server's `cwd`, is
 left out. A `[[storage.files]]` row whose `source` is, holds, or lies in a path that a plugin's
 `[protect] paths` names, or that a profile's source lists in `reads` or `deny`, fails.
 Neither file sets run-owned `name`, `box_dir`, `workspace`, `policy`, or `[telemetry.records]`.
@@ -443,7 +443,8 @@ extends both instead.
 
 Conditions apply after merging. A false `when` on a table removes everything merged into that
 table, including another file's additions. Put conditions on the narrowest entry or value that
-should change.
+should change. A pack cannot put `when` on its whole `[egress]` or
+`[telemetry]`, or name a route or a target `value`.
 
 ## Experimental native filesystem policy
 
@@ -659,7 +660,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | `storage.<dir>` | A directory declared in `[storage] directories`; in a tool table, the tool's own storage directory of that name comes first |
 | `inputs.<name>` | An input's resolved value |
 | `root`, `root.parent`, repeated `.parent` | Folder of the real executable, or its ancestors. In a tool pack it refers to that tool; inside `[agent]` it refers to the agent program. No other step is supported. |
-| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool |
+| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool; when the host lacks the program or the box can't run it, the run stops with the reason |
 | `cache` | In a tool table, `${{ workspace }}/.cache/<tool>`; for an MCP launcher it is a separate cache in profile storage |
 | `macos.developer_dir`, `macos.toolchain`, `macos.sdk_root` | Selected Apple developer directory, compiler directory, and SDK. Use only under `when = "macos"`. Discovery failure skips the tool that needs them. |
 
@@ -700,7 +701,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
-can change it; name the real path. A missing required path can resolve but
+can change it; name the real path. For a profile file that runs by its path, a path through a link that can
+have come with its project fails too. A missing required path can resolve but
 Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
 with its text. Use an entry table for a path that is optional or
 conditional:
@@ -872,11 +874,20 @@ Box generates policy for the project (as `[project] access` allows), declared st
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
 `shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
-metadata `forbid` is the operator's to add. Box refuses write grants to trusted
+without `shell_commands` the shell runs no command. Box generates no cloud metadata block. Each
+shipped policy forbids link-local addresses, which covers the common metadata address, in a rule
+whose `@id` ends in `_link_local`; keep it. A Scoped or Locked copy made by an earlier `box` lacks
+that rule, so check, and offer to add it. Any other metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.
+
+When an earlier box could write a program, a file in a command, an MCP settings file, or the profile
+file that a run uses, `box run` asks the operator, and stops without a terminal. Do not answer for the
+operator. To avoid the question in later runs, keep such files outside the writable locations of every
+profile. `box run <path>` also asks about each new version of that profile file, its rule files, and the hooks and MCP
+settings files that can have come with it,
+and stops without a terminal. That answer is the operator's too, so do not add `--no-ask`, which skips
+this question, unless the operator tells you to.
 
 When investigating a runtime denial, use the action and resource in the run's `records.jsonl`:
 `fs:*` may need the relevant filesystem grant and shell rule, network calls need a route, and
@@ -930,6 +941,8 @@ input of its own, or uses `${{ tool.git.root }}`.
 | `network` | `contain_egress = false` lets the tool and the programs it starts connect directly, outside the gateway and policy, with no gateway credential; for a client the gateway cannot carry; the key alone does not enable SSH for `@box/git`, which still rewrites GitHub SSH remotes to HTTPS and grants no `ssh`, and Box Core refuses any grant in `~/.ssh`; a condition goes on the value, `contain_egress = { value = false, when = "..." }`, not on the table; never on a general client or an interpreter; only a profile writes it, as `[tool.<name>.network]`, and every pack that holds `[network]` or `[tool.<name>.network]` is refused |
 | `storage` | The tool's own storage: `directories` at `<storage>/tool/<tool>/<dir>`, shared by every workspace of the profile, with no grant or permit for the agent; the tool reaches each one through its own `read` and `write` entries. `[[storage.files]]` rows here take `source` (a host path), `target` (a tool directory and names below it), and `mode`. Each row must name its `mode`. `"copy"` copies the source into the tool's storage and takes every key of an agent copy row. `"link"` makes one read-only link to the source. `"link-children"` makes a real folder with one read-only link for each entry inside the source folder, and if the source is a file the box does not start. Each run links the source in, points a moved link at the new source, and removes a link whose source is gone. A source in the workspace, storage, `~/.strands/box`, or a write grant is refused. Two rows of one tool cannot have equal or nested targets, a copy and a link included |
 | `native-filesystem-policy` | In a profile's `[tool.<name>]` only, override the global [experimental native filesystem policy selection](#experimental-native-filesystem-policy) for this tool |
+| `grammar` | The program's tool grammar, as `[tool.<name>.grammar]` in a profile or a pack that is not a tool pack; pair each forbid on an action or effect with an unconditional forbid on `unmodeled`, or one extra option lets the command through |
+| `dependency` | A list of other tables; it changes nothing about the run |
 | `env`, `filesystem`, `when` | Configure the tool's own environment, file access, and condition |
 
 List each layout that can hold the program, such as `installation = ["node", "homebrew"]`.
@@ -1004,8 +1017,9 @@ Active rows cannot have equal or nested targets. A profile row does not replace 
 row. Disable the pack's copy through its controlling input before adding your own for that
 target. For example, `claude.import-settings = false` disables the shipped Claude settings copy.
 
-Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A folder's links
-are followed only when their targets pass the same checks; unreadable entries are omitted and
+Copy sources cannot be in the project, `~/.strands/box`, or locations writable by the workload. A source reached
+through a link there counts as absent when `optional = true`, and is an error otherwise, unless storage
+already holds a copy and the row has no `sync` or `fill`. A folder's links are followed only when their targets and each step on the way pass the same checks; unreadable entries are omitted and
 reported. Box does not inspect files for credentials. Copy selected safe keys from mixed
 settings files rather than copying credential files or entire credential-bearing folders.
 
@@ -1015,7 +1029,7 @@ settings files rather than copying credential files or entire credential-bearing
 | `mode = "link"` | Only in a tool's own storage. No copy: one read-only link to the host path, which each run brings up to date. |
 | `mode = "link-children"` | Only in a tool's own storage. No copy: a real folder with one read-only link for each entry inside the host folder. Each run adds links for new entries and removes links whose entry is gone. |
 | `mode = "copy"` | The default in an agent row. A tool row must write it. A tool row's copy is in the tool's own storage, and the agent cannot reach it. A link mode on an agent row is refused. |
-| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Avoid this for agent-maintained memory. |
+| `sync = true` | A host file changed since the last copy replaces its stored copy, including any agent edit to that file. Unchanged host files preserve agent edits. Agent-only files and files deleted on the host remain. Avoid this for agent-maintained memory. When the row's `when` turns false, the copy remains; while a file that the record of copies names is still there, each run reports `not copied` with the path to delete. |
 | `fill = true` | Add each `keep` value only if absent; preserve existing values. A target that is a symlink, hard link, or non-file is left unchanged with a reason. |
 | `[[storage.files.set]]` | Rewrite each named value before every run, preserving the rest. Concurrent runs share the file, so the last run's values win. A row with a `when` that does not hold writes nothing and leaves the stored value. |
 | `[[storage.hooks]]` | Replace the hooks of the copy before every run with the hooks of `source` that each run one shell script, or remove them when the row's `when` is false. `kind = "json"` is the file format. `key` is the key path to each hook, with `"*"` for each key or item, and the row owns the value at its first key. `keep-above` names the keys an object above a hook keeps. `only = { key, equals }` selects the hooks that run a command. `command` and `args` name where a hook holds them. `keep` and `drop` name the other fields a hook can hold, and a `drop` entry of `{ key, equals }` accepts only that one value. `[[storage.hooks.set]]` rows give each imported hook its fields, with `${{ script }}` once for the script's real path. `disable-key` names the host's off switch, which the copy gets too. Each script gets one generated `fs:read` permit and no file grant. Agent edits to the hooks do not survive a run. |
@@ -1157,12 +1171,12 @@ configuration. Arguments retain variable references. When a final stdio declarat
 local entry's executable filename and arguments, the entry gets the bare filename and omits `env`
 and variable-name forwarding fields, whatever directory its command named. It also omits them when its `env`, as written, holds the
 operator's value of a variable that a secret source's `pass-secret-env` entry covers, a prefix entry
-such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. A matching server name
+such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. An entry, local or remote, loses each other field that holds such a value, and one whose `url` holds it is not imported; its server is left out, and so is a remote server whose key variable holds such a value. The value is found as written, percent-encoded, or in a base64 word, each also after `box` fills in a variable of an `env` value, a `command`, or a remote key, and with `${NAME:-default}` or `{env:NAME:-default}` read as `default`, and in no other form. A matching server name
 or partial wildcard overlap is insufficient. Other entries retain their environment fields
 without host variable expansion, so literal keys in those fields remain visible to the agent, and
 the skip line says so when a profile table with `type` replaces the entry. A saved import keeps the
 fields it was written with until the operator refreshes it.
-Remote entries retain plain headers and variable references. Import copies no other host settings
+Other remote entries retain plain headers and variable references. Import copies no other host settings
 and grants no permissions.
 
 Local command collisions compare the executable's filename and arguments. Different installation
@@ -1172,7 +1186,9 @@ An exact command takes precedence when a call also matches a wildcard command.
 
 ### Refresh saved MCP configuration
 
-The host configuration is read on every run to decide permissions. Editing the saved agent
+The host configuration is read on every run to decide permissions. A host file reached through a link
+in the project or in a location writable by the workload is not read, and the run reports why.
+Editing the saved agent
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 

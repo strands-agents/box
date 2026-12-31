@@ -451,28 +451,43 @@ work in this order:
 
 1. **Read.** Each row's `file` is JSON or TOML, as its `kind` says. `box` follows the `key` list to a
    table of servers by name. A missing file or key gives no servers. A file that fails the source
-   check, or that is, holds, or lies in a `reads` or `deny` path of a declared secret source, or
-   that does not parse, is not read, and the report names it with the reason. A later
+   check, a step on the way to it included, or that is, holds, or lies in a `reads` or `deny` path
+   of a declared secret source, or that does not parse, is not read, and the report names it with
+   the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   once. A skipped declaration supplies no generated MCP table or policy. An `npx` server is not imported
+   either when `box` doesn't know a word of its command, or when a package, a program, or the `.npmrc` of
+   the project makes it unclear ([profile-language.md](profile-language.md#launcher-packs)). Any other imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
    the `variable-names` role, so the agent cannot read their keys. The entry also loses `env` and those fields when its
    `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or sets
-   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. A profile table with a `type`
+   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. An entry, stdio or not, loses each other field that holds that value, such as a header, `cwd`, or `command`, whatever skips its server. This includes an `args` or `env` that is no list or table of strings. It is not written when its `url` holds the value, or when it is no table and holds it (`mcp::agent_copy`). A file that is left with no server to import for that reason still has its saved settings compared, and nothing is written to it (`Config::copy_if_absent`). The name of the entry is not read. A profile table with a `type`
    that replaces an entry that keeps environment fields and does not match it adds that to the skip line.
 2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`,
    `disabled`, and each field the row's `env-var-locations` gives a role. Every other field passes
    through: it stays in the agent's configuration, `box.toml` never holds it, and it keeps no
-   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). An
+   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), with
+   one exception. A server is skipped when a field of it, a field that `box`
+   reads included, holds the operator's value of a variable that a `pass-secret-env`
+   entry covers, a prefix entry included: in its name, in a string, or in a key of a table, at
+   any depth, such as a header, the `url`, or a stdio server's `cwd`. The `args` and `env` of a
+   stdio server have the checks of the rows below instead. `mcp::holds_setting` makes this check after the
+   checks of `enabled` and `disabled`, and before each check that names a value in its reason.
+   The reason names the field and the key of the string that holds the value, such as
+   `headers Authorization`, the variable, and the source, and never the value: a key that holds
+   the value is left out, and a field whose name holds it is `field name`. The reason for a stdio
+   server ends as the rows below do. The comparison is
+   the one of the `env` row below: the value is a part of the text. An
    explicit `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A
    server with `enabled = false` or `disabled = true`, or with a field of the other transport
    (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
    skips it. `Role::is_local` identifies local roles. A field with a remote role on a stdio
    server skips it when `mcp::keys` reads a variable in that field or cannot read it. A field
-   with a remote role and no variable passes through
+   with a remote role and no variable passes through, unless it holds the value that the
+   exception above names
    ([decisions.md](decisions.md#a-detected-server-carries-no-credential)).
 3. **stdio.** The server's `env` and the variables in its fields follow this table, in order
    ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). Each rule that skips a
@@ -481,8 +496,8 @@ work in this order:
    | In the server's configuration | `box` | Why |
    | --- | --- | --- |
    | A variable that a `pass-secret-env` entry of a declared secret source covers, a prefix entry included: a name in a `variable-names` field, or a variable that a `references` field writes in the row's `env-var-syntax`, set or not | Skips the server (`mcp::reads_credential`), and the reason names the variable and the source. | The variable is a vault credential, and `box.toml` would hold its value. Box Core does not compare a workload's `env` with the vault's credentials, so this check keeps it out. |
-   | An `env` value, after `box` fills it in, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, such as a pasted token or another variable with the same value | Skips the server (`mcp::holds_credential`), and the reason names the `env` name, the variable, and the source. Its entry in the agent's configuration loses its environment fields, as for a declared server, and so does the entry of any stdio server whose `env`, as written, holds that value, whatever skips it (`mcp::imports_credential`). For a prefix entry, such as `OP_SESSION_*`, `Sources::env_with_prefix` lists each variable that starts with the prefix. Box Core does not look for these values, so this is the only check. | As above. |
-   | An argument, as written, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, with or without a variable beside it | Skips the server (`mcp::holds_argument`), before an argument with a variable becomes `*`. The reason names the place of the argument, the variable, and the source, and never the argument. Its entry in the agent's configuration loses `args`, whatever skips it (`mcp::imports_argument`). The comparison is the one of the `env` row: the value is a part of the text. `box` compares no header and no `url` of a remote server, and [limitations.md](../../cli/limitations.md#mcp-servers-in-the-box) names that gap. | The value would be in the `command` of `box.toml`, or, beside a variable, reach the server through the agent's invocation, and it would be in the agent's configuration. |
+   | An `env` value, after `box` fills it in, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, such as a pasted token or another variable with the same value. A value holds it as written, in percent-encoded form (`%XX`), as a URL carries a `/` or a `+` (`mcp::percent_unescaped`), or in a base64 word, as an `Authorization: Basic` header or a query value carries it (`mcp::base64_words`, in which a word is a run of letters, digits, `+`, `/`, `-`, and `_`, of two or more, or a part of one between two `/`, and which also reads the text with each `%XX` read as its byte). Each form is also read with every `${NAME:-default}` or `{env:NAME:-default}` replaced by `default` (`mcp::with_defaults`), again until none is left, so a default inside a default is read too. No other form is read: not a value encoded twice, hex, a base64 word split over lines, or the content of a file that a setting names. The operator's value is compared whole, whatever its length, without leading or trailing white space, and this holds for each comparison of `mcp::held_credential`: an `env` value, an argument, a setting of a remote server, and the variable of a remote key | Skips the server (`mcp::holds_credential`), and the reason names the `env` name, the variable, and the source, and no `env` name that holds the value. The check reads `env` as written first, and then each value as `box` fills it in (`mcp::local_env`), before a reason prints the value and before the box keeps a variable that it sets itself, such as `HTTPS_PROXY`. `command` is compared after `box` fills it in too. So no other reason prints a name or a value that holds it. Its entry in the agent's configuration loses its environment fields, as for a declared server, and so does the entry of any stdio server whose `env`, as written, holds that value, whatever skips it (`mcp::imports_credential`). For a prefix entry, such as `OP_SESSION_*`, `Sources::env_with_prefix` lists each variable that starts with the prefix. Box Core does not look for these values, so this is the only check. | As above. |
+   | An argument, as written, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, with or without a variable beside it | Skips the server (`mcp::holds_argument`), before an argument with a variable becomes `*`. The reason names the place of the argument, the variable, and the source, and never the argument. Its entry in the agent's configuration loses `args`, whatever skips it (`mcp::agent_copy`). The comparison is the one of the `env` row: the value is a part of the text. | The value would be in the `command` of `box.toml`, or, beside a variable, reach the server through the agent's invocation, and it would be in the agent's configuration. |
    | An `env` name that a `pass-secret-env` entry of a declared secret source covers, a prefix entry included, whatever its value | Skips the server (`mcp::sets_credential`), and the reason names the `env` name and the source. Its entry in the agent's configuration loses its environment fields (`mcp::imports_credential`). | The server would hold a vault credential, such as a pasted `OP_SESSION_<account>` session. |
    | A variable in `command` or `env` with the `references` role: `NAME` in a form of the row's `env-var-syntax`, or `${NAME:-default}` | Fills it in from the operator's environment (`mcp::expand`), in one pass, so a filled-in value is not read again. An empty value counts as set. | Claude Code does the same on the host. |
    | A value in a `references` or `header-references` field that starts with the row's `command-prefix`, or holds an escape of a form with no closing text (`$$`, or `$` before the prefix) | Skips the server (`mcp::unread`). | `box` cannot supply what the command prints, and does not read the escape as the harness does. |
@@ -496,8 +511,9 @@ work in this order:
    | `PATH` | Skips the server. | The server and its helpers use the operator's `PATH`; a server-specific value can select different programs. |
    | `~` or `~/` at the start of an `env` value that `references` fills in | Starts the value with the operator's home. A value copied as written keeps its `~`. | Claude Code's rules fill it in. |
    | A relative `HOME` or `TMPDIR` | Skips the server. A full path is copied wherever it points. | Box Core refuses a relative one. A full path is the operator's choice. |
-   | Any other `env` value, after `box` fills it in, with a path in it. `box` splits the value at `:`, `;`, `,`, `=`, `@`, a quote, and white space. It also reads the value whole, and each part between `:` or `;` whole, so that a folder name with a space stays one path. A part is a path when it starts with `/`, `./`, `../`, or `~/`, or is `~`. | Skips the server (`mcp::writable_path`) when a part starts with `./`, `../`, or `~/`, or when a part is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `Refusals::inside` answers that from the roots that refuse the server's program and each `PATH` directory. A `~/` that `box` did not fill in reaches the server as written, and a program reads it as a path that is not a full path. A full path anywhere else is copied, and so is a folder that holds one of those places, such as the operator's home. | A program loads code from the files and folders that its variables name, and a path that is not a full path starts from the workspace, where each server starts. The check reads where a value points, so it needs no list of names, and a URL such as `file://` is read by its path. |
+   | Any other `env` value, after `box` fills it in, with a path in it. `box` splits the value at `:`, `;`, `,`, `=`, `@`, a quote, and white space. It also reads the value whole, and each part between `:` or `;` whole, so that a folder name with a space stays one path. A part is a path when it starts with `/`, `./`, `../`, or `~/`, or is `~`. | Skips the server (`mcp::writable_path`) when a part starts with `./`, `../`, or `~/`, or when a part is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `Refusals::inside` answers that from the roots that refuse the server's program and each `PATH` directory. A `~/` that `box` did not fill in reaches the server as written, and a program reads it as a path that is not a full path. A full path anywhere else is copied, and so is a folder that holds one of those places, such as the operator's home. | A program loads code from the files and folders that its variables name, and a path that is not a full path starts from the workspace, where each server starts. The check reads where a value points, so it needs no list of names, except for the `uv` variables of the next row. A `file:` URL, in either case, is read by its path too (`mcp::file_url_paths`): the text after the host, if it names one, with each `%XX` read as its byte, because a program reads `file://localhost/...` and a letter written as `%XX` as the same file. The path is read whole and to each place where the URL can end: white space, `,`, `;`, a quote, `?`, and `#`. Each full path is also checked with `.` and `..` taken out as written (`mcp::without_dots`), because a URL and some programs, `uv` among them, read `/absent/../project` as `/project` though no folder `absent` exists. |
    | Any other `env` value that is a list of paths with `:` or `;` between them: each part is a path, `.`, `..`, or empty, or the name ends as the name of a path does, in either case ([the endings](../../cli/troubleshooting.md#an-mcp-server-has-no-automatic-declaration)). A value with `://`, a number, and `true`, `false`, `yes`, `no`, `on`, and `off` are no list. | Skips the server when a part is not a full path. Under a name with one of those endings, the reason says that `box` reads the value as a path by its name. | A plain word in a path list, such as `lib`, and an empty part both lead into the workspace. A plain word under any other name is copied, because `box` cannot tell a folder from a mode or a repository name. |
+   | A value of a variable that tells `uv` where to get a package or what to run it with (`mcp::PACKAGE_SOURCES`, [the names](../../cli/troubleshooting.md#an-mcp-server-has-no-automatic-declaration)), with white space or `,` between its parts. In `UV_INDEX` and `UV_DEFAULT_INDEX`, a part can open with the name of an index and `=` (`mcp::names_index`). | Skips the server (`mcp::relative_source`) when a part is neither a full path nor a URL that starts with `http://`, `https://`, or `file:/`, with the reason of a name that `box` reads as a path. `UV_CONFIG_FILE` and `UV_ENV_FILE` take a full path only (`mcp::FILE_SOURCES`). `UV_PYTHON` is one value, not a list, and takes a full path or one to three numbers of one or two digits with `.` between them (`mcp::names_version`). In the others, an empty part counts, so a space after a `,` skips the server. A part that passes is checked as in any other value. | `uv` takes a package from the folder, the index, or the settings file that these name, takes the versions to install from a file of overrides or constraints, sets the server's variables from an environment file, and runs the package with the Python it is given. A server starts in the workspace because it works on the project there, so `box` checks the value and leaves the folder as it is. `uv` reads a Python request that is not a version it knows, such as `venv`, `python`, `3x`, or `3.*`, as a folder of the workspace, and so it does with a number above 255, such as `3.256`, so only short numbers pass. It reads every other form, such as `wheels`, `x=/wheels` outside the two index variables, or `a://wheels`, as a path that starts in the workspace, where the server starts. It splits each variable at its own separator and trims nothing, so `box` splits at both and passes no empty part. A full path with a space or a `,` in it is skipped as well, except in `UV_PYTHON`. A URL and a full path that the box cannot write stay the operator's choice of an index. |
    | An `env` value that opens with `-` or `--` and a letter, after any white space | Checks each path in it as in any other value, but reads it as no list of paths. When it passes, copies it, and the report names the variable in a `did not check` line (`Servers::option_lines`). | The value holds options, such as `JDK_JAVA_OPTIONS` does, and `box` reads no option. An option can load code by a plain word, which `box` does not see as a path, and [limitations.md](../../cli/limitations.md#mcp-servers-in-the-box) names that gap. |
    | An argument that holds `${`, `{env:`, or the opening part of a form of `env-var-syntax`, with or without `references` (a form with no closing text, such as `$NAME`, only with `references` on `args`; the same rule applies to `command`) | Replaces the whole argument with `*` and sets `argument_wildcards = true`. It reads no host variable for that argument. | Core forwards the caller's argument unchanged, including literal variable text. |
    | A literal whole `*` beside a variable argument | Skips the server. | Core would interpret both as wildcards. With no variable arguments, the star stays literal and the flag is omitted. |
@@ -515,13 +531,14 @@ work in this order:
    runtime that runs a script or a package (`mcp::RUNTIMES`: `node`, `deno`,
    `bun`, `ruby`, `perl`, `php`, `java`, `uv`, `pipx`, `npm`, `pnpm`, `yarn`). Relative command
    paths and `~` command paths are refused. The program, its real
-   file, and the interpreter its `#!` line names must lie outside the workspace, the run's
-   storage, `~/.strands/box`, and each write grant. So must each full `PATH` directory, because the
+   file, and each full path in the lines of its `#!` chain, with each link on the way, must lie outside the
+   workspace, the run's storage, `~/.strands/box`, and each write grant. So must each full `PATH` directory, because the
    server inherits `PATH`. A relative or empty `PATH` entry finds programs in the workspace, so the
    compile step drops it from the `PATH` of each stdio server that inherits the operator's `PATH`
    (see [What Box Core receives](#what-box-core-receives)). Absolute executable paths also pass
    `mcp::stays`, which checks intermediate links against those writable roots.
-   `mcp::detect` does not check argument paths, and `compile::refuse_reach` treats the later
+   `mcp::detect` does not check argument paths, except for what `npx` runs (`npx::unclear_package`), and
+   `compile::refuse_reach` treats the later
    `command` elements of a detected server as arguments when no profile table extends it
    (`mcp::Detected::extended`). So a server with a
    project file in its arguments, such as
@@ -554,7 +571,8 @@ work in this order:
    `mcp::keys` reads each variable that a field with a role names
    ([profile-language.md](profile-language.md#mcp-servers) lists the roles). A
    `header-references` value with no variable is left to the agent, which sends it as on the
-   host ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
+   host, unless it holds the value that the exception of step 2 names
+   ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
    is not checked because it never becomes `secret.header`. Header names that carry a variable
    must be RFC 7230 tokens, the rule Core checks `secret.header` by: letters, digits, and
    `` !#$%&'*+-.^_`|~ ``, and not empty. A
@@ -587,7 +605,8 @@ work in this order:
    variable a route binds (`env://<VAR>` or `secret.env`, `mcp::key_variable`); a server whose
    variable the profile's `[agent.env]` sets (Box Core writes the agent's variables over the
    placeholders); and a server whose variable a `pass-secret-env` entry of a declared source
-   covers (Box Core refuses that `env://` reference). So is
+   covers (Box Core refuses that `env://` reference), or whose variable holds the operator's
+   value of one, alone or with the header text before it, `Bearer ` included. So is
    a server whose profile table with no `type` sets a `secret` that adds to or changes the
    detected one, because a profile key goes only to the `destinations` of a server the profile
    declares, and a detected server's host comes from the agent's settings. So is a later server whose variable an
@@ -690,9 +709,10 @@ program search. It also refuses a workspace that holds the run directory or lies
   server. An unextended detected server's arguments are exempt. The message names the table.
 
 **Program inputs.** A `program` value lies in the workspace, the run's storage, or `~/.strands/box`.
-`box` compares the path as written and its real path with each root as given and its real path.
-After the resolve, it also refuses a value that lies, as written or real, under a resolved
-`write` or `write_file` entry of the agent, a tool, or a stdio MCP server, or under a storage
+`box` compares the path as written, its real path, and each link on the way with each root as given
+and its real path.
+After the resolve, it also refuses a value that lies, as written, as real, or through a link on the
+way, under a resolved `write` or `write_file` entry of the agent, a tool, or a stdio MCP server, or under a storage
 directory. The [program search](profile-language.md#program-search) refuses when it finds no
 candidate it can run, and lists each candidate it passed over and why.
 
@@ -703,6 +723,9 @@ candidate it can run, and lists each candidate it passed over and why.
 - A `[[storage.files]]` source is, holds, or lies in the workspace, the run's storage, `~/.strands/box`
   (except `box`'s own packs), a write grant, or a `reads` or `deny` path of a declared secret
   source, as written or real. A tool's link row stops the same way.
+- A source that is not `optional` passes through the workspace, the run's storage, `~/.strands/box`,
+  or a write grant on the way to a file outside it, and its copy is not in storage, or the row has
+  `sync` or `fill`.
 - A source that is not `optional` is missing, and its target is not in storage.
 - Two rows name one target, or one target lies inside another. When one row has a `when`, the
   error names both targets and the input that turns that row off.
