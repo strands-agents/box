@@ -2633,10 +2633,6 @@ fn only_a_shipped_pack_sends_a_saved_key_to_a_host() {
             "`[telemetry.mine]` names a key saved in the agent",
         ),
         (
-            format!("[mcp.mine]\ntype = \"http\"\n{mine}secret = {{ {named} }}\n"),
-            "`[mcp.mine]` names a key saved in the agent",
-        ),
-        (
             format!("[egress.mine]\n{mine}{login}"),
             "only a pack that box ships holds `[egress.mine] login`",
         ),
@@ -2653,6 +2649,15 @@ fn only_a_shipped_pack_sends_a_saved_key_to_a_host() {
                 "{profile}: {said}: {printed}"
             );
         }
+    }
+    // a pack holds no such table
+    write(&format!(
+        "[mcp.mine]\ntype = \"http\"\n{mine}secret = {{ {named} }}\n"
+    ));
+    for profile in ["saved", &by_path] {
+        let (shown, printed) = saved.show(profile, &workspace);
+        let said = "`[mcp.mine]` names a key saved in the agent";
+        assert!(!shown && printed.contains(said), "{profile}: {printed}");
     }
     let changed = "the key saved in saved for acme, because this profile has no route for it or \
                    changes the one that box ships";
@@ -2703,7 +2708,8 @@ fn saved_keys_that_an_earlier_box_could_write_wait_for_a_yes() {
     let run = || command().output().expect("box runs");
     let taken = "box: optional routes: acme (saved login)";
     assert!(stderr(&run()).contains(taken), "no box could write it");
-    let writes = format!("{PROBE}filesystem.write = [\"~/data\"]\n");
+    let writes =
+        format!("{PROBE}filesystem.read = [\"~/data\"]\nfilesystem.write = [\"~/data\"]\n");
     scene.profile("writer", &writes, PROBE_POLICY);
     succeeded(&saved.run("writer", "true"));
     let question =
