@@ -622,9 +622,10 @@ The gateway reads a request's body as UTF-8. It refuses the same way a request t
 server whose `Content-Type` names any other charset, such as `charset=utf-7` or
 `charset=iso-8859-1`, in any `Content-Type` header the request carries. Send
 `Content-Type: application/json`, with no charset or with `charset=utf-8`.
-The gateway reads the body as its bytes arrive. It does not decode a request's
-`Content-Encoding`, such as `gzip`, and it forwards that header and the body unchanged, so send
-requests to an HTTP MCP server without a `Content-Encoding`.
+The gateway reads the body as its bytes arrive and does not decode it. It refuses the same way a
+request to an HTTP MCP server that names a `Content-Encoding` other than `identity`, such as
+`gzip` or `br`, in any `Content-Encoding` header the request carries. Send the body without a
+`Content-Encoding`.
 A `tools/list` request must also have `jsonrpc = "2.0"`, a string or integer identifier, and a
 string cursor when present. A repeated or invalid `Mcp-Session-Id` header also causes refusal.
 

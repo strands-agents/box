@@ -241,6 +241,15 @@ async fn run_l7_legs(
             WorkloadResponse::refusal(403, b"MCP frame refused"),
         ));
     }
+    // The frame is also read as the bytes the request carries. A server that decodes them under
+    // a `Content-Encoding` the request names could find another frame, so that request is
+    // refused the same way.
+    if mcp && crate::capability::content_encoding(&req.headers).is_some() {
+        return Ok(refuse(
+            &format!("MCP frame refused: {CONTENT_CODING_REASON}"),
+            WorkloadResponse::refusal(403, b"MCP frame refused"),
+        ));
+    }
     // Remote MCP door: if this destination is a configured MCP server, classify the JSON-RPC frame
     // so the `mcp:call` gate can run alongside `http:request`. The `server` is config-assigned (the
     // matched host's name), never read from the body, so an agent cannot borrow another server's
@@ -891,6 +900,12 @@ fn parse_list_request(body: &[u8]) -> std::result::Result<ListRequest, &'static 
 const OTHER_CHARSET_REASON: &str = "an MCP request whose Content-Type names a charset other than \
      UTF-8 is refused: the box reads the body as UTF-8 and a server could read it as another \
      message, so the box cannot judge it";
+
+/// Why an MCP request that names a `Content-Encoding` other than `identity` is refused, in fixed
+/// words: the name is the workload's text, and stays out of the reason.
+const CONTENT_CODING_REASON: &str = "an MCP request that names a Content-Encoding other than \
+     identity is refused: the box reads the body as it is sent and a server could decode it into \
+     another message, so the box cannot judge it";
 
 /// Whether any `Content-Type` header of a request names a charset other than UTF-8.
 fn names_other_charset(headers: &HeaderMap) -> bool {
