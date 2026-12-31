@@ -312,6 +312,29 @@ mod tests {
             ("application/json; charset='", &["'"]),
             ("application/json; charset='utf-8", &["'utf-8"]),
             ("application/json; charset=''", &[]),
+            // Spaces and quotes around a name are dropped wherever they stand, and the text kept
+            // after a closing quote ends at the next `;`, without the spaces before it.
+            (
+                "application/json; charset=\"utf-8\"x ; y=1",
+                &["\"utf-8\"x"],
+            ),
+            (
+                "application/json; charset=\"utf-8\" , text/plain",
+                &["utf-8"],
+            ),
+            (
+                "application/json; charset=\" \", text/plain",
+                &["\", text/plain"],
+            ),
+            (
+                "application/json; charset=\"'utf-16'\", text/plain",
+                &["utf-16"],
+            ),
+            ("application/json; charset=\"utf-8 ", &["\"utf-8"]),
+            ("text/plain; charset=\" 'utf-16' \"", &["utf-16"]),
+            ("text/plain; charset=\"' utf-16 '\"", &["utf-16"]),
+            // The first `,` ends the name when a `/` stands anywhere after it.
+            ("text/plain; charset=utf-8,utf-7, text/plain", &["utf-8"]),
             // A quote that is not the first character of the value does not open one.
             ("application/json; charset=utf-8\";utf-7\"", &["utf-8"]),
             ("application/json; charset=x\"utf-7\"", &["x\"utf-7"]),
