@@ -2342,12 +2342,7 @@ fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_ro
 
     let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
     let host = "s3.us-west-2.amazonaws.com";
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signed = DestinationPattern::parse(&format!("{host}:443/@bucket/")).unwrap();
     let signer = Arc::new(
         Vault::open(
@@ -2504,12 +2499,7 @@ fn a_rerouted_request_on_a_host_another_route_names_loses_its_range_fields() {
     let original = "api.files.test";
     let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -3728,12 +3718,7 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
     let host = "s3.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     // The request spells the route's `@` percent-encoded.
     let signed = DestinationPattern::parse(&format!("{host}:{port}/@bucket/")).unwrap();
     let signer = Arc::new(
