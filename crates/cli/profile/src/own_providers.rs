@@ -326,7 +326,6 @@ impl<S: Sources> Split<'_, S> {
         }
         let shipped = shipped_secrets(self.layers, name);
         let key = self.key(table, name, written, &shipped, number)?;
-        let header = row.key_header(written, name, self.layers)?;
         let mut secrets = self.header_keys(row, written)?;
 
         let mut block = written.clone();
@@ -334,6 +333,7 @@ impl<S: Sources> Split<'_, S> {
         let has_own_key = row.names_a_key(written) || !is_alone;
         let mut is_served = address.is_none() && !has_own_key;
         if let Some((reference, mut variable)) = key.filter(|_| !is_served) {
+            let header = row.key_header(written, name, self.layers)?;
             // without an address, the header is the one of the route that `box` ships
             let header = match address {
                 Some(_) => header.ok_or(NO_HEADER)?,

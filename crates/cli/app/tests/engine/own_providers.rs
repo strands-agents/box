@@ -645,7 +645,7 @@ fn a_provider_that_box_cannot_bring_in_stays_out_with_its_reason() {
             "it names a key of its own and no address".into(),
         ),
         (
-            json!({"api": "made-up-api", "at": {"url": "https://own.example"}}),
+            json!({"api": "made-up-api", "at": {"url": "https://own.example", "key": "{env:KEY}"}}),
             no_header.into(),
         ),
         (
@@ -739,7 +739,7 @@ fn an_address_gets_one_key() {
         "e": at("bearer-api", "https://gateway.example:80/v1", "{env:KEY}"),
         "f": at("bearer-api", "https://route.example", "{env:KEY}"),
         "g": at("bearer-api", "https://server.example", "{env:KEY}"),
-        "h": {"api": "bearer-api", "at": {"url": "http://203.0.113.7:8000/v1"}},
+        "h": {"api": "an API that the pack does not name", "at": {"url": "http://203.0.113.7:8000/v1"}},
         "i": at("bearer-api", "https://query.example", "{env:KEY}"),
         "j": at("header-api", "https://gateway.example/v10/", "{env:TEAM}"),
         "k": at("bearer-api", "https://gateway.example/v1/below/", "{env:KEY}"),
