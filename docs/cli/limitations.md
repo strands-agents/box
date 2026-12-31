@@ -448,37 +448,50 @@ opens:
   server. Use `https://` for every remote server, because a key written into an `http://` server's
   settings goes out unencrypted. A local server holds your key as it does on your machine.
 - **Project code can run with a local server's keys.** A server can load code from your project. If
-  the agent replaces that code, it runs with the server's keys. `bunx` takes a package that your
-  project already has, and `pnpx` reads the project's pnpm settings. An `npx` server that `box`
-  finds in your agent's settings takes neither. One that your profile declares itself does, until
-  you give it a folder of its own, as the README of the [`@box/npx` pack](README.md#packs) says. So
-  does an entry with an option that points into your project, such as `--prefix`.
-  `box` skips an `npx` server when its package, or an option before it, has a variable, which the
-  agent fills in, and when its package is a path into the project. It also skips one when the project
+  the agent replaces that code, it runs with the server's keys. An argument is enough: with
+  `npx -y tsx ./src/server.ts` or `env sh ./start.sh`, the server is a file that the agent can change, and
+  `box` starts it.
+  `bunx` takes a package that your project already has, and `pnpx` reads the project's pnpm settings.
+  An `npx` server that `box` finds in your agent's settings takes neither. One that your profile
+  declares itself does, until you give it a folder of its own, as the README of the
+  [`@box/npx` pack](README.md#packs) says.
+  `box` starts an `npx` server only when it can tell which package npm runs. That README lists the
+  options and the packages that `box` knows. `box` skips a server with any other, such as a variable,
+  which the agent fills in, or a path into the project. It also skips one when the project
   has a local package of that name, or when only the project's `.npmrc` names the registry. But the
   agent can remove or change what the project holds, such as that line, and then npx downloads what the
-  entry says from the public registry, as it does outside the project. A version in the entry, or
-  `-p` with a version, makes the choice of the package yours, and `npm_config_registry` in its `env`
-  the choice of the registry. A server whose `HOME` is in your project keeps what it writes there,
+  entry says from the public registry, as it does outside the project. `-p` with a version makes the
+  choice of the package yours, and `npm_config_registry` in the entry's `env` the choice of the
+  registry. A server whose `HOME` is in your project keeps what it writes there,
   such as a cached token, where the agent can read it.
 - **A server's variables can change what code it loads.** A library path, such as `RUBYLIB` or
   `NODE_PATH`, and runtime options, such as `JDK_JAVA_OPTIONS`, tell a program where to load code
   from. If one points to a place the agent can write, the agent's code runs with the server's
   keys. So `box` looks for paths in each value of a server's `env`, whatever the variable is
-  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with `./`, `../`, or a `~/` that the
-  agent's settings don't fill in, or lies in
-  your project, the run's storage, `~/.strands/box`, or a folder your profile lets the box write.
-  Under a name that ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of
-  the value must be a full path.
+  called, except `HOME` and `TMPDIR`. It doesn't declare a server when a path there starts with
+  `./`, `../`, or a `~/` that the agent's settings don't fill in, or lies in your project, the
+  run's storage, `~/.strands/box`, or a folder your profile lets the box write. Under a name that
+  ends like the name of a path, such as `RUBYLIB` or `NODE_PATH`, every part of the value must be
+  a full path. Under a name that tells `uv` where to get a package or what to run it with, such
+  as `UV_FIND_LINKS` or `UV_CONSTRAINT`, every part must be a full path or an `http`, `https`, or
+  `file` URL, and `UV_PYTHON` must be a full path or a version such as `3.12`
+  ([the names and their rules](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)).
+  A `file:` URL counts as the path it names.
 
   `box` can't find every path. These pass, so check them yourself:
 
   - A plain word or a path with no `./` in front, such as `lib`, `lib/ruby`, or `@options.txt`,
-    under a name that doesn't end like the name of a path. A program looks for it in your project.
-    With `BUNDLE_GEMFILE=Gemfile` or `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or
-    make it, and the server runs it with its own keys. `box` can't tell such a value from
-    `NODE_ENV=test` or `TZ=America/New_York`. Write a full path outside your project instead.
+    under a name that doesn't end like the name of a path and isn't one of those `uv` names. A
+    program looks for it in your project. With `BUNDLE_GEMFILE=Gemfile` or
+    `RUBYGEMS_GEMDEPS=x/gems.rb`, the agent can change that file, or make it, and the server runs
+    it with its own keys. `box` can't tell such a value from `NODE_ENV=test` or
+    `TZ=America/New_York`. Write a full path outside your project instead. `box` knows the names
+    of `uv` that it lists, and no name of another program that reads a plain word as a file, such
+    as a settings file.
   - A variable that the agent's settings don't fill in, such as `$HOME/lib`.
+  - Arguments. `box` checks a server's `env` only. The same setting given as an argument, such as
+    `--find-links wheels`, `--from ./pkg`, `--with-requirements req.txt`, or `--python venv` for
+    `uvx`, passes, and so does a package written as a path for `uvx`, `bunx`, or `pnpx`.
   - Options. In a value that opens with `-`, `box` checks each path it can see, as in any other
     value, but it doesn't read the options. A file or a folder that an option names with no path
     in front, such as `agent.jar`, passes. `box` declares the server and names the variable:

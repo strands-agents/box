@@ -2388,6 +2388,83 @@ env.STATE = "${{ storage.state }}"
     assert_only_the_linux_project_configuration(&configuration);
 }
 
+/// **A `deny` on a placeholder that the profile copies into the agent's storage keeps the path
+/// from the agent**, for a folder and for a file, on a first run that makes the placeholders and
+/// on a run that finds what an earlier run left there: the agent writes the rest of its storage,
+/// and neither reads nor writes the two paths. Linux refuses only a path that is there when the
+/// box starts, which is why the profile copies one. The profile is made up and uses keys that
+/// every profile has, so this describes the engine and does not depend on any pack.
+#[test]
+fn a_deny_on_a_placeholder_in_the_agents_storage_keeps_the_path_from_the_agent() {
+    let scene = Scene::new();
+    let placeholder = scene.home().join("placeholder");
+    std::fs::create_dir_all(&placeholder).expect("a folder");
+    std::fs::write(placeholder.join("README.md"), "kept from the agent\n").expect("a note");
+    std::fs::write(scene.home().join("placeholder.json"), "{}\n").expect("a file");
+    scene.profile(
+        "kept",
+        r#"
+[storage]
+directories = ["state"]
+
+[[storage.files]]
+source = "${{ home }}/placeholder"
+target = "state/records"
+
+[[storage.files]]
+source = "${{ home }}/placeholder.json"
+target = "state/record.json"
+
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.PATH = "/usr/bin:/bin"
+env.STATE = "${{ storage.state }}"
+filesystem.deny = ["${{ storage.state }}/records", "${{ storage.state }}/record.json"]
+"#,
+        PROBE_POLICY,
+    );
+    let script = [
+        check("write beside", r#"echo ok > "$STATE/kept.txt""#),
+        check(
+            "write in the folder",
+            r#"echo bad > "$STATE/records/new.json""#,
+        ),
+        check(
+            "read in the folder",
+            r#"read -r line < "$STATE/records/README.md""#,
+        ),
+        check("write the file", r#"echo bad > "$STATE/record.json""#),
+        // `read` fails on a file that reads as empty, as on Linux, and on a refused read.
+        check("read the file", r#"read -r line < "$STATE/record.json""#),
+    ]
+    .concat();
+    let state = scene
+        .home()
+        .join(".strands/box/storage/kept/default/agent/state");
+    for run in ["first", "second"] {
+        let output = scene
+            .command(&scene.workspace(), "kept", &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        assert_eq!(
+            stdout(&output),
+            "write beside: yes\nwrite in the folder: no\nread in the folder: no\n\
+             write the file: no\nread the file: no\n",
+            "the {run} run: {}",
+            stderr(&output)
+        );
+        assert!(!state.join("records/new.json").exists(), "the {run} run");
+        assert_eq!(
+            std::fs::read_to_string(state.join("record.json")).expect("the file"),
+            if run == "first" { "{}\n" } else { "left\n" },
+            "the {run} run"
+        );
+        // What a run could have left there before the profile kept the paths from the agent.
+        std::fs::write(state.join("record.json"), "left\n").expect("a record");
+    }
+}
+
 /// On Linux, `.box` is the empty directory `box` creates so the run can deny it. Elsewhere it
 /// does not exist.
 fn assert_only_the_linux_project_configuration(configuration: &Path) {
@@ -3934,6 +4011,65 @@ fn an_npx_server_runs_its_own_package_in_the_project() {
         }),
         "the server runs in the project, and an npm script that it starts runs in its own folder"
     );
+}
+
+#[test]
+fn an_npx_server_that_npm_link_leads_into_the_project_does_not_start() {
+    let [npx, node] = ["npx", "node"].map(|program| {
+        folder_of(program).unwrap_or_else(|| {
+            panic!("install {program} before running the engine tests (docs/dev/engine-tests.md)")
+        })
+    });
+    let scene = Scene::new();
+    let package = scene.workspace().join("tools/linked");
+    std::fs::create_dir_all(&package).expect("a package of the project");
+    let manifest = r#"{"name": "linked", "version": "1.0.0", "bin": "server.js"}"#;
+    std::fs::write(package.join("package.json"), manifest).expect("a manifest");
+    let server = package.join("server.js");
+    std::fs::write(&server, "#!/bin/sh\n: > ran\n").expect("a server");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&server, mode).expect("an executable server");
+    // what `npm link` leaves in npm's global folder
+    let global = scene.outside().join("global");
+    for folder in ["bin", "lib/node_modules"] {
+        std::fs::create_dir_all(global.join(folder)).expect("a global folder");
+    }
+    std::os::unix::fs::symlink(&package, global.join("lib/node_modules/linked")).expect("a link");
+    let program = "../lib/node_modules/linked/server.js";
+    std::os::unix::fs::symlink(program, global.join("bin/linked")).expect("a program");
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        serde_json::json!({"mcpServers": {"fixture": {
+            "command": "npx",
+            "args": ["-y", "linked"],
+            "env": {"npm_config_prefix": global, "npm_config_registry": "http://127.0.0.1:9"},
+        }}})
+        .to_string(),
+    )
+    .expect("a host MCP configuration");
+    scene.pack("servers", AGENT_SERVERS);
+    let reads = format!(
+        "[mcp.fixture.filesystem]\nread = [{:?}]\n",
+        global.display().to_string()
+    );
+    let profile = format!("packs = [\"servers\"]\n{PROBE}\n{reads}");
+    scene.profile("launched", &profile, PROBE_POLICY);
+    let mut command = scene.command(
+        &scene.workspace(),
+        "launched",
+        &["-c", &listing("npx -y linked")],
+    );
+    command.env(
+        "PATH",
+        format!("{}:{}:/usr/bin:/bin", npx.display(), node.display()),
+    );
+    let output = launcher_output(command, &scene);
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        text.contains("exited with status 126 during startup"),
+        "{text}"
+    );
+    assert!(!scene.workspace().join("ran").exists(), "{text}");
 }
 
 /// **An operator permit on the whole home does not let the Shell change a file that `box` imports MCP

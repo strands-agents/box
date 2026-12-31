@@ -2,7 +2,8 @@
 //! source, of each stdio MCP server, and of each AWS `credential_process` helper, and the scripts that
 //! the program of a secret source runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,9 @@ use crate::record::layout::{
 };
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
-use super::contain::executable::{candidates, resolve, shebang_interpreter_chain};
+use super::contain::executable::{
+    candidates, read_shebang, resolve, shebang_interpreter_chain, shebang_line,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
@@ -513,30 +516,25 @@ impl OnDemand {
     }
 
     /// The files that the program of each secret source runs: each path that a later element of
-    /// `command` names, there or not, and each interpreter in a `#!` line.
+    /// `command` or a `#!` line names, there or not.
     fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
-        let home = operator_home_directory().unwrap_or_default();
         let started = entries.iter().map(|(scheme, entry)| {
             let mut elements = entry.command.iter();
             let program = elements.next().map(PathBuf::from);
-            // the program starts in `/`, with a fixed `PATH`, and can read `~/` itself
-            let full = |path: &str| match path.strip_prefix("~/") {
-                Some(below) => home.join(below),
-                None => Path::new("/").join(path),
-            };
-            let mut files = Vec::new();
-            for element in elements {
-                let whole = element.splitn(2, '=').filter(|it| it.contains('/'));
-                let whole: Vec<_> = whole.map(full).collect();
-                if !whole.iter().any(|path| path.exists()) {
-                    files.extend(paths_inside(element).iter().map(|path| full(path)));
+            let paths = elements.flat_map(|element| {
+                // the name of a file can hold a `=` too, and the program can read a path after it
+                let is_path = element.contains('/') && !element.contains('=');
+                match is_path && !is_stream(element) && from_root(element).exists() {
+                    true => vec![element.clone()],
+                    false => paths_in(element),
                 }
-                files.extend(whole);
-            }
-            let run = program.iter().chain(&files);
-            let run =
-                run.flat_map(|file| shebang_interpreter_chain(file, "/usr/bin:/bin".as_ref()));
-            files.extend(run.collect::<Vec<_>>());
+            });
+            let files = program
+                .into_iter()
+                .chain(paths.map(|path| from_root(&path)));
+            let files = with_interpreters(files.collect(), "/usr/bin:/bin".as_ref());
+            // the program itself has its own check
+            let files: Vec<_> = files.into_iter().skip(1).collect();
             let program = format!("the `command` of [secret-source.{scheme}]");
             Self::of(Starter::Unsandboxed { program }, &files)
         });
@@ -558,7 +556,6 @@ impl OnDemand {
         for file in files {
             let (end, way) = end_and_way(file);
             places.extend(way);
-            // a folder that holds the whole home says nothing about what runs
             if end.is_dir() && !lies_within(&home, &end) {
                 folders.push(end.clone());
             }
@@ -572,18 +569,158 @@ impl OnDemand {
     }
 }
 
+/// `files`, and each file that the `#!` line of one names, as the kernel and `env` read it, for programs
+/// that start in `/` and find a name in `search_path`.
+pub(super) fn with_interpreters(mut files: Vec<PathBuf>, search_path: &OsStr) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert(file.clone()));
+    let mut next = 0;
+    while let Some(file) = files.get(next) {
+        let line = shebang_line(file).unwrap_or_default();
+        let paths = paths_in(&String::from_utf8_lossy(&line)).into_iter();
+        let named = paths.map(|path| from_root(&path));
+        // there or not, because a process of the box could make it later
+        let interpreter = read_shebang(file).map(|(path, _)| Path::new("/").join(path));
+        let found = shebang_interpreter_chain(file, search_path).into_iter();
+        let found = found.filter(|path| path.is_absolute());
+        for path in interpreter.into_iter().chain(named).chain(found) {
+            if seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+        next += 1;
+    }
+    files
+}
+
+/// The full path of `path` for a program that starts in `/` and can read `~/` itself.
+fn from_root(path: &str) -> PathBuf {
+    let home = || operator_home_directory().unwrap_or_default();
+    match path.strip_prefix("~/") {
+        Some(below) => home().join(below.trim_start_matches('/')),
+        None => Path::new("/").join(path),
+    }
+}
+
+/// Each path that `element` can name: at each `/` in it, and in each word that a shell reads in it, with its
+/// quotes and backslashes.
+fn paths_in(element: &str) -> Vec<String> {
+    let mut paths = paths_inside(element);
+    let text = element.replace("${HOME}", "~").replace("$HOME", "~");
+    for word in words_in(&text).iter().chain([&text]) {
+        let halves = word.split_once('=').map(<[&str; 2]>::from);
+        let parts = word.split(['=', ':', ',']).chain([word.as_str()]);
+        for part in parts.chain(halves.into_iter().flatten()) {
+            for part in [part, part.trim_end_matches([']', '}'])] {
+                paths.push(part.to_string());
+                paths.extend(from_slash(part).map(str::to_string));
+            }
+        }
+    }
+    paths.retain(|path| path.contains('/') && !is_stream(path));
+    paths
+}
+
 /// Each path inside `text`, such as a script in the text of `sh -c` or a folder right after an option.
 fn paths_inside(text: &str) -> Vec<String> {
     let text = text.replace("${HOME}/", "~/").replace("$HOME/", "~/");
     let words = text.split(|next: char| next.is_whitespace() || "\"'`=:;,|&<>()$".contains(next));
-    let paths = words.filter_map(|word| Some(&word[word.find("~/").or_else(|| word.find('/'))?..]));
+    let paths = words.filter_map(from_slash);
     paths.map(str::to_string).collect()
+}
+
+/// What `word` holds from its first `~/`, or else from its first `/`.
+fn from_slash(word: &str) -> Option<&str> {
+    Some(&word[word.find("~/").or_else(|| word.find('/'))?..])
+}
+
+/// Whether `path` names a stream that a program has open, which leads to another file for each program.
+fn is_stream(path: &str) -> bool {
+    let names = [
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/fd",
+        "/dev/tty",
+        // where Linux links the first four
+        "/proc/self/fd",
+    ];
+    // `/dev/fd/../../..` is a way back to `/`
+    !path.contains("/..") && names.iter().any(|name| Path::new(path).starts_with(name))
+}
+
+/// The words of `text` as sh and as `env -S` split them, and the words of each one, because it can be a
+/// script too.
+fn words_in(text: &str) -> Vec<String> {
+    let mut words = split(text, Splitter::Sh);
+    for word in split(text, Splitter::Env) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    // each other word is shorter than `text`
+    let scripts = words.iter().filter(|word| *word != text);
+    let inside: Vec<_> = scripts.flat_map(|word| words_in(word)).collect();
+    words.extend(inside);
+    words
+}
+
+/// Whose rules [`split`] follows.
+#[derive(Clone, Copy, PartialEq)]
+enum Splitter {
+    Sh,
+    Env,
+}
+
+/// The words of `text` as `splitter` reads them, without their quotes and backslashes.
+fn split(text: &str, splitter: Splitter) -> Vec<String> {
+    // sh ends a word at a space, a tab, and a line feed, and `env -S` at the other three too
+    let is_blank = |next: char| matches!(next, ' ' | '\t'..='\r');
+    let (mut words, mut word, mut quote) = (Vec::new(), String::new(), None);
+    let mut rest = text.chars().peekable();
+    while let Some(next) = rest.next() {
+        let is_escaped = |next: &char| match (splitter, quote) {
+            (Splitter::Sh, Some('"')) => "$`\"\\\n".contains(*next),
+            (Splitter::Sh, Some(_)) => false,
+            (Splitter::Env, Some('\'')) => "'\\".contains(*next),
+            _ => true,
+        };
+        match next {
+            _ if quote == Some(next) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(next),
+            '\\' if rest.peek().is_none_or(is_escaped) => match (rest.next(), splitter) {
+                (None, _) | (Some('\n'), Splitter::Sh) => {}
+                (Some('_' | 'c'), Splitter::Env) if quote.is_none() => {
+                    words.push(std::mem::take(&mut word));
+                }
+                (Some('_'), Splitter::Env) => word.push(' '),
+                (Some('t'), Splitter::Env) => word.push('\t'),
+                (Some('n'), Splitter::Env) => word.push('\n'),
+                (Some('v'), Splitter::Env) => word.push('\x0b'),
+                (Some('f'), Splitter::Env) => word.push('\x0c'),
+                (Some('r'), Splitter::Env) => word.push('\r'),
+                (Some(next), _) => word.push(next),
+            },
+            _ if quote.is_none()
+                && (is_blank(next) || splitter == Splitter::Sh && "`;|&<>()".contains(next)) =>
+            {
+                words.push(std::mem::take(&mut word));
+            }
+            _ => word.push(next),
+        }
+    }
+    words.push(word);
+    words
 }
 
 impl Starter {
     /// Why a write grant that can change `place` is refused, with `or_keep` after the first fix.
     fn refusal(&self, place: &Path, or_keep: &str) -> String {
-        let place = place.display();
+        // the name can come from a `#!` line, and this text reaches a terminal
+        let place = place
+            .display()
+            .to_string()
+            .replace(char::is_control, "\u{fffd}");
         match self {
             Self::Server { table, program } => format!(
                 "this write grant can change {table} command {program} or its path, at {place}. \
@@ -1033,22 +1170,261 @@ mod tests {
     #[test]
     fn a_script_of_a_secret_source_is_kept_from_the_interpreters() {
         let directory = tempfile::tempdir().expect("directory");
-        let script = directory.path().join("vault.sh");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let script = directory.join("my vault.sh");
         std::fs::write(&script, "").expect("a script");
-        let script = script.canonicalize().expect("a real path");
         let mut record = source_record(Path::new("/bin/sh"));
         let source = record.secret_source.get_mut("op").expect("the source");
-        let missing = script.with_file_name("missing.sh");
+        let missing = directory.join("missing.sh");
         for file in [&script, &missing] {
             source.command.push(file.display().to_string());
         }
-        source.command.push("--key=~/absent/key".into());
-        let home = operator_home_directory().expect("a home");
-        let home = home.canonicalize().expect("a real path");
-        let commands = ConfiguredCommands::load(&record).expect("the program loads");
-        for file in [script, missing, home.join("absent/key")] {
-            assert!(commands.on_demand_places().contains(&file), "{file:?}");
+        source.command.push("--key=~//absent/key".into());
+        source.command.push("etc".into());
+        let load = || ConfiguredCommands::load(&record).expect("the program loads");
+        let commands = crate::test_support::with_operator_home(&directory, load);
+        let places = commands.on_demand_places();
+        for file in [&script, &missing, &directory.join("absent/key")] {
+            assert!(places.contains(file), "{file:?}");
         }
+        assert!(!places.contains(&directory.join("my")), "a part of a path");
+        // `etc` is no path
+        assert_eq!(commands.on_demand_folders(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_refusal_prints_no_control_character_of_a_first_line() {
+        let [scripts, writable] = [(); 2].map(|()| tempfile::tempdir().expect("directory"));
+        let [scripts, writable] =
+            [&scripts, &writable].map(|it| it.path().canonicalize().expect("a real path"));
+        let script = scripts.join("vault");
+        std::fs::write(&script, format!("#!{}/a\u{1b}b\n", writable.display())).expect("a script");
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        source.command.push(script.display().to_string());
+        let commands = ConfiguredCommands::load(&record).expect("the program loads");
+        let refused = commands.validate_reach("[agent]", &reach(&scripts, &writable));
+        let text = refused.expect_err("the interpreter").to_string();
+        assert!(text.contains("/a\u{fffd}b"), "{text:?}");
+    }
+
+    /// What follows a `=` counts also when a file has the name of the whole element.
+    #[test]
+    fn a_file_with_the_name_of_an_element_hides_no_path_in_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let script = directory.join("tools/run");
+        let element = format!("{}={}", directory.join("out").display(), script.display());
+        let mut record = source_record(Path::new("/bin/sh"));
+        let source = record.secret_source.get_mut("op").expect("the source");
+        source.command.push(element.clone());
+        for is_there in [false, true] {
+            if is_there {
+                let parent = Path::new(&element).parent().expect("a folder");
+                std::fs::create_dir_all(parent).expect("a folder with a `=`");
+                std::fs::write(&element, "").expect("a file");
+            }
+            let read = OnDemand::secret_sources(&record.secret_source);
+            assert!(read[0].places.contains(&script), "a file there: {is_there}");
+        }
+    }
+
+    /// An element names a path at each `/`, and each one that a shell reads in it.
+    #[test]
+    fn an_element_names_each_path_that_a_shell_reads_in_it() {
+        for (element, path, named) in [
+            ("printf %s \"$(/a/run)\"", "/a/run", true),
+            ("key=\"$(~/run)\"", "~/run", true),
+            ("exec $'/a/run'", "/a/run", true),
+            ("exec \"$HOME\"/run \"$1\" --log=/dev/null", "~/run", true),
+            ("exec ${HOME}/My\\ Tools/run", "~/My Tools/run", true),
+            ("~/'My Tools'/run", "~/My Tools/run", true),
+            ("exec \"/a/R&D tools/run\"", "/a/R&D tools/run", true),
+            ("exec \"/a/my\\_bin/run\"", "/a/my\\_bin/run", true),
+            ("exec \"/a/my\\_bin/run\"", "/a/my bin/run", true),
+            ("/bin/sh /a/R&D/run", "/a/R&D/run", true),
+            ("bash -c '/a/one;/a/run'", "/a/run", true),
+            ("sh -c \"true\\n/a/run\"", "/a/run", true),
+            ("\"/a/o\\vp/run\"", "/a/o\u{b}p/run", true),
+            ("\"/a/o\\fp/run\"", "/a/o\u{c}p/run", true),
+            ("\"/a/o\\rp/run\"", "/a/o\rp/run", true),
+            // sh splits these, and then `env -S`, or two more shells
+            ("env -S '\"/a/my\\_bin/run\" -u'", "/a/my bin/run", true),
+            ("env -S \"env -S /a/run\\\\_-u\"", "/a/run", true),
+            ("sh -c \"sh -c 'exec \\\"/a/run\\\"'\"", "/a/run", true),
+            // `env -S` splits this one, and then sh
+            (
+                "sh -c \"exec\\_\\\"/a/my\\\\_bin/run\\\"\"",
+                "/a/my\\_bin/run",
+                true,
+            ),
+            ("exec /a/my\\_bin/ru\\\nn", "/a/my_bin/run", true),
+            ("bash -c \"\\$HOME/app/run\"", "~/app/run", true),
+            ("true;/a/run|cat", "/a/run", true),
+            ("bash -c \"exec /a/run '$1'\"", "/a/run", true),
+            ("exec \"${RUN:-/a/run}\"", "/a/run", true),
+            ("exec /a/x=y/run", "/a/x=y/run", true),
+            ("PATH=/a/My Tools:/bin", "/a/My Tools", true),
+            ("-I/a/My Tools", "/a/My Tools", true),
+            ("@/a/options", "/a/options", true),
+            ("exec /a/run 2>/dev/stdout", "/dev/stdout", false),
+            ("exec /a/run 2>/proc/self/fd/2", "/proc/self/fd/2", false),
+            ("--files=/a/one,/a/run", "/a/run", true),
+            ("exec /a/x,y/run", "/a/x,y/run", true),
+            ("/a/run\r-u", "/a/run", true),
+            ("/dev/fd/../../../a/run", "/dev/fd/../../../a/run", true),
+            ("tool@/a/run", "/a/run", true),
+            ("tool@/a/My Tools/run", "/a/My Tools/run", true),
+        ] {
+            let paths = paths_in(element);
+            assert_eq!(paths.contains(&path.into()), named, "{element}: {paths:?}");
+        }
+    }
+
+    /// A `#!` line ends where the kernel ends it, and names a path from `/`, where the program starts.
+    /// `env` reads quotes and `${HOME}` in it.
+    #[test]
+    fn a_first_line_names_each_path_from_the_root() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory = directory.path().canonicalize().expect("a real path");
+        let [script, python, next] = ["vault", "python", "next"].map(|name| directory.join(name));
+        let from_root = |path: &Path| path.display().to_string()[1..].to_string();
+        std::fs::write(&python, format!("#!{}\n", from_root(&next))).expect("a script");
+        let [quoted, blanks, missing] = ["my venv", "R&D\u{3000}a\u{a0}b", "absent"]
+            .map(|name| directory.join(name).join("python"));
+        let lines = [
+            ("src/lib.rs".into(), vec![Path::new("/src/lib.rs")]),
+            (from_root(&python), vec![&python, &next]),
+            (
+                format!("/usr/bin/env {}", from_root(&python)),
+                vec![&python, &next],
+            ),
+            (
+                format!("/usr/bin/env -S \"{}\" -u", quoted.display()),
+                vec![&quoted],
+            ),
+            (format!("{} -u", missing.display()), vec![&missing]),
+            (format!("\t{}\t-u", blanks.display()), vec![&blanks]),
+            (
+                "/usr/bin/env -S${HOME}/absent/python".into(),
+                vec![&missing],
+            ),
+            (
+                "/usr/bin/env -vS ${HOME}/absent/python".into(),
+                vec![&missing],
+            ),
+        ];
+        let ends: &[&[u8]] = match cfg!(target_os = "macos") {
+            true => &[b"\n", b" -\xe9\n", b"\0x\n", b"#x\n"],
+            false => &[b"\n", b" -\xe9\n", b"\0x\n"],
+        };
+        crate::test_support::with_operator_home(&directory, || {
+            for ((line, named), end) in lines
+                .iter()
+                .flat_map(|it| ends.iter().map(move |end| (it, end)))
+            {
+                std::fs::write(&script, [b"#!", line.as_bytes(), end].concat()).expect("a script");
+                let files = with_interpreters(vec![script.clone()], "/usr/bin:/bin".as_ref());
+                let found = named.iter().all(|path| files.contains(&path.to_path_buf()));
+                assert!(found, "{line}, {end:?}: {files:?}");
+                assert!(files.iter().all(|path| path.is_absolute()), "{files:?}");
+            }
+        });
+    }
+
+    /// Each file that the kernel, `env` or `sh` really runs for a line of these pieces is one that Box read
+    /// in the line before the file was there.
+    #[test]
+    fn a_line_runs_only_files_that_box_reads_in_it() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let home = tempfile::tempdir().expect("a home");
+        let home = home.path().canonicalize().expect("a real path");
+        let script = home.join("script").display().to_string();
+        std::fs::write(&script, "").expect("a script");
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&script, mode).expect("a program");
+        // each place that one of the readers below can make of a name
+        let programs = [
+            "o p/echo",
+            "o_p/echo",
+            "o\\_p/echo",
+            "o\u{3000}p/echo",
+            "o",
+            "o\tp/echo",
+            "otp/echo",
+            "o\\tp/echo",
+            "o'p/echo",
+            "ocp/echo",
+            "o\\cp/echo",
+        ];
+        let programs = programs.map(|program| home.join(program));
+        for folder in programs.iter().filter_map(|program| program.parent()) {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        let mut ran = 0;
+        for (text, is_first_line) in [
+            ("{}", true),
+            ("/usr/bin/env -S {}", true),
+            ("{}", false),
+            ("printf %s \"$({})\"", false),
+        ] {
+            for folder in ["@/", "${HOME}//", "~//"] {
+                for (name, quote) in [
+                    ("o p", "'"),
+                    ("o p", "\""),
+                    ("o\\_p", "\""),
+                    ("o_p", "\""),
+                    ("o\\_p", ""),
+                    ("o\\cp", ""),
+                    ("o\\tp", ""),
+                    ("o\\'p", "'"),
+                    ("o\u{3000}p", ""),
+                    ("o\u{3000}p", "'"),
+                ] {
+                    // Box doesn't read a blank there, and the page says so
+                    if text.contains('$') && quote == "\"" && name == "o p" {
+                        continue;
+                    }
+                    let word = format!("{quote}{folder}{name}/echo{quote}");
+                    let line = text.replace("{}", &word);
+                    let line = line.replace('@', &home.display().to_string());
+                    let first_line = [b"#!", line.as_bytes(), b" \xe9\n"].concat();
+                    std::fs::write(&script, first_line).expect("a first line");
+                    let arguments = match is_first_line {
+                        true => vec![script.clone()],
+                        false => vec!["sh".into(), "-c".into(), line.clone()],
+                    };
+                    let mut record = source_record(Path::new("/usr/bin/env"));
+                    let source = record.secret_source.get_mut("op").expect("the source");
+                    source.command.extend(arguments.clone());
+                    let read = || OnDemand::secret_sources(&record.secret_source);
+                    let read = crate::test_support::with_operator_home(&home, read);
+                    let places = &read[0].places;
+                    let (named, others): (Vec<_>, Vec<_>) = programs
+                        .iter()
+                        .partition(|program| places.contains(program));
+                    let output = |programs: &[&PathBuf]| {
+                        for program in programs {
+                            symlink("/bin/echo", program).expect("a program");
+                        }
+                        let mut command = std::process::Command::new("/usr/bin/env");
+                        let command = command.args(&arguments).current_dir("/").env("HOME", &home);
+                        let output = command.output().expect("`env` runs").stdout;
+                        for program in programs {
+                            std::fs::remove_file(program).expect("no program");
+                        }
+                        output
+                    };
+                    let unnamed = output(&others);
+                    assert!(
+                        unnamed.is_empty(),
+                        "{line} runs a program outside {places:?}"
+                    );
+                    ran += usize::from(!output(&named).is_empty());
+                }
+            }
+        }
+        assert!(ran >= 25, "{ran} lines ran a program");
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.

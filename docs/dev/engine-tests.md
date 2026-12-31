@@ -147,7 +147,8 @@ cargo test -p strands-box-cli --all-features --test engine downloads_into_profil
 
 `an_npx_server_runs_its_own_package_in_the_project` downloads nothing. It serves two small packages
 from a registry on 127.0.0.1, and puts a package, programs, and an `.npmrc` that `npx` would take
-first in the project. It needs `npx` and `node` on `PATH`.
+first in the project. `an_npx_server_that_npm_link_leads_into_the_project_does_not_start` links a package
+of the project in npm's global folder. Both need `npx` and `node` on `PATH`.
 
 Each of the four download tests starts with an empty temporary home and cache. It checks
 initialization, a named tool in `tools/list`, the cache in profile storage, and the absence of
