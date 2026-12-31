@@ -14,7 +14,6 @@ mod credsd;
 mod env;
 mod file;
 mod helper_line;
-mod op;
 mod vm_generation;
 
 /// Shared test support for the few source tests that mutate the process environment, which is
@@ -60,9 +59,8 @@ pub(crate) mod test_env {
 }
 
 pub(crate) use aws::{
-    AWS_SCHEME, AmbientFallbackPolicy, AwsAcquisition, AwsCredentialProvider, AwsResolution,
-    AwsSource, credsd_session_credentials, default_aws_provider, is_bare_aws_default_chain,
-    sign_request,
+    AWS_SCHEME, AwsCredentialProvider, aws_credentials, credsd_session_credentials,
+    default_aws_provider, is_bare_aws_default_chain, sign_request,
 };
 pub(crate) use command::CommandSource;
 pub use credential_process::aws_helper_files;
@@ -73,17 +71,6 @@ pub(crate) use credsd::{
 };
 pub(crate) use env::{EnvSource, SCHEME as ENV_SCHEME};
 pub(crate) use file::{FileSource, SCHEME as FILE_SCHEME};
-pub(crate) use op::OnePasswordSource;
-
-/// Return the raw URI-form reference string (`scheme://body`) for a URI-form locator.
-pub(crate) fn uri_reference<'a>(loc: &'a Locator, scheme: &str) -> Result<&'a str> {
-    match loc {
-        Locator::Uri(s) => Ok(s.as_str()),
-        Locator::Structured(_) => Err(CredentialError::Credential(format!(
-            "{scheme}:// source expects a URI-form reference, not a structured block"
-        ))),
-    }
-}
 
 /// A credential *source*: the extension point for *where* a static secret is fetched from.
 pub(crate) trait SecretSource: Send + Sync {
@@ -108,8 +95,7 @@ pub(crate) struct SourceRegistry {
 }
 
 impl SourceRegistry {
-    /// An empty registry. Register the v1 sources (`env` / `file` / `op`) — and any deferred ones —
-    /// with [`register`](Self::register).
+    /// An empty registry.
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -129,11 +115,6 @@ impl SourceRegistry {
     /// Close each registered source.
     pub(crate) fn close(&self) {
         self.sources.values().for_each(|source| source.close());
-    }
-
-    /// Whether a source is registered for `scheme` (the routing key, not a full reference).
-    pub(crate) fn contains(&self, scheme: &str) -> bool {
-        self.sources.contains_key(scheme)
     }
 
     /// Route `loc` to the source whose scheme matches [`Locator::scheme`], and fetch.
@@ -223,29 +204,11 @@ mod tests {
             }),
         ]);
 
-        // A `Uri` reference routes on its scheme prefix …
         let env_ref = Locator::parse_uri("env://GITHUB_TOKEN").unwrap();
         assert_eq!(reg.fetch(&env_ref).unwrap().as_str(), "env-secret");
 
         let file_ref = Locator::parse_uri("file:///etc/token").unwrap();
         assert_eq!(reg.fetch(&file_ref).unwrap().as_str(), "file-secret");
-    }
-
-    /// A structured reference routes on its `source` tag, exactly like a URI scheme — the registry
-    /// treats both surface forms uniformly.
-    #[test]
-    fn registry_routes_structured_reference_by_source_tag() {
-        let reg = registry_with(vec![Box::new(StubSource {
-            scheme: "aws",
-            secret: "aws-secret",
-        })]);
-
-        let fields = [("source", "aws"), ("profile", "prod")]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let aws_ref = Locator::structured(fields).unwrap();
-        assert_eq!(reg.fetch(&aws_ref).unwrap().as_str(), "aws-secret");
     }
 
     /// An unclaimed scheme is a hard, fail-closed error — never a guess or a silent skip.
@@ -295,16 +258,6 @@ mod tests {
         let env_ref = Locator::parse_uri("env://GITHUB_TOKEN").unwrap();
         let err = reg.fetch(&env_ref).unwrap_err();
         assert!(err.is_soft(), "a source's soft miss must stay soft");
-    }
-
-    #[test]
-    fn contains_reports_registered_schemes() {
-        let reg = registry_with(vec![Box::new(StubSource {
-            scheme: "env",
-            secret: "x",
-        })]);
-        assert!(reg.contains("env"));
-        assert!(!reg.contains("op"));
     }
 
     /// `Debug` lists only the (non-secret) schemes and never reaches into a source's material.

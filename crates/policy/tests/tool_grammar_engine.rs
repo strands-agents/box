@@ -1,7 +1,8 @@
 //! A tool grammar installed through the engine opener that a box uses.
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
+mod support;
+
+use std::path::PathBuf;
 
 use policy::{
     Operator, Policy, PolicyEngine, PolicyError, PolicyStagingError, SchemaStage, ToolGrammar,
@@ -33,27 +34,13 @@ fn git() -> ToolGrammars {
     ToolGrammars::new(vec![grammar]).expect("one grammar installs")
 }
 
-fn history(directory: &Path) -> (File, PathBuf) {
-    let path = directory.join("dogwood.redb");
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .expect("the history file opens");
-    (file, path)
-}
-
 fn open(sources: Vec<Policy>, grammars: ToolGrammars) -> Result<PolicyEngine, PolicyStagingError> {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let (file, path) = history(directory.path());
-    PolicyEngine::open_staged_file_with_grammars(
+    support::engine::open_with_grammars(
         &Operator::unanchored(),
         sources,
         grammars,
-        file,
-        path,
+        &directory.path().join("dogwood.redb"),
     )
 }
 

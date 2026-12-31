@@ -2097,7 +2097,7 @@ done"#;
                     origin: PathBuf::from("mcp-broker-test.dw"),
                     text: policy.to_string(),
                 }],
-                &[schema],
+                &[("test-mcp", schema)],
             )),
             governed: GovernedBox::assigned("codex"),
             spawn_credentials: Default::default(),
@@ -2183,23 +2183,14 @@ done"#;
             policy::ToolGrammar::from_table(table, "tool.sh.grammar").expect("the grammar loads"),
         ])
         .expect("one grammar installs");
-        let database = history.join("dogwood.redb");
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&database)
-            .expect("the history opens");
-        let engine = PolicyEngine::open_staged_file_with_grammars(
+        let engine = crate::test_support::engine::open_with_grammars(
             &policy::Operator::unanchored(),
             vec![Policy {
                 origin: PathBuf::from("mcp-grammar-test.dw"),
                 text: policy.to_string(),
             }],
             grammars,
-            file,
-            database,
+            &history.join("dogwood.redb"),
         )
         .expect("the policy opens");
         let shell = Path::new("/bin/sh");
@@ -4879,7 +4870,7 @@ while test ! -e "$1"; do sleep 0.01; done"#;
             }]);
             let database = tempfile::tempdir().expect("policy database");
             let policy = Arc::new(
-                PolicyEngine::open_staged(&policy::Operator::unanchored(),
+                crate::test_support::engine::open(
                     vec![Policy {
                         origin: PathBuf::from("completed-mcp.dw"),
                         text: r#"
@@ -5198,7 +5189,7 @@ done"#,
             }]);
             let database = tempfile::tempdir().expect("policy database");
             let policy = Arc::new(
-                PolicyEngine::open_staged(&policy::Operator::unanchored(),
+                crate::test_support::engine::open(
                     vec![Policy {
                         origin: PathBuf::from("lazy-mcp.dw"),
                         text: r#"
@@ -5363,7 +5354,7 @@ done"#;
             }]);
             let database = tempfile::tempdir().expect("policy database");
             let policy = Arc::new(
-                PolicyEngine::open_staged(&policy::Operator::unanchored(),
+                crate::test_support::engine::open(
                     vec![Policy {
                         origin: PathBuf::from("mcp-broker-test.dw"),
                         text: r#"

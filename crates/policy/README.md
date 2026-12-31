@@ -51,7 +51,7 @@ which add seven names.
 The lifecycle is:
 
 ```text
-PolicyEngine::open(Vec<Policy>, &Path) -> Result<PolicyEngine, PolicyError>
+PolicyEngine::open_staged_file_with_grammars(&Operator, Vec<Policy>, ToolGrammars, File, PathBuf) -> Result<PolicyEngine, PolicyStagingError>
 PolicyEngine::decide(&GovernedBox, &Principal, &Request<'_>) -> (Decision, Option<RequestId>)
 PolicyEngine::record(&GovernedBox, &Principal, &RequestId, &Outcome<'_>) -> Result<(), PolicyError>
 PolicyEngine::effective() -> &EffectivePolicy
@@ -70,8 +70,9 @@ A token remains valid across reload in the same engine. A separately opened engi
 `record` returns `PolicyError::OutcomeKept` when the history refuses the outcome for now, for
 example after the clock steps back. The outcome is kept and recorded before the next decision, so
 treat it as recorded: record a tool call's own response after it too.
-`open` validates the sources, recovers the store, and installs the current source set.
-`validate` checks source text in memory. `effective` returns the engine and source identity.
+`open_staged_file_with_grammars` recovers the store from the open file, validates the sources, and
+installs them. The path names that file in messages. `validate` checks source text in memory.
+`effective` returns the engine and source identity.
 
 `PolicyEngine::log_only()` returns the same engine in log-only mode, for its whole life. A
 `Forbidden` or `NoMatch` denial for a request that has a `RequestId` (or, for a per-tool call, a
@@ -90,7 +91,7 @@ PolicyEngine::check(&Operator, &[Policy], complete: bool) -> PolicyCheck
 `validate` checks policy text and returns no authority. It does not inspect saved history or prove
 that a history file can be opened. Use it
 when you must refuse bad policy text *before* writing it, and you must not open a
-second `PolicyEngine` to find out. `open` and `validate` share one private composition,
+second `PolicyEngine` to find out. The opener and `validate` share one private composition,
 so a validator that accepts text the authority would refuse is not expressible. Its
 caller is `strands-box`'s configuration step, which the `run` and `init` verbs both
 reach. A policy the engine cannot load is refused there, before the box stores it.
@@ -99,35 +100,41 @@ reach. A policy the engine cannot load is refused there, before the box stores i
 names its rules by position (from 1) and `@id`, its line and column when the engine reports
 a span, and the validator's help, such as ``did you mean `path`?``. Pass `complete = false`
 for a box that declares a local MCP server: each rule that names a per-tool MCP action is then
-listed as unchecked, as `open_staged` holds it pending, and every other rule is validated.
+listed as unchecked, as the opener holds it pending, and every other rule is validated.
 
 ## Minimal Example
 
 ```rust
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::PathBuf;
 
 use policy::{
-    Decision, GovernedBox, Policy, PolicyEngine, PolicyError, Principal, Request,
+    Decision, GovernedBox, Operator, Policy, PolicyEngine, PolicyStagingError, Principal, Request,
+    ToolGrammars,
 };
 
-fn open_policy(database_path: &Path) -> Result<PolicyEngine, PolicyError> {
-    let policy = PolicyEngine::open(vec![Policy {
-        origin: PathBuf::from("example.cedar"),
-        text: r#"
-            permit(
-                principal == Box::Agent::"self",
-                action == Box::Action::"net:connect",
-                resource
-            )
-            when {
-                context.input.host == "api.github.com" &&
-                context.input.port == 443
-            };
-        "#
-        .to_owned(),
-    }], database_path)?;
-
-    Ok(policy)
+fn open_policy(history: File, path: PathBuf) -> Result<PolicyEngine, PolicyStagingError> {
+    PolicyEngine::open_staged_file_with_grammars(
+        &Operator::unanchored(),
+        vec![Policy {
+            origin: PathBuf::from("example.cedar"),
+            text: r#"
+                permit(
+                    principal == Box::Agent::"self",
+                    action == Box::Action::"net:connect",
+                    resource
+                )
+                when {
+                    context.input.host == "api.github.com" &&
+                    context.input.port == 443
+                };
+            "#
+            .to_owned(),
+        }],
+        ToolGrammars::default(),
+        history,
+        path,
+    )
 }
 
 fn decide(policy: &PolicyEngine) {
@@ -150,18 +157,20 @@ Each `Policy` contains owned policy text and a path used in diagnostics.
 The language is a Cedar superset: Cedar `permit`/`forbid` text loads unchanged,
 and `when temporal { … }` is available on top of it.
 
-`PolicyEngine::open` composes and validates the supplied sources before it opens history.
-It opens or creates the supplied redb file and recovers its monitor state. It then
-durably installs the current source set. Unchanged temporal formulas retain their state.
-New or changed formulas start with empty state.
+`PolicyEngine::open_staged_file_with_grammars` recovers the monitor state of the supplied redb
+file, which can be empty. It then composes and validates the supplied sources, and durably
+installs them. Unchanged temporal formulas retain their state, except in a `Box`-headed rule that
+reads tool history: that rule starts with empty state, as a new or changed formula does.
 
-Place the file in a daemon-only directory. The path's parent directory must exist.
+Place the file in a daemon-only directory.
 
 No compiled-in policy loads before the sources. The Box runtime protects the configuration
 and policy files that it loads by filesystem identity, beneath policy.
 
-`PolicyEngine::validate` accepts the same sources and reports the same errors, and
-produces no authority.
+To check a source without an authority, `PolicyEngine::validate_staged` refuses what the opener
+refuses without an action schema, and leaves the rest to the opener. `PolicyEngine::validate` is
+stricter: it also refuses a rule for an MCP action that no schema declares yet, which the opener
+holds pending. Use it only for a box that declares no MCP server.
 
 An empty source vector creates a deny-by-default authority.
 
@@ -477,7 +486,7 @@ while the durable engine serializes each append. The stored trace follows append
 it leaves later verdicts computed on incomplete state.
 
 `decide` appends its request before evaluation. A failed append returns an internal-fault
-denial. `open` refuses a store when recovery cannot reconstruct complete monitor state.
+denial. The opener refuses a store when recovery cannot reconstruct complete monitor state.
 
 **Key a precondition on `::response`, never `::request`.** The engine observes an
 event into history before it decides, and the event carries no verdict, so a
@@ -508,7 +517,7 @@ Rules written against history:
 ## Dogwood 1.1.2 history
 
 The runtime pins both `dogwood-language` and `dogwood-local-engine` to `1.1.2`.
-`PolicyEngine::open` marks a new history with Box-owned compatibility generation `1` under
+The engine marks a new history with Box-owned compatibility generation `1` under
 `box.dogwood.history-generation`. This generation identifies compatible saved policies and activity;
 it is independent of the Dogwood package version. Change it only when recovery or policy/state
 identity changes make saved history incompatible. Compatible package upgrades retain the generation.
@@ -523,7 +532,7 @@ history-based prerequisites. The adapter does not erase or convert existing hist
 <a id="experimental-idle-history-flushing"></a>
 ## Periodic history persistence
 
-`PolicyEngine::open` persists each event before returning unless its caller selects periodic
+The engine persists each event before it returns a decision unless its caller selects periodic
 persistence. The policy crate exposes the timer and flush methods in every build. Remove
 `experimental-idle-flush` from Cargo dependency feature lists when upgrading.
 Box selects periodic persistence for each [hosted run](../box/README.md#history-persistence).
@@ -581,16 +590,16 @@ history. Enabling the timer does not protect unflushed events from a process cra
 | `Parse` | Parsing or source composition failed. |
 | `Schema` | A policy value, attribute, or entity type violates the schema. A deleted resource entity lands here. |
 | `UnknownAction` | A policy names an action outside the schema. |
-| `UnsupportedClause` | A temporal predicate names an action group. |
-| `Evaluation` | The durable engine could not open or recover the database, install sources, submit an event, or flush history. |
+| `UnsupportedClause` | A temporal predicate names an action group, which only a tool grammar declares, or a rule reads a value in a form that the engine cannot check. |
+| `Evaluation` | The durable engine could not submit an event or flush history. |
 
-`open` returns `Parse`, `Schema`, `UnknownAction`, or `Evaluation`. `record` returns
-`Evaluation` if durable submission fails after the effect.
-The schema that `open` composes has no action group, so no current method returns `UnsupportedClause`.
+The opener returns `PolicyStagingError`: `Policy` holds the `PolicyError` of a refused source, and
+`Durable` means that the history could not be recovered or written, or that a reload could not
+install the sources. `record` returns `Evaluation` if durable submission fails after the effect.
 
 An information-provider invocation aborts startup with `Parse`.
 
-`PolicyEngine::validate` reports the same three load errors and never reports `Evaluation`.
+`PolicyEngine::validate` reports the same load errors and never reports `Evaluation`.
 
 ## Egress Effect Interceptor
 

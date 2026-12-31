@@ -1,5 +1,7 @@
 //! In log-only mode a policy denial is recorded and let through, and every other denial still holds.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -30,12 +32,8 @@ fn source(text: &str) -> Policy {
 
 /// An engine over `policy` with `desk`'s tools staged, in log-only mode when `log_only` holds.
 fn desk(policy: &str, history: &Path, log_only: bool) -> PolicyEngine {
-    let engine = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
-        vec![source(&format!("{DESK_CALLS}{policy}"))],
-        history,
-    )
-    .expect("the policy opens");
+    let engine = support::engine::open(vec![source(&format!("{DESK_CALLS}{policy}"))], history)
+        .expect("the policy opens");
     assert_eq!(
         engine
             .stage_mcp_schema(
@@ -208,8 +206,7 @@ unless temporal { formerly within 1h ( desk::Action::"verify_identity"::response
 #[test]
 fn a_pending_tool_still_denies_in_log_only_mode() {
     let directory = tempfile::tempdir().expect("history directory");
-    let engine = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let engine = support::engine::open(
         vec![source(&format!("{DESK_CALLS}{FORBID_RESET}"))],
         &directory.path().join("dogwood.redb"),
     )
@@ -286,7 +283,7 @@ fn a_reload_keeps_log_only_mode() {
 #[test]
 fn an_absent_policy_still_denies_in_log_only_mode() {
     let directory = tempfile::tempdir().expect("history directory");
-    let engine = PolicyEngine::open(Vec::new(), &directory.path().join("dogwood.redb"))
+    let engine = support::engine::open(Vec::new(), &directory.path().join("dogwood.redb"))
         .expect("an empty policy set opens")
         .log_only();
     let connect = Request::Connect {
@@ -316,8 +313,7 @@ fn an_absent_policy_still_denies_in_log_only_mode() {
 #[test]
 fn a_reload_to_no_policy_stops_letting_denials_through() {
     let directory = tempfile::tempdir().expect("history directory");
-    let engine = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let engine = support::engine::open(
         vec![source(
             r#"permit(principal, action == Box::Action::"fs:read", resource);"#,
         )],

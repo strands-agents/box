@@ -9,9 +9,8 @@
 //! sees it.
 //!
 //! It exercises the in-process sources (`env://`, `file://`) through the real [`Backend::local`], so it
-//! needs no network, no `op` CLI, and no AWS credentials — it is hermetic and runs on any host. The
-//! subprocess-backed `op://` source and the AWS provider chain cannot run hermetically; their
-//! parse/spawn/redaction behaviour is proven by their own in-crate unit tests.
+//! needs no network and no AWS credentials — it is hermetic and runs on any host. The AWS provider
+//! chain cannot run hermetically; its behaviour is proven by its own in-crate unit tests.
 
 use std::io::Write;
 
@@ -1243,15 +1242,10 @@ fn an_oauth2_route_is_refused_at_open() {
 /// covered by the AWS source's own unit tests against the published `get-vanilla` vector.
 #[test]
 fn a_signed_aws_route_registers_without_resolving_or_minting() {
-    let fields = [("source", "aws"), ("profile", "prod")]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
     let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
         RouteSpec::signed_aws(
             DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            Locator::structured(fields).unwrap(),
+            Locator::parse_uri("aws://prod").unwrap(),
         ),
     ))
     .expect("a signed route resolves nothing at open");
@@ -1269,13 +1263,6 @@ fn a_signed_aws_route_registers_without_resolving_or_minting() {
 /// duplicate parameters, and which one the upstream honours is server-dependent — so the placeholder
 /// the design exists to keep out of the upstream's hands is the thing that reaches it. Only the
 /// `Header` placement was ever driven end to end, which is why the phantom-strip mutants survived.
-///
-/// Measured against the mutants: removing *either* strip alone still passes, and correctly so — the
-/// harness-side strip (`swap_phantom`) and the attach-side one name the same parameter and
-/// `strip_query_param` dedupes, so when the harness and inject locations agree, either is redundant.
-/// Removing *both* fails this test. The property pinned is therefore "the phantom is stripped", not
-/// "this particular line runs", which is the property that matters and the only one a shipped
-/// configuration can distinguish.
 #[test]
 fn a_query_param_route_strips_the_phantom_and_sets_the_secret() {
     set_var("E2E_MAPS_KEY", "AIza-real-maps-key");
@@ -1800,15 +1787,10 @@ fn a_signed_route_strips_the_workloads_own_signing_headers() {
     set_var("AWS_SECRET_ACCESS_KEY", "test-only-not-real");
     set_var("AWS_REGION", "us-west-2");
 
-    let fields = [("source", "aws")]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
     let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
         RouteSpec::signed_aws(
             DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            Locator::structured(fields).unwrap(),
+            Locator::parse_uri("aws://").unwrap(),
         ),
     ))
     .expect("a signed route opens against the ambient chain")
@@ -1937,7 +1919,7 @@ fn the_backend_door_dereferences_one_locator() {
 ///
 /// This is the audit's C1, live through two audits. An empty value resolved `Ok`, bound as a
 /// credential, reached the wire as `Authorization: Bearer ` with nothing after it, and — because
-/// `Redactions::scan` returns `None` for an empty needle — silently disabled that route's
+/// a scan for an empty needle finds nothing — silently disabled that route's
 /// leak-back scan for the vault's lifetime. `require_every_route()`, the strictest posture the
 /// crate offers, did not catch it: it branches on `is_soft()`, and an empty secret was `Ok`.
 #[test]

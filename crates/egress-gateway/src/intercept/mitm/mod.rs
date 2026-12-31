@@ -18,7 +18,6 @@ use std::sync::Arc;
 use rustls::ClientConfig;
 
 use self::ca::EphemeralCa;
-use self::handle::BoundTransport;
 use crate::audit::EgressDecision;
 use crate::capability::CapabilitySet;
 use crate::effect::EffectInterceptor;
@@ -47,15 +46,7 @@ impl Default for ResponseLimits {
 #[derive(Debug, Clone)]
 pub struct MitmConfig {
     /// The TCP address to bind (defaults to `127.0.0.1:0` — an ephemeral localhost port).
-    /// Used **only** when [`unix_socket_path`](Self::unix_socket_path) is `None`; in the
-    /// AF_UNIX-only pin mode no TCP listener is bound at all and this field is ignored.
     pub bind_addr: SocketAddr,
-    /// When `Some(path)`, bind **only** an AF_UNIX socket at `path` and never a `TcpListener`:
-    /// the sole reachable egress for a workload contained by the seccomp pin, which cannot create
-    /// an `AF_INET` socket to reach a TCP port at all. Defaults to `None` — every existing caller keeps
-    /// today's TCP-only behavior unchanged. The socket file is created
-    /// mode `0600`; `bind_ports`/DNS-rebind concerns do not apply to a filesystem-scoped socket.
-    pub unix_socket_path: Option<PathBuf>,
     /// Where to write the public ephemeral CA cert; `None` keeps it in memory only.
     pub intercept_ca_dir: Option<PathBuf>,
     /// Body capture limits, which do not cap streamed responses.
@@ -137,7 +128,6 @@ impl Default for MitmConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            unix_socket_path: None,
             intercept_ca_dir: None,
             response_limits: ResponseLimits::default(),
             expected_token: None,
@@ -173,8 +163,8 @@ pub(crate) struct SharedState {
     effect_interceptor: Arc<dyn EffectInterceptor>,
     /// The bytes every reply observer's copy may hold at once.
     pub(crate) reply_copies: Arc<body::CopyBudget>,
-    /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
-    pub(crate) listening: Option<SocketAddr>,
+    /// The TCP address this gateway listens on, which it never dials.
+    pub(crate) listening: SocketAddr,
 }
 
 impl SharedState {
@@ -194,13 +184,14 @@ impl SharedState {
         // An IPv4-mapped address dials its IPv4 address, and a dial to the unspecified address
         // reaches a local listener, so both compare as the local address they reach.
         let local = |ip: std::net::IpAddr| ip.is_loopback() || ip.is_unspecified();
-        self.listening.is_some_and(|listening| {
-            let (dialed, bound) = (address.ip().to_canonical(), listening.ip().to_canonical());
-            listening.port() == address.port()
-                && (dialed == bound
-                    || (bound.is_unspecified() && local(dialed))
-                    || (dialed.is_unspecified() && local(bound)))
-        })
+        let (dialed, bound) = (
+            address.ip().to_canonical(),
+            self.listening.ip().to_canonical(),
+        );
+        self.listening.port() == address.port()
+            && (dialed == bound
+                || (bound.is_unspecified() && local(dialed))
+                || (dialed.is_unspecified() && local(bound)))
     }
 
     /// Whether `host` is the reserved loopback name, mapped to a loopback address and not
@@ -251,14 +242,6 @@ impl SharedState {
             .find(|(configured, _)| connect::same_host(configured, host))
             .map(|(_, name)| name.as_str())
     }
-}
-
-/// The one listener the adapter bound, before its accept loop starts.
-enum Bound {
-    /// A TCP listener and the address it bound.
-    Tcp(std::net::TcpListener, SocketAddr),
-    /// An AF_UNIX listener and its path.
-    Unix(std::os::unix::net::UnixListener, PathBuf),
 }
 
 /// The emitter [`MitmInterceptor::start`] installs: it drops each record, so nothing grows unread.
@@ -314,42 +297,12 @@ impl MitmInterceptor {
             tls::upstream_client_config(&config.upstream_ca_pems, config.upstream_host_roots)?;
         let upstream_config = Arc::new(upstream_config);
 
-        // Bind exactly one transport, before the state, so the state holds the address it must
-        // never dial. `unix_socket_path: Some(path)` binds ONLY an AF_UNIX socket — no
-        // `TcpListener` is created in that mode — since a workload contained by the seccomp pin
-        // cannot reach a TCP port at all. `None` (the default) binds `127.0.0.1:0`.
-        let bound = match &config.unix_socket_path {
-            None => {
-                let listener = std::net::TcpListener::bind(config.bind_addr)
-                    .map_err(|e| ProxyError::Bind(format!("binding {}: {e}", config.bind_addr)))?;
-                let address = listener
-                    .local_addr()
-                    .map_err(|e| ProxyError::Bind(format!("reading bound addr: {e}")))?;
-                Bound::Tcp(listener, address)
-            }
-            Some(path) => {
-                // AF_UNIX-only pin: bind ONLY the UnixListener, never a TcpListener.
-                let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| {
-                    ProxyError::Bind(format!("binding AF_UNIX socket {}: {e}", path.display()))
-                })?;
-                // Restrict the socket file to owner-only: DAC is the entire mechanism
-                // scoping which endpoint can reach the proxy — nothing else gates this connect(),
-                // so getting this mode wrong (e.g. 0666) silently reopens a
-                // same-host lateral-movement path. There is a brief, unavoidable TOCTOU window between
-                // `bind()` creating the file and this call tightening it (umask manipulation around the
-                // bind is left as a v1 limitation). A bind failure already returned above.
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-                    |e| {
-                        ProxyError::Bind(format!(
-                            "setting 0600 on AF_UNIX socket {}: {e}",
-                            path.display()
-                        ))
-                    },
-                )?;
-                Bound::Unix(listener, path.clone())
-            }
-        };
+        // Bind before the state, so the state holds the address it must never dial.
+        let listener = std::net::TcpListener::bind(config.bind_addr)
+            .map_err(|e| ProxyError::Bind(format!("binding {}: {e}", config.bind_addr)))?;
+        let listening = listener
+            .local_addr()
+            .map_err(|e| ProxyError::Bind(format!("reading bound addr: {e}")))?;
 
         let state = Arc::new(SharedState {
             controls,
@@ -361,40 +314,19 @@ impl MitmInterceptor {
             reply_copies: Arc::new(body::CopyBudget::for_limit(
                 config.response_limits.max_body_bytes,
             )),
-            listening: match &bound {
-                Bound::Tcp(_, address) => Some(*address),
-                Bound::Unix(..) => None,
-            },
+            listening,
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));
-
-        // Each arm records the transport it bound so the handle never guesses.
-        let (transport, accept_thread) = match bound {
-            Bound::Tcp(listener, address) => {
-                let accept_thread = {
-                    let state = state.clone();
-                    let connections = connections.clone();
-                    std::thread::spawn(move || {
-                        listener::accept_loop(listener.incoming(), state, connections, false)
-                    })
-                };
-                (BoundTransport::Tcp(address.port()), accept_thread)
-            }
-            Bound::Unix(listener, path) => {
-                let accept_thread = {
-                    let state = state.clone();
-                    let connections = connections.clone();
-                    std::thread::spawn(move || {
-                        listener::accept_loop(listener.incoming(), state, connections, true)
-                    })
-                };
-                (BoundTransport::Unix(path), accept_thread)
-            }
+        let accept_thread = {
+            let connections = connections.clone();
+            std::thread::spawn(move || {
+                listener::accept_loop(listener.incoming(), state, connections)
+            })
         };
 
         Ok(MitmHandle::new(
-            transport,
+            listening.port(),
             ca_path,
             connections,
             accept_thread,

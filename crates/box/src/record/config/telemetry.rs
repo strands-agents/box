@@ -1679,8 +1679,8 @@ secret.ref = "credsd://default"
         );
     }
 
-    /// **A telemetry secret is never read from a file or from 1Password.** A file the workload can
-    /// reach could be swapped for another, and `op` would run from the trusted process's `PATH`.
+    /// **A telemetry secret is never read from a file or in a scheme that no table declares.** A
+    /// file the workload can reach could be swapped for another.
     #[test]
     fn a_file_or_op_secret_is_refused() {
         for reference in [

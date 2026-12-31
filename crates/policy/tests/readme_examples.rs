@@ -13,12 +13,16 @@
 
 #![cfg(feature = "egress-adapter")]
 
+mod support;
+
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use policy::{
-    ApprovedPath, Decision, Delivery, EgressPolicyInterceptor, GovernedBox, Outcome, PathRefusal,
-    PathResolver, Policy, PolicyEngine, PolicyError, Principal, Request, RequestId,
+    ApprovedPath, Decision, Delivery, EgressPolicyInterceptor, GovernedBox, Operator, Outcome,
+    PathRefusal, PathResolver, Policy, PolicyEngine, PolicyError, PolicyStagingError, Principal,
+    Request, RequestId, ToolGrammars,
 };
 
 /// Mint the `ApprovedPath` a `Request::Fs` now demands.
@@ -33,10 +37,10 @@ fn approved(path: &str) -> ApprovedPath {
 }
 
 #[test]
-fn minimal_example() -> Result<(), PolicyError> {
-    let history = tempfile::tempdir().expect("history directory");
-    fn open_policy(database_path: &Path) -> Result<PolicyEngine, PolicyError> {
-        PolicyEngine::open(
+fn minimal_example() -> Result<(), PolicyStagingError> {
+    fn open_policy(history: File, path: PathBuf) -> Result<PolicyEngine, PolicyStagingError> {
+        PolicyEngine::open_staged_file_with_grammars(
+            &Operator::unanchored(),
             vec![Policy {
                 origin: PathBuf::from("example.cedar"),
                 text: r#"
@@ -52,11 +56,15 @@ fn minimal_example() -> Result<(), PolicyError> {
                 "#
                 .to_owned(),
             }],
-            database_path,
+            ToolGrammars::default(),
+            history,
+            path,
         )
     }
 
-    let policy = open_policy(&history.path().join("dogwood.redb"))?;
+    let directory = tempfile::tempdir().expect("history directory");
+    let path = directory.path().join("dogwood.redb");
+    let policy = open_policy(support::engine::history_file(&path), path)?;
     let (decision, _request_id) = policy.decide(
         &GovernedBox::assigned("test-box"),
         &Principal::agent(),
@@ -71,7 +79,7 @@ fn minimal_example() -> Result<(), PolicyError> {
 }
 
 #[test]
-fn history_example() -> Result<(), PolicyError> {
+fn history_example() -> Result<(), PolicyStagingError> {
     fn submit(policy: &PolicyEngine, request_id: &RequestId) -> Result<(), PolicyError> {
         policy.record(
             &GovernedBox::assigned("test-box"),
@@ -91,7 +99,7 @@ fn history_example() -> Result<(), PolicyError> {
     }
 
     let history = tempfile::tempdir().expect("history directory");
-    let policy = PolicyEngine::open(
+    let policy = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("example.cedar"),
             text:
@@ -114,7 +122,8 @@ fn history_example() -> Result<(), PolicyError> {
         },
     );
     assert!(decision.is_allow());
-    submit(&policy, &request_id.expect("the request records"))
+    submit(&policy, &request_id.expect("the request records"))?;
+    Ok(())
 }
 
 /// The README's path-minting example.
@@ -144,7 +153,7 @@ fn egress_interceptor_example() {
 
     let history = tempfile::tempdir().expect("history directory");
     let policy = Arc::new(
-        PolicyEngine::open(Vec::new(), &history.path().join("dogwood.redb"))
+        support::engine::open(Vec::new(), &history.path().join("dogwood.redb"))
             .expect("an empty policy set loads"),
     );
     let _handle = egress_interceptor(policy);
@@ -167,7 +176,7 @@ fn egress_interceptor_example() {
 #[test]
 fn a_conforming_request_reaches_a_catch_all_permit() {
     let history = tempfile::tempdir().expect("history directory");
-    let policy = PolicyEngine::open(
+    let policy = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("catch-all.cedar"),
             text: r#"permit(principal, action, resource);"#.to_owned(),
@@ -198,7 +207,7 @@ fn the_operation_vocabulary_discriminates_within_one_access_verb() {
     // The README claims enumeration and a content read are both `fs:read` and can be
     // told apart by `context.input.operation`. Asserted here so the claim cannot rot.
     let history = tempfile::tempdir().expect("history directory");
-    let policy = PolicyEngine::open(
+    let policy = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("operation.cedar"),
             text: r#"permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource)

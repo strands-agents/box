@@ -1100,12 +1100,12 @@ its response by `requestId`, sees a Shell write twice.
 ### Box batches history and accepts loss before a completed flush
 
 One box owns one engine, one policy source set, and one history file, and a restart reuses that
-file. `open` recovers decision-equivalent state from the saved history before returning an authority. If recovery
+file. The engine recovers decision-equivalent state from the saved history before it returns an authority. If recovery
 fails, it returns an error. The box never falls back to empty or partial history. The engine
 timestamps each event from the trusted system wall clock. Callers cannot supply timestamps. If the
 clock steps backwards, each append advances one nanosecond until it catches up. This can keep a
 restriction active longer than the apparent interval. The engine allows the newest timestamp to run
-at most five minutes ahead of the clock. Beyond that, `open` refuses the history, and during a run
+at most five minutes ahead of the clock. Beyond that, a start refuses the history, and during a run
 each append fails, until the clock comes within five minutes of the newest timestamp or the operator
 removes the box directory. An outcome refused this way is kept and recorded before the next decision
 or at shutdown, and every request is denied until it is. Without that bound, one forged
@@ -1145,7 +1145,7 @@ and `PolicyEngine::start_history_flusher` to start one owned timer for that engi
 `HistoryFlusher::shutdown` joins the worker, attempts a final flush, and returns observed errors.
 `HistoryFlusher::stop` joins without that final flush when producers cannot stop.
 `HistoryFlushSnapshot` carries call counts, elapsed time, and retained errors, not a count of
-persisted events. These interfaces keep Dogwood's engine-library types private. `PolicyEngine::open`
+persisted events. These interfaces keep Dogwood's engine-library types private. The engine
 uses per-event persistence until its caller selects periodic persistence. Box selects periodic persistence
 for each hosted run. See the [policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
 for the caller contract.
@@ -1239,7 +1239,7 @@ those values. Union types and a standalone `null` are not lowered and cannot tak
 <a id="discovery-serves-the-schema-independent-subset"></a>
 ### While MCP discovery is pending, the box serves the schema-independent subset
 
-`open_staged` parses the authored bundle once and installs every rule that validates without a
+The box parses the authored bundle once and installs every rule that validates without a
 discovered schema, which covers `net:connect`, `http:request`, the filesystem and shell actions,
 coarse `mcp:call`, and name-level or method-level MCP rules. The box decides normally in that state,
 so there is no deny-all startup window and the model stays reachable while catalogs load. Only a
@@ -1277,10 +1277,10 @@ startup warning.
 <a id="the-policy-crate-exposes-one-facade"></a>
 ### The policy crate exposes one facade
 
-`PolicyEngine` is the one public authority, with the lifecycle `open`, `decide`, `record`, and
-`effective`. The engine, the event mapping, the request gate, the staged-authority transition, and
-every engine-library type stay private, so an enforcement adapter cannot skip parsing, composition,
-or strict validation. The authorizer moved from Cedar to Dogwood without changing a consumer
+`PolicyEngine` is the one public authority, with the lifecycle `open_staged_file_with_grammars`,
+`decide`, `record`, and `effective`. The engine, the event mapping, the request gate, the
+staged-authority transition, and every engine-library type stay private, so an enforcement adapter
+cannot skip parsing, composition, or strict validation. The authorizer moved from Cedar to Dogwood without changing a consumer
 signature. An adapter may narrow a verdict and must never manufacture an allow. A new engine or
 loading profile needs a change inside the crate, and a public extension point needs a named external
 consumer before it is added.
@@ -1487,10 +1487,8 @@ contract also leaves unspecified what happens if a mechanism detaches while the 
 <a id="the-closed-choice-is-the-default"></a>
 ### An omitted field keeps the closed default
 
-A new set of sandbox grants carries no filesystem grants, no socket grants, blocked network,
-isolated signals and process information, inter-process communication limited to shared memory, and
-no backend override. An omitted field keeps that baseline. Forgetting a field therefore cannot widen
-access.
+A new set of sandbox grants carries no filesystem grants, no socket grants, and blocked network. An
+omitted field keeps that baseline. Forgetting a field therefore cannot widen access.
 
 <a id="every-failed-or-unsupported-apply-refuses-the-workload"></a>
 ### Every unsupported or failed apply refuses the workload
@@ -2760,12 +2758,12 @@ A box egress entry can name the `env://`, `aws://`, or `credsd://` credential sc
 that a `[secret-source.<scheme>]` table declares. Every other scheme is refused when the config
 loads, and the message names the accepted set. A provider scheme such as `op://` is valid only when
 its provider is declared: the declaration names the host program that reads the secret, and
-`secret.env` names the variable that holds the placeholder. The credentials crate also resolves
-`file://`, and it has a built-in `op://` source. Box does not use them for a route. `file` is a
-reserved scheme that no table can declare. The built-in `op://` source has no declaration, so Box
-does not know which program runs, or which paths and variables hold the credential of the vault.
-So an entry cannot name `file://`, and it cannot name `op://` without a declaration. The cost is
-that an operator declares each provider, because Box finds no provider from a scheme alone.
+`secret.env` names the variable that holds the placeholder. Without a declaration, Box does not
+know which program runs, or which paths and variables hold the credential of the vault. The
+credentials crate also resolves `file://`. Box does not use it for a route, and `file` is a
+reserved scheme that no table can declare. So an entry cannot name `file://`, and it cannot name
+`op://` without a declaration. The cost is that an operator declares each provider, because Box
+finds no provider from a scheme alone.
 `an_undeliverable_credential_scheme_is_refused` pins the refusal.
 
 <a id="endpoint-breadth-is-refused-by-the-parsed-pattern"></a>
@@ -2789,20 +2787,19 @@ broken config after the box starts. Do not delete one because the other exists.
 ### Both aws:// forms resolve through the AWS SDK and share one risk
 
 `aws://PROFILE` and a bare `aws://` both resolve through the AWS SDK credential providers, so they
-share one capability, but through different providers so the audit never lies. `aws://PROFILE`
-resolves only the named profile, through a profile provider: it reads that profile's static keys,
-`credential_process`, assume-role, or web identity, never the ambient `AWS_*` keys or instance
-metadata, and a missing profile is refused rather than falling through to the ambient identity. A
-bare `aws://` resolves the default credential provider chain: the environment, the profile files,
-web identity, the container endpoint, then instance metadata. A named profile records its own
-acquisition and a bare form records the default chain, so the audit names what actually signed.
+share one capability, but through different providers. `aws://PROFILE` resolves only the named
+profile, through a profile provider: it reads that profile's static keys, `credential_process`,
+assume-role, or web identity, never the ambient `AWS_*` keys or instance metadata, and a missing
+profile is refused rather than falling through to the ambient identity. A bare `aws://` resolves the
+default credential provider chain: the environment, the profile files, web identity, the container
+endpoint, then instance metadata. The start warns of each route that uses it, because the machine
+and not the configuration chooses that identity. The audit masks the reference of both forms.
 Building the named form from the default chain with a pinned profile name was rejected, because that
 chain keeps the environment provider in front of the profile and falls through a missing profile to
-instance metadata, so a named route could sign as the ambient identity while the audit still claimed
-the profile. The earlier split, where `aws://PROFILE` read static keys only and refused
-`credential_process` as a boundary, is also gone: it made the named form weaker than the unscoped one
-and drove operators to set `AWS_PROFILE` and use a bare `aws://`, which signed as the profile but
-mislabelled the audit as the default chain.
+instance metadata, so a named route could sign as the ambient identity. The earlier split, where
+`aws://PROFILE` read static keys only and refused `credential_process` as a boundary, is also gone:
+it made the named form weaker than the unscoped one and drove operators to set `AWS_PROFILE` and use
+a bare `aws://`, which does not say which identity signs.
 
 The credentials crate owns the SDK (`aws-config`, an HTTP/TLS stack, and a current-thread runtime on
 a dedicated worker thread), because the crate that already resolves AWS routes owns every AWS
@@ -2818,8 +2815,7 @@ plaintext; and a workload with write access to `~/.aws` can name a `credential_p
 trusted process runs outside the sandbox at the next start, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
-host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
-the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
+host's ambient identity, so the box warns once at startup, and no setting refuses it. For both, the
 operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
 `credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
 that no process of the box can write. Box starts no helper that the configuration gained after the box
@@ -2833,10 +2829,10 @@ route. `phantom` fails closed and refuses a request with an absent or mismatched
 warns and attaches the real secret anyway, for a harness that writes its own credential file and
 that the box therefore cannot seed the phantom into, or a client that sends its first request with
 no credential. `always` relaxes only the phantom check. Destination matching, ambiguity refusal, and
-stripping at foreign locations remain unchanged. An `always` route drops the one check that proves a
-request came from the box's own binding, and the only signals are a per-request warning on stderr
-and a journalled allow record. The key names what happens to the secret, not how the phantom is
-checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
+the removal of the workload's own value remain unchanged. An `always` route drops the one check that
+proves a request came from the box's own binding, and the only signals are a per-request warning on
+stderr and a journalled allow record. The key names what happens to the secret, not how the phantom
+is checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
 `required = false` relaxes only the absent case, and a request with a mismatched phantom still fails
 closed; see
 [A route attaches several credentials](#a-route-attaches-several-credentials-through-a-named-credential-table).

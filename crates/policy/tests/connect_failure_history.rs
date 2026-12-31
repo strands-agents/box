@@ -180,7 +180,7 @@ fn a_connect_outcome_records_whether_the_socket_opened() {
 fn captured_connect_events_reopen_without_gaining_an_outcome_they_never_recorded() {
     let directory = tempfile::tempdir().expect("history directory");
     let path = directory.path().join("dogwood.redb");
-    drop(PolicyEngine::open(Vec::new(), &path).expect("current history generation recorded"));
+    drop(support::engine::open(Vec::new(), &path).expect("current history generation recorded"));
 
     let mut old = DurableTemporalEngine::open(&path, 10_000).expect("legacy store opens");
     old.install(
@@ -229,7 +229,7 @@ fn captured_connect_events_reopen_without_gaining_an_outcome_they_never_recorded
             text: OUTCOME_PROBES.to_string(),
         }]
     };
-    let engine = PolicyEngine::open(sources(), &path).expect("legacy connect events reopen");
+    let engine = support::engine::open(sources(), &path).expect("legacy connect events reopen");
     assert!(
         !probe(&engine, 9000),
         "the captured `::response` still counts"
@@ -255,7 +255,8 @@ fn captured_connect_events_reopen_without_gaining_an_outcome_they_never_recorded
         &before,
         "opening and adding connect outcomes never rewrites old facts"
     );
-    let engine = PolicyEngine::open(sources(), &path).expect("mixed old and new history reopens");
+    let engine =
+        support::engine::open(sources(), &path).expect("mixed old and new history reopens");
     assert_eq!(
         [9000, 9001, 9002, 9003].map(|port| probe(&engine, port)),
         [false, false, true, true]

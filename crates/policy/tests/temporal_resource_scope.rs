@@ -3,7 +3,8 @@
 mod support;
 
 use policy::{
-    Delivery, GovernedBox, Outcome, Policy, PolicyEngine, PolicyError, Principal, Request,
+    Delivery, GovernedBox, Outcome, Policy, PolicyEngine, PolicyError, PolicyStagingError,
+    Principal, Request,
 };
 
 const FIXED_IDENTITY_BUDGET: &str = r#"
@@ -45,7 +46,7 @@ when temporal {
 };
 "#;
 
-fn open(source: &str) -> Result<PolicyEngine, PolicyError> {
+fn open(source: &str) -> Result<PolicyEngine, PolicyStagingError> {
     support::open_policy(vec![Policy {
         origin: std::path::PathBuf::from("temporal-resource-scope.dw"),
         text: source.to_string(),
@@ -133,7 +134,10 @@ fn temporal_history_uses_the_fixed_identities() {
 fn a_misspelled_reserved_field_is_a_load_error() {
     let error = open(MISSPELLED_RESERVED_FIELD);
     assert!(
-        matches!(error, Err(PolicyError::Schema(_))),
+        matches!(
+            error,
+            Err(PolicyStagingError::Policy(PolicyError::Schema(_)))
+        ),
         "a misspelled callerResource field must fail strict validation: {error:?}"
     );
 }

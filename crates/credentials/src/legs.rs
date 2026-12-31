@@ -7,10 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
 use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
-use crate::sources::{
-    AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
-    credsd_session_credentials,
-};
+use crate::sources::{CREDSD_SCHEME, CredsdClient, aws_credentials, credsd_session_credentials};
 use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
     AwsSessionCredentials, CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result,
@@ -43,11 +40,11 @@ impl Vault {
         req: &Outbound<'_>,
         paired: bool,
     ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
-        // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
+        // Read the phantom where the secret attaches. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
         // for a workload the box cannot seed the placeholder into; an `Optional` route attaches
         // nothing to a request without the placeholder, and fails closed on a mismatch.
-        let observed = observe_phantom(req, binding.harness());
+        let observed = observe_phantom(req, binding.inject());
         let matches = observed
             .as_deref()
             .is_some_and(|token| token == binding.phantom());
@@ -64,7 +61,7 @@ impl Vault {
                 // Only an empty location means "no placeholder"; a value there that holds no
                 // placeholder slot, such as `token <phantom>` for `Bearer {}`, is refused below.
                 PhantomCheck::Optional
-                    if observed.is_none() && !location_holds_a_value(req, binding.harness()) =>
+                    if observed.is_none() && !location_holds_a_value(req, binding.inject()) =>
                 {
                     return Ok((Attachment::new(), None));
                 }
@@ -88,10 +85,6 @@ impl Vault {
 
         let mut attachment = Attachment::new();
         let redactor = binding.attach(&mut attachment, paired)?;
-        // The harness may have placed the phantom at a *different* location than the one the secret
-        // attaches to. `attach_secret` clears the attach location; when the harness location differs,
-        // clear that one too so the phantom never rides upstream.
-        strip_location(binding.harness(), &mut attachment)?;
 
         if let Some(against) = advisory {
             self.warn(&format!(
@@ -134,10 +127,7 @@ impl Vault {
         // Session credentials expire, so this resolve happens per request — and therefore gets its own
         // audit record, exactly like a load-time one. A signed route resolves nothing at open,
         // so without this an AWS credential acquisition would never be audited at all.
-        let resolution = self.audit_aws_resolve(config)?;
-        // The source's return type is the credentials themselves, so there is no "wrong material kind"
-        // branch left to get wrong here.
-        let credentials = &*resolution.credentials;
+        let credentials = &*self.audit_aws_resolve(config)?;
 
         // Strip-then-sign: assemble the cleaned header set. The signer signs these headers, but not
         // the headers in `UNSIGNED_HEADERS`.
@@ -187,38 +177,33 @@ impl Vault {
     /// Resolve a signed route's AWS credentials, auditing the attempt.
     ///
     /// A `credsd://` locator routes to the credsd client and the AWS delivery adapter; every other
-    /// signed locator is the ambient/scoped AWS source. The audit reference names the credsd
-    /// credential; a structured aws route has no such non-secret label, so it keeps the
-    /// `scheme://structured` form.
-    pub(crate) fn audit_aws_resolve(&self, config: &Locator) -> Result<AwsResolution> {
+    /// signed locator is the ambient/scoped AWS source. The record names the credsd credential and
+    /// redacts an AWS profile.
+    pub(crate) fn audit_aws_resolve(
+        &self,
+        config: &Locator,
+    ) -> Result<Zeroizing<AwsSessionCredentials>> {
         let request_id = RequestId::new(SIGN_CORRELATION);
-        let reference = match config {
-            Locator::Uri(uri) if config.scheme() == CREDSD_SCHEME => uri.clone(),
-            _ => format!("{}://structured", config.scheme()),
-        };
         crate::audit_resolve(
             self.emitter(),
             self.tenant_label(),
             config.scheme(),
-            &reference,
+            config.as_str(),
             &request_id,
             || self.resolve_signed(config),
         )
     }
 
     /// Resolve one signed route's credentials, dispatching on the locator scheme.
-    fn resolve_signed(&self, config: &Locator) -> Result<AwsResolution> {
+    fn resolve_signed(&self, config: &Locator) -> Result<Zeroizing<AwsSessionCredentials>> {
         if config.scheme() == CREDSD_SCHEME {
             return self.resolve_credsd(config);
         }
-        AwsSource::with_provider(self.aws_provider(), self.ambient_policy()).resolve(config)
+        aws_credentials(self.aws_provider(), config)
     }
 
     /// Resolve a `credsd://<credential>` locator to AWS session credentials.
-    ///
-    /// A `credsd` route always names a credential, so there is no unscoped case and no ambient
-    /// fallback — the acquisition carries no warning.
-    fn resolve_credsd(&self, config: &Locator) -> Result<AwsResolution> {
+    fn resolve_credsd(&self, config: &Locator) -> Result<Zeroizing<AwsSessionCredentials>> {
         let credential = credsd_credential(config)?;
         let socket = self.credsd_socket().ok_or_else(|| {
             CredentialError::KeystoreAccess(format!(
@@ -226,71 +211,51 @@ impl Vault {
             ))
         })?;
         let client = CredsdClient::new(socket.to_path_buf());
-        let credentials = credsd_session_credentials(&client, credential)?;
-        Ok(AwsResolution {
-            credentials: zeroize::Zeroizing::new(credentials),
-            acquisition: AwsAcquisition::Credsd(credential.to_string()),
-        })
+        credsd_session_credentials(&client, credential).map(Zeroizing::new)
     }
 }
 
 /// The credential a `credsd://<credential>` locator names.
 pub(crate) fn credsd_credential(config: &Locator) -> Result<&str> {
-    match config {
-        Locator::Uri(uri) => {
-            let (scheme, credential) = uri.split_once("://").ok_or_else(|| {
-                CredentialError::Credential(format!(
-                    "malformed credsd credential reference {uri:?} (expected `credsd://<credential>`)"
-                ))
-            })?;
-            if scheme != CREDSD_SCHEME {
-                return Err(CredentialError::Credential(format!(
-                    "a credsd route needs a credsd:// reference, not {scheme:?}"
-                )));
-            }
-            if credential.is_empty() {
-                return Err(CredentialError::Credential(
-                    "a credsd:// reference names no credential".to_string(),
-                ));
-            }
-            Ok(credential)
-        }
-        Locator::Structured(_) => Err(CredentialError::Credential(
-            "a credsd route needs a credsd:// reference, not a structured block".to_string(),
-        )),
+    let uri = config.as_str();
+    let (scheme, credential) = uri.split_once("://").ok_or_else(|| {
+        CredentialError::Credential(format!(
+            "malformed credsd credential reference {uri:?} (expected `credsd://<credential>`)"
+        ))
+    })?;
+    if scheme != CREDSD_SCHEME {
+        return Err(CredentialError::Credential(format!(
+            "a credsd route needs a credsd:// reference, not {scheme:?}"
+        )));
     }
+    if credential.is_empty() {
+        return Err(CredentialError::Credential(
+            "a credsd:// reference names no credential".to_string(),
+        ));
+    }
+    Ok(credential)
 }
 
 /// Strip the workload's placeholder at the binding's harness location, attaching nothing. For a
 /// re-routed destination's own secret: the real credential is never injected, and no placeholder
-/// rides upstream. A `url_path` harness is refused, as it is on the opaque path. Writes into
-/// `attachment` so it can compose with a box-owned attach in one `attach_for`.
+/// rides upstream. A `url_path` harness is refused. Writes into `attachment` so it can compose with
+/// a box-owned attach in one `attach_for`.
 pub(crate) fn strip_phantom(binding: &StripBinding, attachment: &mut Attachment) -> Result<()> {
-    strip_location(binding.harness(), attachment)
-}
-
-/// Strip the placeholder at `location` from `attachment`, so it does not ride upstream. Shared by
-/// `swap_phantom` and `strip_phantom`.
-fn strip_location(location: &InjectMode, attachment: &mut Attachment) -> Result<()> {
-    match location {
+    match binding.harness() {
         InjectMode::Header { header_name, .. } => {
             attachment.strip_header(header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER));
         }
         InjectMode::BasicAuth => attachment.strip_header(DEFAULT_CRED_HEADER),
         InjectMode::QueryParam { name, .. } => attachment.strip_query_param(name.clone()),
-        // A `UrlPath` harness location has no standalone strip: clearing a phantom spliced into the
-        // path means rewriting the whole path, which only a `UrlPath` *attach* does. When the attach
-        // rewrites the path the phantom is overwritten and there is nothing to do; when it does not,
-        // the phantom would ride upstream beside the real secret, so refuse the exchange.
-        InjectMode::UrlPath { .. } if !attachment.rewrites_path() => {
+        // Clearing a phantom spliced into the path means rewriting the whole path, which only a
+        // `UrlPath` *attach* does, so the phantom would ride upstream: refuse the exchange.
+        InjectMode::UrlPath { .. } => {
             return Err(CredentialError::UnsupportedInjectType(
-                "the phantom is spliced into the request path but the credential attaches \
-                 elsewhere, so the path phantom cannot be cleared; pair a url_path harness \
-                 location with a url_path inject mode"
+                "the phantom is spliced into the request path, and a route that attaches no \
+                 credential there cannot clear it"
                     .to_string(),
             ));
         }
-        InjectMode::UrlPath { .. } => {}
     }
     Ok(())
 }

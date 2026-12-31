@@ -21,7 +21,7 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{self, ProvideCredentials, future};
 use serde_json::Value;
 
-use super::aws::AwsSource;
+use super::aws::aws_profile;
 use super::command::{Bounds, ChildVariable, STDOUT_LIMIT, run};
 use super::helper_line::{found_only_in, named_files};
 use crate::{CredentialError, Locator};
@@ -60,8 +60,7 @@ pub fn aws_helper_files(
     folders: &[PathBuf],
     left_out: &[(PathBuf, String)],
 ) -> crate::Result<Option<(String, Vec<PathBuf>)>> {
-    let profile = AwsSource::parse_profile(reference)?;
-    let Some((profile, line)) = read_helper(profile.as_deref())? else {
+    let Some((profile, line)) = read_helper(aws_profile(reference)?)? else {
         return Ok(None);
     };
     let mut files = named_files(&line, folders).ok_or_else(|| {

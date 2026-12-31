@@ -474,67 +474,8 @@ fn to_hex(bytes: &[u8]) -> String {
 // AWS source
 // ===================================================================================================
 
-/// The `aws` URI scheme and structured-config `source` tag. Shared across the crate so one spelling
-/// is not written three times.
+/// The `aws` URI scheme. Shared across the crate so one spelling is not written three times.
 pub(crate) const AWS_SCHEME: &str = "aws";
-
-/// How the ambient AWS credential chain may be used when no scoped `profile` is declared.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AmbientFallbackPolicy {
-    /// Ambient fallback is allowed; the source resolves the ambient chain and reports the fallback
-    /// through the returned [`AwsAcquisition`] with a warning (the default).
-    #[default]
-    AllowWithWarning,
-    /// Ambient fallback is refused: a config with no scoped `profile` is a **hard**, fail-closed
-    /// [`CredentialError::Credential`], so a deployment can require a declared scoped identity.
-    Deny,
-}
-
-/// How a set of AWS credentials was acquired — the *outcome* the acquisition audit records.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AwsAcquisition {
-    /// Credentials came from the declared scoped `profile`.
-    Profile(String),
-    /// Credentials came from the named `credsd` credential. Never an ambient fallback, so it
-    /// carries no warning.
-    Credsd(String),
-    /// No scoped `profile` was declared; the AWS SDK default credential provider chain was resolved
-    /// (allowed-with-warning). The chain reads the host's ambient identity — environment, profile
-    /// files, web identity, the container endpoint, then instance metadata.
-    DefaultChain,
-}
-
-impl AwsAcquisition {
-    /// The operator-facing warning for this acquisition, if any. Present only for
-    /// [`DefaultChain`](Self::DefaultChain) — a scoped profile or a `credsd` credential names its
-    /// identity, so neither needs a warning.
-    pub(crate) fn warning(&self) -> Option<&'static str> {
-        match self {
-            AwsAcquisition::Profile(_) | AwsAcquisition::Credsd(_) => None,
-            AwsAcquisition::DefaultChain => Some("signs with this machine's AWS identity"),
-        }
-    }
-}
-
-/// The result of resolving an AWS credential reference: the [`AwsSessionCredentials`]
-/// material plus how it was [acquired](AwsAcquisition).
-pub(crate) struct AwsResolution {
-    /// The resolved credentials, wiped on drop.
-    pub credentials: Zeroizing<AwsSessionCredentials>,
-    /// How the credentials were acquired — recorded by the caller's acquisition audit.
-    pub acquisition: AwsAcquisition,
-}
-
-impl std::fmt::Debug for AwsResolution {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The credentials redact themselves, but keep the field explicitly redacted so a change to
-        // their Debug can never make this leak.
-        f.debug_struct("AwsResolution")
-            .field("credentials", &"[REDACTED]")
-            .field("acquisition", &self.acquisition)
-            .finish()
-    }
-}
 
 /// Materializes AWS session credentials — the seam the SDK-backed provider plugs into, and the one
 /// the vault injects (a fake in a test, the shared singleton in production). Crate-internal: no
@@ -572,118 +513,29 @@ pub(crate) fn default_aws_provider() -> Arc<dyn AwsCredentialProvider> {
 /// profile). A named profile, a `credsd://` route, or any other scheme is not. Used to decide
 /// whether the vault eagerly validates the chain at open.
 pub(crate) fn is_bare_aws_default_chain(loc: &Locator) -> bool {
-    matches!(AwsSource::parse_profile(loc), Ok(None))
+    matches!(aws_profile(loc), Ok(None))
 }
 
-/// The AWS credential source: selected by structured config (`source = "aws"`, optional `profile`),
-/// returns [`AwsSessionCredentials`] material.
-pub(crate) struct AwsSource {
-    provider: Arc<dyn AwsCredentialProvider>,
-    ambient_policy: AmbientFallbackPolicy,
+/// Resolve the AWS identity that `loc` names through `provider`.
+pub(crate) fn aws_credentials(
+    provider: &dyn AwsCredentialProvider,
+    loc: &Locator,
+) -> Result<Zeroizing<AwsSessionCredentials>> {
+    provider.provide(aws_profile(loc)?).map(Zeroizing::new)
 }
 
-impl AwsSource {
-    /// Construct the source backed by the default provider, with the default allowed-with-warning
-    /// ambient-fallback policy.
-    pub(crate) fn new() -> Self {
-        Self::with_policy(AmbientFallbackPolicy::default())
+/// The scoped profile of an `aws://` reference, or `None` for a bare one.
+pub(super) fn aws_profile(loc: &Locator) -> Result<Option<&str>> {
+    // The scheme is checked, not discarded: `env://AWS_THING` and `file:///etc/passwd` must not
+    // become AWS signing routes that sign with an identity nobody named.
+    let (scheme, profile) = loc.as_str().split_once("://").unwrap_or_default();
+    if scheme != AWS_SCHEME {
+        // The scheme is a non-secret source *kind*, so it may appear; the body may not.
+        return Err(CredentialError::Credential(format!(
+            "an aws route needs an aws:// reference, not {scheme:?}"
+        )));
     }
-
-    /// Construct the source backed by the default provider, with an explicit ambient-fallback
-    /// `policy`.
-    pub(crate) fn with_policy(policy: AmbientFallbackPolicy) -> Self {
-        Self::with_provider(default_aws_provider(), policy)
-    }
-
-    /// Construct the source backed by `provider` and `policy`. The vault passes its stored provider
-    /// here; a test passes a fake to exercise the config-parse, ambient-fallback, and error-mapping
-    /// paths without a real AWS environment.
-    pub(crate) fn with_provider(
-        provider: Arc<dyn AwsCredentialProvider>,
-        policy: AmbientFallbackPolicy,
-    ) -> Self {
-        Self {
-            provider,
-            ambient_policy: policy,
-        }
-    }
-
-    /// Resolve an AWS credential reference to [`AwsSessionCredentials`] material.
-    pub(crate) fn resolve(&self, loc: &Locator) -> Result<AwsResolution> {
-        let profile = Self::parse_profile(loc)?;
-
-        let (acquisition, provider_profile) = match &profile {
-            Some(p) => (AwsAcquisition::Profile(p.clone()), Some(p.as_str())),
-            None => {
-                if self.ambient_policy == AmbientFallbackPolicy::Deny {
-                    return Err(CredentialError::Credential(
-                        "no scoped AWS profile declared and ambient fallback is disabled"
-                            .to_string(),
-                    ));
-                }
-                (AwsAcquisition::DefaultChain, None)
-            }
-        };
-
-        let credentials = self.provider.provide(provider_profile)?;
-        Ok(AwsResolution {
-            credentials: Zeroizing::new(credentials),
-            acquisition,
-        })
-    }
-
-    /// Extract the optional scoped `profile` from either locator form.
-    pub(super) fn parse_profile(loc: &Locator) -> Result<Option<String>> {
-        match loc {
-            Locator::Uri(uri) => {
-                // The scheme is checked, not discarded. Without this, `split_once("://")` handed back
-                // whatever followed *any* scheme and recorded the whole body as the scoped profile:
-                // `env://AWS_THING` and `file:///etc/passwd` both became AWS signing routes signed
-                // with the ambient identity, while the acquisition record attested a profile. It also
-                // made `AmbientFallbackPolicy::Deny` unreachable, since this arm always yielded
-                // `Some`. Mirrors the `Structured` arm's own `source` check below.
-                let (scheme, body) = uri.split_once("://").ok_or_else(|| {
-                    CredentialError::Credential(format!(
-                        "malformed aws credential reference {uri:?} (expected `aws://<profile>`)"
-                    ))
-                })?;
-                if scheme != AWS_SCHEME {
-                    // The scheme is a non-secret source *kind*, so it may appear; the body may not.
-                    return Err(CredentialError::Credential(format!(
-                        "an aws route needs an aws:// reference, not {scheme:?}"
-                    )));
-                }
-                Ok(Some(body.to_string()).filter(|profile| !profile.is_empty()))
-            }
-            Locator::Structured(fields) => {
-                match fields.get("source").map(String::as_str) {
-                    Some(AWS_SCHEME) => {}
-                    _ => {
-                        return Err(CredentialError::Credential(
-                            "the aws source config must set source = \"aws\"".to_string(),
-                        ));
-                    }
-                }
-                Ok(fields.get("profile").filter(|p| !p.is_empty()).cloned())
-            }
-        }
-    }
-}
-
-impl Default for AwsSource {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for AwsSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The provider holds no secret material; keep the output a stable audit line naming only the
-        // (non-secret) ambient-fallback policy.
-        f.debug_struct("AwsSource")
-            .field("ambient_policy", &self.ambient_policy)
-            .finish_non_exhaustive()
-    }
+    Ok(Some(profile).filter(|profile| !profile.is_empty()))
 }
 
 // ===================================================================================================
@@ -745,7 +597,6 @@ fn session_credentials_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     // --- SigV4 signer --------------------------------------------------------
 
@@ -1264,7 +1115,7 @@ mod tests {
         }
     }
 
-    // --- AWS source: config parse + acquisition ------------------------------
+    // --- AWS source ----------------------------------------------------------
 
     /// A provider that records the profile it was handed and returns fixed credentials.
     #[derive(Debug)]
@@ -1281,194 +1132,28 @@ mod tests {
         }
     }
 
-    /// A provider that always reports the chain unreachable.
-    #[derive(Debug)]
-    struct UnreachableProvider;
-    impl AwsCredentialProvider for UnreachableProvider {
-        fn provide(&self, _profile: Option<&str>) -> Result<AwsSessionCredentials> {
-            Err(CredentialError::KeystoreAccess("chain down".to_string()))
+    /// The provider gets the profile that `aws://PROFILE` names, and none for a bare `aws://`, which
+    /// is what names the default chain.
+    #[test]
+    fn the_provider_gets_the_profile_that_the_reference_names() {
+        let provider = RecordingProvider(std::sync::Mutex::new(Vec::new()));
+        for reference in ["aws://prod", "aws://"] {
+            let reference = Locator::parse_uri(reference).unwrap();
+            let credentials = aws_credentials(&provider, &reference).unwrap();
+            assert_eq!(credentials.access_key_id, "AKIA");
         }
-    }
-
-    fn structured(pairs: &[(&str, &str)]) -> Locator {
-        let fields: BTreeMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        Locator::structured(fields).unwrap()
-    }
-
-    /// `aws://<profile>` names the same profile as the structured form: both spellings reach
-    /// the provider with the same scope, so config can carry a plain string.
-    #[test]
-    fn uri_and_structured_forms_name_the_same_profile() {
-        for locator in [
-            Locator::parse_uri("aws://prod").unwrap(),
-            structured(&[("source", "aws"), ("profile", "prod")]),
-        ] {
-            assert_eq!(
-                AwsSource::parse_profile(&locator).unwrap(),
-                Some("prod".to_string()),
-                "locator={locator:?}"
-            );
-            // Both dispatch to this source by the same routing key.
-            assert_eq!(locator.scheme(), AWS_SCHEME);
-        }
-    }
-
-    /// A bare `aws://` parses and resolves to no profile, which is what names the default chain.
-    /// Both surface forms — the bare URI and a structured block with no `profile` — reach the
-    /// provider with `None`.
-    #[test]
-    fn the_bare_uri_form_resolves_to_no_profile() {
         assert_eq!(
-            AwsSource::parse_profile(&Locator::parse_uri("aws://").unwrap()).unwrap(),
-            None,
-            "a bare aws:// names no profile"
-        );
-        // The structured form can omit the profile, which is the same request.
-        assert_eq!(
-            AwsSource::parse_profile(&structured(&[("source", "aws")])).unwrap(),
-            None
+            *provider.0.lock().unwrap(),
+            [Some("prod".to_string()), None]
         );
     }
 
-    /// `source = "aws"` with a `profile` resolves to `Aws` material, forwards the profile to
-    /// the provider, and records a scoped acquisition.
+    /// A scheme other than `aws` is a hard config error that never reaches the provider.
     #[test]
-    fn resolve_structured_profile_returns_aws_material() {
-        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
-        #[derive(Debug)]
-        struct Forward(std::sync::Arc<RecordingProvider>);
-        impl AwsCredentialProvider for Forward {
-            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
-                self.0.provide(p)
-            }
-        }
-        let src = AwsSource::with_provider(
-            Arc::new(Forward(recorder.clone())),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-
-        let resolution = src
-            .resolve(&structured(&[("source", "aws"), ("profile", "prod")]))
-            .unwrap();
-
-        assert!(!resolution.credentials.access_key_id.is_empty());
-        assert_eq!(
-            resolution.acquisition,
-            AwsAcquisition::Profile("prod".to_string())
-        );
-        assert!(resolution.acquisition.warning().is_none());
-        assert_eq!(
-            recorder.0.lock().unwrap().as_slice(),
-            [Some("prod".to_string())]
-        );
-    }
-
-    /// No `profile` → ambient fallback, allowed-with-warning, still returns `Aws` (never a None
-    /// sentinel), and the provider is called with `None`.
-    #[test]
-    fn resolve_without_profile_falls_back_to_ambient_with_warning() {
-        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
-        #[derive(Debug)]
-        struct Forward(std::sync::Arc<RecordingProvider>);
-        impl AwsCredentialProvider for Forward {
-            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
-                self.0.provide(p)
-            }
-        }
-        let src = AwsSource::with_provider(
-            Arc::new(Forward(recorder.clone())),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-
-        let resolution = src.resolve(&structured(&[("source", "aws")])).unwrap();
-
-        assert!(!resolution.credentials.access_key_id.is_empty());
-        assert_eq!(resolution.acquisition, AwsAcquisition::DefaultChain);
-        assert!(
-            resolution.acquisition.warning().is_some(),
-            "the default chain must warn"
-        );
-        assert_eq!(recorder.0.lock().unwrap().as_slice(), [None]);
-    }
-
-    /// A scoped profile names its identity, so its acquisition carries no warning.
-    #[test]
-    fn scoped_profile_acquisition_does_not_warn() {
-        assert!(
-            AwsAcquisition::Profile("prod".to_string())
-                .warning()
-                .is_none(),
-            "a scoped profile does not warn"
-        );
-    }
-
-    /// A provider that panics if it is ever reached.
-    #[derive(Debug)]
-    struct PanicProvider;
-
-    impl AwsCredentialProvider for PanicProvider {
-        fn provide(&self, _p: Option<&str>) -> Result<AwsSessionCredentials> {
-            panic!("the provider must not be reached when the config is refused");
-        }
-    }
-
-    /// With the tightened `Deny` policy, a config with no scoped profile is a hard refusal —
-    /// the provider is never consulted.
-    #[test]
-    fn resolve_without_profile_is_refused_under_deny_policy() {
-        let src = AwsSource::with_provider(Arc::new(PanicProvider), AmbientFallbackPolicy::Deny);
-        let err = src.resolve(&structured(&[("source", "aws")])).unwrap_err();
-        assert!(!err.is_soft(), "denied ambient fallback must fail closed");
-    }
-
-    /// A bare `aws://` under `Deny` is a hard `CredentialError::Credential`, and the provider is
-    /// never reached.
-    #[test]
-    fn bare_aws_is_refused_under_deny() {
-        let src = AwsSource::with_provider(Arc::new(PanicProvider), AmbientFallbackPolicy::Deny);
-        let err = src
-            .resolve(&Locator::parse_uri("aws://").unwrap())
-            .unwrap_err();
-        assert!(
-            matches!(err, CredentialError::Credential(_)),
-            "a bare aws:// under Deny is a hard Credential refusal: {err:?}"
-        );
-    }
-
-    /// A scoped profile resolves normally under `Deny`: the switch refuses only the no-profile form.
-    #[test]
-    fn scoped_profile_resolves_under_deny() {
-        let src = AwsSource::with_provider(
-            Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new()))),
-            AmbientFallbackPolicy::Deny,
-        );
-        let resolution = src
-            .resolve(&Locator::parse_uri("aws://prod").unwrap())
-            .expect("a scoped profile resolves under Deny");
-        assert_eq!(
-            resolution.acquisition,
-            AwsAcquisition::Profile("prod".to_string())
-        );
-    }
-
-    /// A non-`aws` URI scheme or source tag is a hard config error.
-    #[test]
-    fn resolve_rejects_wrong_form_or_source() {
-        let src = AwsSource::with_provider(
-            Arc::new(PanicProvider),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-
-        for locator in [
-            Locator::parse_uri("env://AWS_THING").unwrap(),
-            Locator::parse_uri("file:///etc/passwd").unwrap(),
-            Locator::parse_uri("garbage://x").unwrap(),
-        ] {
-            let err = src
-                .resolve(&locator)
+    fn another_scheme_is_refused() {
+        let provider = RecordingProvider(std::sync::Mutex::new(Vec::new()));
+        for reference in ["env://AWS_THING", "file:///etc/passwd", "garbage://x"] {
+            let err = aws_credentials(&provider, &Locator::parse_uri(reference).unwrap())
                 .expect_err("a non-aws scheme is not an aws route");
             assert!(!err.is_soft(), "a wrong scheme fails closed");
             assert!(
@@ -1476,99 +1161,7 @@ mod tests {
                 "the locator body must not leak: {err}"
             );
         }
-
-        let wrong = structured(&[("source", "gcp"), ("profile", "prod")]);
-        let err = src
-            .resolve(&wrong)
-            .expect_err("a non-aws source tag is refused");
-        assert!(!err.is_soft());
-    }
-
-    /// A bare reference reaches the provider with `None`, returns session credentials, and records
-    /// the default-chain acquisition (driven through the injected fake, not the SDK).
-    #[test]
-    fn bare_aws_resolves_through_the_sdk_chain() {
-        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
-        #[derive(Debug)]
-        struct Forward(std::sync::Arc<RecordingProvider>);
-        impl AwsCredentialProvider for Forward {
-            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
-                self.0.provide(p)
-            }
-        }
-        let src = AwsSource::with_provider(
-            Arc::new(Forward(recorder.clone())),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-
-        let resolution = src.resolve(&Locator::parse_uri("aws://").unwrap()).unwrap();
-        assert!(resolution.credentials.session_token.is_some());
-        assert_eq!(resolution.acquisition, AwsAcquisition::DefaultChain);
-        assert_eq!(recorder.0.lock().unwrap().as_slice(), [None]);
-    }
-
-    /// A scoped `aws://PROFILE` reaches the profile path with the named profile, not the chain.
-    #[test]
-    fn scoped_profile_still_reads_the_profile_files() {
-        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
-        #[derive(Debug)]
-        struct Forward(std::sync::Arc<RecordingProvider>);
-        impl AwsCredentialProvider for Forward {
-            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
-                self.0.provide(p)
-            }
-        }
-        let src = AwsSource::with_provider(
-            Arc::new(Forward(recorder.clone())),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-
-        let resolution = src
-            .resolve(&Locator::parse_uri("aws://prod").unwrap())
-            .unwrap();
-        assert_eq!(
-            resolution.acquisition,
-            AwsAcquisition::Profile("prod".to_string())
-        );
-        assert_eq!(
-            recorder.0.lock().unwrap().as_slice(),
-            [Some("prod".to_string())],
-            "a named profile reaches the provider with its profile, not None"
-        );
-    }
-
-    /// A provider-chain reachability failure propagates as `KeystoreAccess`, unchanged.
-    #[test]
-    fn resolve_maps_unreachable_chain_to_keystore_access() {
-        let src = AwsSource::with_provider(
-            Arc::new(UnreachableProvider),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-        let err = src.resolve(&structured(&[("source", "aws")])).unwrap_err();
-        assert!(!err.is_soft());
-        assert!(
-            matches!(err, CredentialError::KeystoreAccess(_)),
-            "got {err:?}"
-        );
-    }
-
-    /// The resolution's `Debug` redacts the material and shows only the non-secret acquisition.
-    #[test]
-    fn resolution_debug_redacts_material() {
-        let src = AwsSource::with_provider(
-            Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new()))),
-            AmbientFallbackPolicy::AllowWithWarning,
-        );
-        let resolution = src
-            .resolve(&structured(&[("source", "aws"), ("profile", "prod")]))
-            .unwrap();
-        let rendered = format!("{resolution:?}");
-        assert!(rendered.contains("[REDACTED]"), "got {rendered}");
-        assert!(!rendered.contains("secret"), "material leaked: {rendered}");
-        assert!(
-            rendered.contains("prod"),
-            "acquisition should be visible: {rendered}"
-        );
+        assert!(provider.0.lock().unwrap().is_empty());
     }
 
     // --- credsd AWS delivery adapter -----------------------------------------

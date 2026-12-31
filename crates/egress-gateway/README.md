@@ -216,7 +216,7 @@ MitmInterceptor::start_with(MitmConfig, CapabilitySet, Arc<dyn EffectInterceptor
 `start_with` takes the `Emitter`, and optionally an already-open file for the
 public interception CA.
 Both validate the `CapabilitySet`, generate the ephemeral CA, build the additive
-upstream trust bundle, bind exactly one transport, and spawn the accept loop:
+upstream trust bundle, bind the TCP listener, and spawn the accept loop:
 
 ```rust
 use std::io;
@@ -263,12 +263,11 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has thirteen fields:
+`MitmConfig` has twelve fields:
 
 | Field | Type | Default |
 |---|---|---|
 | `bind_addr` | `SocketAddr` | `127.0.0.1:0` |
-| `unix_socket_path` | `Option<PathBuf>` | `None` |
 | `intercept_ca_dir` | `Option<PathBuf>` | `None` |
 | `response_limits` | `ResponseLimits` | `max_body_bytes: 16 MiB` |
 | `expected_token` | `Option<String>` | `None` |
@@ -281,10 +280,8 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
 
-`unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
-at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
-never a TCP port. Every admitted connection is terminated and inspected, so TLS
-interception is not selective. The adapter is thread-per-connection, and
+The adapter binds one `TcpListener` at `bind_addr`. Every admitted connection is terminated and
+inspected, so TLS interception is not selective. The adapter is thread-per-connection, and
 `max_connections` bounds the thread count. `upstream_host_roots` adds the host's trusted roots,
 read once at start by `rustls-native-certs`, to the built-in roots and `upstream_ca_pems`; a
 certificate that does not parse as a root is skipped. `upstream_read_deadline` sets one absolute deadline for
@@ -332,13 +329,12 @@ exactly. The gateway refuses, before policy, any dial to its own TCP listening a
 
 `expected_token` is the caller check. When it is `Some`, a `CONNECT` and a plain request must carry those credentials in `Proxy-Authorization`, bare or after a `Basic` or `Bearer` scheme. Set it to the credentials alone. The adapter refuses to start, with `ProxyError::Config`, on a value that is empty, that has whitespace at either end, that holds a character other than visible ASCII, a space, or a tab, or that starts with a `Basic` or `Bearer` scheme. An empty value would match an empty header. No caller can present a value of the second or the third kind. A value that holds the scheme, such as `Basic dG9r`, matches only a header that states a scheme twice, such as `Basic Basic dG9r`, and no client sends that. The gateway compares the credentials byte for byte and decodes nothing. A caller without them gets `407` with `Proxy-Authenticate: Basic realm="strands-box"`. A caller that sent no `Proxy-Authorization` leaves no record, because a client such as `git` sends the header only after that challenge. A caller that sent one with other credentials, or with a value that is not text, makes the gateway emit one deny decision for the destination the caller named. The record holds no trace field that the caller sent. The challenge comes before every policy decision and before the gateway reads a request body, so the request raises no effect. `None` makes no caller check.
 
-`MitmHandle` exposes `port()`, `unix_socket_path()`, `intercept_ca_path()`,
+`MitmHandle` exposes `port()`, `intercept_ca_path()`,
 `env_vars()`, `upstream_host_roots()`, and `shutdown()`. `upstream_host_roots()` returns a
 `#[non_exhaustive]` `HostRoots`, with the roots added from the host, the certificates skipped, and
 the errors the store reported, when the gateway read the host's trust.
-`env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP
-transport and no proxy variable on AF_UNIX. It adds `SSL_CERT_FILE` on both
-transports when a CA directory is configured. It adds no credentials to those
+`env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings. It adds `SSL_CERT_FILE`
+when a CA directory is configured. It adds no credentials to those
 URLs, so the code that sets `expected_token` writes them itself. `Drop` shuts the adapter down and
 joins the accept thread. A successful wakeup connection stays open until the
 accept thread exits. A failed wakeup connection or an exhausted connection limit

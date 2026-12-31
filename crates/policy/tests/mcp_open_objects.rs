@@ -1,5 +1,7 @@
 //! Open MCP objects preserve declared policy fields without refusing their additional arguments.
 
+mod support;
+
 use std::path::PathBuf;
 
 use policy::{
@@ -37,8 +39,7 @@ fn closed_object_constraints_on_schema_wrappers_are_refused() {
 
 fn engine(input: Value, rules: &str) -> (tempfile::TempDir, PolicyEngine) {
     let directory = tempfile::tempdir().expect("history directory");
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let authority = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("policy.dw"),
             text: format!(

@@ -97,7 +97,7 @@ fn resource_read_preserves_the_admitted_uri(tls: bool, forbid_empty_query: bool)
         interceptor,
     )
     .expect("the real gateway starts");
-    let proxy_port = handle.port().unwrap();
+    let proxy_port = handle.port();
 
     let server = PlainServer::start(move |request| {
         let frame: Value = serde_json::from_str(http_body(request)).unwrap();

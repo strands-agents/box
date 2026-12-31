@@ -2,7 +2,9 @@
 
 mod support;
 
-use policy::{GovernedBox, Policy, PolicyEngine, PolicyError, Principal, Request};
+use policy::{
+    GovernedBox, Policy, PolicyEngine, PolicyError, PolicyStagingError, Principal, Request,
+};
 
 const FIXED_RESOURCE: &str = r#"
 permit(
@@ -18,7 +20,7 @@ permit(principal, action == Box::Action::"net:connect", resource)
 when { context.input.host == "example.com" };
 "#;
 
-fn open(source: &str) -> Result<PolicyEngine, PolicyError> {
+fn open(source: &str) -> Result<PolicyEngine, PolicyStagingError> {
     support::open_policy(vec![Policy {
         origin: std::path::PathBuf::from("fixed-resource.dw"),
         text: source.to_string(),
@@ -71,7 +73,10 @@ fn the_removed_box_resource_type_is_a_load_error() {
         r#"permit(principal, action == Box::Action::"net:connect", resource == Box::"codex");"#,
     );
     assert!(
-        matches!(result, Err(PolicyError::Schema(_))),
+        matches!(
+            result,
+            Err(PolicyStagingError::Policy(PolicyError::Schema(_)))
+        ),
         "the removed Box resource type must fail strict validation: {result:?}"
     );
 }

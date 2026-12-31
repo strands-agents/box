@@ -146,7 +146,7 @@ fn shutdown_ends_an_endless_response_the_workload_left_on_http_and_https() {
             .map_or_else(plain_upstream, TlsUpstream::port);
         let (handle, records) =
             start_gateway(tls_upstream.iter().map(TlsUpstream::ca_pem).collect());
-        let gateway = handle.port().unwrap();
+        let gateway = handle.port();
         if https {
             let mut client = WorkloadClient::connect(gateway, HOST, port);
             client.set_read_timeout(WAIT);
@@ -209,7 +209,7 @@ fn shutdown_keeps_an_unanswered_request_until_its_status_then_ends_the_body() {
         let _ = accepted.send(listener.accept());
     });
     let (handle, records) = start_gateway(Vec::new());
-    let mut client = TcpStream::connect(("127.0.0.1", handle.port().unwrap())).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", handle.port())).unwrap();
     write!(
         client,
         "POST http://{HOST}:{port}/orders HTTP/1.1\r\nHost: {HOST}:{port}\r\n\
@@ -269,7 +269,7 @@ fn shutdown_ends_a_websocket_relay_whose_server_stays_silent() {
     });
     let (handle, _records) = start_gateway(vec![upstream.ca_pem()]);
     let port = upstream.port();
-    let mut client = WorkloadClient::connect(handle.port().unwrap(), HOST, port);
+    let mut client = WorkloadClient::connect(handle.port(), HOST, port);
     client.set_read_timeout(WAIT);
     client.send_raw(
         format!(

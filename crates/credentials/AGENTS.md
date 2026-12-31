@@ -24,7 +24,7 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   tokens. Header-name lists and the hashed string-to-sign do not. Preserve that distinction.
 - Keep destination matching inside `attach_for`; splitting resolution from phantom checking makes
   validation optional for callers. Advisory phantoms relax the placeholder check only, never the
-  destination binding. Strip the harness location even on an advisory route.
+  destination binding. Strip the workload's own value even on an advisory route.
 - Query parameter injection appends. Strip the existing key first; percent-encoded aliases must
   resolve to the same key. Host suffix and path prefix checks need label/segment boundaries.
 - `env://`'s source denylist and Box's reserved workload environment answer different questions.
@@ -32,10 +32,6 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 
 ## AWS identity and refresh
 
-- For the AWS SDK signing path, use
-  `AwsSource::with_provider(self.aws_provider(), self.ambient_policy())`.
-  Using `new()` or `Default` there would select `AllowWithWarning` and bypass
-  `require_scoped_aws_profile`.
 - Named profiles use the profile-only SDK provider. `DefaultCredentialsChain::profile_name` still
   tries environment keys first and can fall through to metadata, signing as the wrong identity.
   Preserve `named_profile_ignores_ambient_env_and_refuses_a_missing_profile`.
@@ -90,8 +86,8 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 - Match redactions against original captured bytes, including overlap and a truncated prefix.
   Sequential text replacement leaks overlapping values. Stderr can still contain an unknown secret
   or only part of a reference; do not claim complete redaction or complete heap wiping.
-- The declared-source JSON-object check is stricter than built-in `op://`; deeply nested JSON that
-  exceeds parser limits can still be treated as text. Keep that limit separate from `#FIELD` checks.
+- The declared-source JSON-object check treats deeply nested JSON that exceeds parser limits as
+  text. Keep that limit separate from `#FIELD` checks.
 
 ## Verification beyond the root gates
 

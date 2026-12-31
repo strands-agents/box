@@ -2,9 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,7 +10,6 @@ use std::time::{Duration, Instant};
 use super::{Connections, accept_loop};
 use crate::capability::CapabilitySet;
 use crate::effect::{EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit};
-use crate::intercept::mitm::handle::BoundTransport;
 use crate::intercept::mitm::{MitmConfig, MitmHandle, SharedState, body, ca, tls};
 use crate::seams::StubEmitter;
 
@@ -42,23 +39,22 @@ struct Gateway {
     handle: Option<MitmHandle>,
     connections: Arc<Connections>,
     accepted: mpsc::Receiver<()>,
-    unix_path: Option<PathBuf>,
     client_config: Arc<rustls::ClientConfig>,
 }
 
 impl Gateway {
-    fn start(unix: bool, max: usize, policy: Arc<dyn EffectInterceptor>) -> Self {
-        Self::start_with_deadline(unix, max, policy, Duration::from_secs(2), &[])
+    fn start(max: usize, policy: Arc<dyn EffectInterceptor>) -> Self {
+        Self::start_with_deadline(max, policy, Duration::from_secs(2), &[])
     }
 
     fn start_with_deadline(
-        unix: bool,
         max: usize,
         policy: Arc<dyn EffectInterceptor>,
         upstream_read_deadline: Duration,
         upstream_ca_pems: &[String],
     ) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listening = listener.local_addr().unwrap();
         let config = MitmConfig {
             max_connections: max,
             upstream_read_deadline,
@@ -82,43 +78,22 @@ impl Gateway {
             emitter: Box::new(StubEmitter::new()),
             effect_interceptor: policy,
             reply_copies: Arc::new(body::CopyBudget::for_limit(1024)),
-            listening: None,
+            listening,
         });
         let connections = Arc::new(Connections::new(max));
         let worker_connections = connections.clone();
         let (arrived, accepted) = mpsc::channel();
-        let (transport, worker, unix_path) = if unix {
-            let path = std::env::temp_dir().join(format!(
-                "gw-drain-{}-{}.sock",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let listener = UnixListener::bind(&path).unwrap();
-            let worker = thread::spawn(move || {
-                let incoming = listener.incoming().inspect(|connection| {
-                    if connection.is_ok() {
-                        let _ = arrived.send(());
-                    }
-                });
-                accept_loop(incoming, state, worker_connections, true);
+        let worker = thread::spawn(move || {
+            let incoming = listener.incoming().inspect(|connection| {
+                if connection.is_ok() {
+                    let _ = arrived.send(());
+                }
             });
-            (BoundTransport::Unix(path.clone()), worker, Some(path))
-        } else {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let worker = thread::spawn(move || {
-                let incoming = listener.incoming().inspect(|connection| {
-                    if connection.is_ok() {
-                        let _ = arrived.send(());
-                    }
-                });
-                accept_loop(incoming, state, worker_connections, false);
-            });
-            (BoundTransport::Tcp(port), worker, None)
-        };
+            accept_loop(incoming, state, worker_connections);
+        });
         Self {
             handle: Some(MitmHandle::new(
-                transport,
+                listening.port(),
                 None,
                 connections.clone(),
                 worker,
@@ -126,24 +101,16 @@ impl Gateway {
             )),
             connections,
             accepted,
-            unix_path,
             client_config,
         }
     }
 
     fn connect(&self) -> Box<dyn Client> {
-        let handle = self.handle.as_ref().unwrap();
-        if let Some(port) = handle.port() {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket.set_read_timeout(Some(WAIT)).unwrap();
-            socket.set_write_timeout(Some(WAIT)).unwrap();
-            Box::new(socket)
-        } else {
-            let socket = UnixStream::connect(handle.unix_socket_path().unwrap()).unwrap();
-            socket.set_read_timeout(Some(WAIT)).unwrap();
-            socket.set_write_timeout(Some(WAIT)).unwrap();
-            Box::new(socket)
-        }
+        let port = self.handle.as_ref().unwrap().port();
+        let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        socket.set_write_timeout(Some(WAIT)).unwrap();
+        Box::new(socket)
     }
 
     fn wait_registered(&self, count: usize) {
@@ -180,15 +147,6 @@ impl Gateway {
     }
 }
 
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        drop(self.handle.take());
-        if let Some(path) = &self.unix_path {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 fn assert_closed(client: &mut dyn Client) {
     let mut byte = [0; 1];
     match client.read(&mut byte) {
@@ -214,69 +172,63 @@ fn read_head(client: &mut dyn Client) -> Vec<u8> {
 }
 
 #[test]
-fn shutdown_joins_idle_and_partial_header_clients_on_both_transports() {
-    for unix in [false, true] {
-        for prefix in [
-            b"".as_slice(),
-            b"CONNECT example.com:443 HTTP/1.1\r\nHost: ",
-        ] {
-            let mut gateway = Gateway::start(unix, 1, Arc::new(Allow));
-            let mut client = gateway.connect();
-            client.write_all(prefix).unwrap();
-            gateway.accepted.recv_timeout(WAIT).unwrap();
-            gateway.wait_registered(1);
-            gateway.stop();
-            assert_closed(client.as_mut());
-        }
-    }
-}
-
-#[test]
-fn shutdown_wakes_full_capacity_admission_on_both_transports() {
-    for unix in [false, true] {
-        let mut gateway = Gateway::start(unix, 1, Arc::new(Allow));
-        let mut first = gateway.connect();
-        gateway.accepted.recv_timeout(WAIT).unwrap();
-        gateway.wait_registered(1);
-        let mut second = gateway.connect();
-        gateway.accepted.recv_timeout(WAIT).unwrap();
-        assert_eq!(gateway.connections.state.lock().unwrap().sockets.len(), 1);
-        gateway.stop();
-        assert_closed(first.as_mut());
-        assert_closed(second.as_mut());
-    }
-}
-
-#[test]
-fn shutdown_joins_an_incomplete_tls_handshake_on_both_transports() {
-    for unix in [false, true] {
-        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = upstream.local_addr().unwrap().port();
-        let mut gateway = Gateway::start(unix, 1, Arc::new(Allow));
+fn shutdown_joins_idle_and_partial_header_clients() {
+    for prefix in [
+        b"".as_slice(),
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: ",
+    ] {
+        let mut gateway = Gateway::start(1, Arc::new(Allow));
         let mut client = gateway.connect();
-        write!(
-            client,
-            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        )
-        .unwrap();
-        let head = read_head(client.as_mut());
-        assert!(
-            head.starts_with(b"HTTP/1.1 200"),
-            "CONNECT was not admitted"
-        );
-        let (mut origin, _) = upstream.accept().unwrap();
-        origin.set_read_timeout(Some(WAIT)).unwrap();
-        client.write_all(&[0x16, 0x03, 0x01]).unwrap();
+        client.write_all(prefix).unwrap();
+        gateway.accepted.recv_timeout(WAIT).unwrap();
         gateway.wait_registered(1);
         gateway.stop();
         assert_closed(client.as_mut());
-        let mut byte = [0; 1];
-        assert_eq!(
-            origin.read(&mut byte).unwrap(),
-            0,
-            "upstream survived its worker"
-        );
     }
+}
+
+#[test]
+fn shutdown_wakes_full_capacity_admission() {
+    let mut gateway = Gateway::start(1, Arc::new(Allow));
+    let mut first = gateway.connect();
+    gateway.accepted.recv_timeout(WAIT).unwrap();
+    gateway.wait_registered(1);
+    let mut second = gateway.connect();
+    gateway.accepted.recv_timeout(WAIT).unwrap();
+    assert_eq!(gateway.connections.state.lock().unwrap().sockets.len(), 1);
+    gateway.stop();
+    assert_closed(first.as_mut());
+    assert_closed(second.as_mut());
+}
+
+#[test]
+fn shutdown_joins_an_incomplete_tls_handshake() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let mut gateway = Gateway::start(1, Arc::new(Allow));
+    let mut client = gateway.connect();
+    write!(
+        client,
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let head = read_head(client.as_mut());
+    assert!(
+        head.starts_with(b"HTTP/1.1 200"),
+        "CONNECT was not admitted"
+    );
+    let (mut origin, _) = upstream.accept().unwrap();
+    origin.set_read_timeout(Some(WAIT)).unwrap();
+    client.write_all(&[0x16, 0x03, 0x01]).unwrap();
+    gateway.wait_registered(1);
+    gateway.stop();
+    assert_closed(client.as_mut());
+    let mut byte = [0; 1];
+    assert_eq!(
+        origin.read(&mut byte).unwrap(),
+        0,
+        "upstream survived its worker"
+    );
 }
 
 struct OutcomeBarrier {
@@ -350,7 +302,6 @@ fn handle_drop_waits_for_the_terminal_request_record() {
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let completed = Arc::new(AtomicBool::new(false));
     let mut gateway = Gateway::start(
-        false,
         1,
         Arc::new(OutcomeBarrier {
             entered,
@@ -414,8 +365,9 @@ impl EffectPermit for ReleaseRecorder {
 }
 
 #[test]
-fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports() {
-    for unix in [false, true] {
+fn shutdown_finishes_a_stalled_upstream_body_before_returning() {
+    // A plain request, then one inside a TLS tunnel.
+    for tunnel in [false, true] {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = upstream.local_addr().unwrap().port();
         let origin_ca = ca::EphemeralCa::generate(None, None).unwrap();
@@ -426,7 +378,7 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
             let (socket, _) = upstream.accept().unwrap();
             socket.set_read_timeout(Some(WAIT)).unwrap();
             socket.set_write_timeout(Some(WAIT)).unwrap();
-            let mut stream: Box<dyn Client> = if unix {
+            let mut stream: Box<dyn Client> = if tunnel {
                 Box::new(rustls::StreamOwned::new(
                     rustls::ServerConnection::new(origin_config).unwrap(),
                     socket,
@@ -445,7 +397,6 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
         });
         let (recorded, recording) = mpsc::channel();
         let mut gateway = Gateway::start_with_deadline(
-            unix,
             1,
             Arc::new(ReleaseRecorder(recorded)),
             // past the test's own bound, so only the cut can end the response in time
@@ -453,7 +404,7 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
             &[origin_pem],
         );
         let mut client = gateway.connect();
-        if unix {
+        if tunnel {
             write!(
                 client,
                 "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
@@ -462,7 +413,7 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
             let connected = read_head(client.as_mut());
             assert!(
                 connected.starts_with(b"HTTP/1.1 200"),
-                "Unix CONNECT was not admitted: {}",
+                "CONNECT was not admitted: {}",
                 String::from_utf8_lossy(&connected)
             );
             client = Box::new(rustls::StreamOwned::new(
@@ -485,7 +436,7 @@ fn shutdown_finishes_a_stalled_upstream_body_before_returning_on_both_transports
         let head = read_head(client.as_mut());
         assert!(
             head.starts_with(b"HTTP/1.1 200"),
-            "the upstream response must reach the client before shutdown (unix={unix}): {}",
+            "the upstream response must reach the client before shutdown (tunnel={tunnel}): {}",
             String::from_utf8_lossy(&head)
         );
         gateway.wait_registered(1);

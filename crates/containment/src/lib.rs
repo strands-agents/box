@@ -25,10 +25,7 @@ pub use error::ContainmentError;
 pub use facade::Containment;
 pub use floors::{ContainmentWarning, home_relative_path_refusal, validate_grant};
 pub use grants::validate_grants;
-pub use model::{
-    BackendOverride, IpcMode, Network, Operation, PreparedFilesystemPath, ProcessInfoMode, Scope,
-    SignalMode,
-};
+pub use model::{Network, Operation, PreparedFilesystemPath, Scope};
 pub use os_paths::{ForbiddenClass, os_minimum_cells, os_native_egress_cells, os_runtime_cells};
 pub use platform::Platform;
 

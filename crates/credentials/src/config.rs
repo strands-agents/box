@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use crate::sources::AmbientFallbackPolicy;
 use crate::{Backend, RouteSpec};
 
 /// How a route that cannot be resolved is treated at open.
@@ -28,8 +27,6 @@ pub struct VaultConfig {
     routes: Vec<RouteSpec>,
     /// Whether an unresolvable route is skipped or fatal.
     missing: MissingRoutePolicy,
-    /// Whether a signed route may fall back to the ambient AWS provider chain.
-    ambient: AmbientFallbackPolicy,
     /// The `credsd` socket a `credsd://` route connects to. `None` means the default
     /// resolution: `CREDSD_SOCKET`, else the platform default path.
     credsd_socket: Option<PathBuf>,
@@ -44,7 +41,6 @@ impl VaultConfig {
             tenant: tenant.into(),
             routes: Vec::new(),
             missing: MissingRoutePolicy::Skip,
-            ambient: AmbientFallbackPolicy::default(),
             credsd_socket: None,
         }
     }
@@ -56,14 +52,6 @@ impl VaultConfig {
     #[must_use]
     pub fn credsd_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.credsd_socket = Some(path.into());
-        self
-    }
-
-    /// Require every signed AWS route to declare a scoped profile: a route with none is a hard failure
-    /// at signing time rather than a request signed from the host's ambient credential chain.
-    #[must_use]
-    pub fn require_scoped_aws_profile(mut self) -> Self {
-        self.ambient = AmbientFallbackPolicy::Deny;
         self
     }
 
@@ -97,7 +85,6 @@ impl VaultConfig {
         String,
         Vec<RouteSpec>,
         MissingRoutePolicy,
-        AmbientFallbackPolicy,
         Option<PathBuf>,
     ) {
         (
@@ -105,7 +92,6 @@ impl VaultConfig {
             self.tenant,
             self.routes,
             self.missing,
-            self.ambient,
             self.credsd_socket,
         )
     }
@@ -127,7 +113,7 @@ mod tests {
     /// The default is the soft tier: an absent secret is reported, not fatal.
     #[test]
     fn default_policy_skips_a_missing_route() {
-        let (_, tenant, routes, missing, _, _) = VaultConfig::new(Backend::local(), "tenant-a")
+        let (_, tenant, routes, missing, _) = VaultConfig::new(Backend::local(), "tenant-a")
             .route(route("api.github.com"))
             .into_parts();
         assert_eq!(tenant, "tenant-a");
@@ -138,31 +124,19 @@ mod tests {
     /// `require_every_route` flips the switch the supervisors need.
     #[test]
     fn require_every_route_refuses_a_missing_route() {
-        let (_, _, _, missing, _, _) = VaultConfig::new(Backend::local(), "t")
+        let (_, _, _, missing, _) = VaultConfig::new(Backend::local(), "t")
             .require_every_route()
             .into_parts();
         assert_eq!(missing, MissingRoutePolicy::Refuse);
     }
 
-    /// The ambient-fallback default is allowed-with-warning; the switch tightens it to Deny.
-    #[test]
-    fn require_scoped_aws_profile_denies_ambient_fallback() {
-        let (_, _, _, _, default, _) = VaultConfig::new(Backend::local(), "t").into_parts();
-        assert_eq!(default, AmbientFallbackPolicy::AllowWithWarning);
-
-        let (_, _, _, _, tightened, _) = VaultConfig::new(Backend::local(), "t")
-            .require_scoped_aws_profile()
-            .into_parts();
-        assert_eq!(tightened, AmbientFallbackPolicy::Deny);
-    }
-
     /// The credsd socket defaults to absent (default resolution) and the builder retains a path.
     #[test]
     fn credsd_socket_defaults_absent_and_is_retained_when_set() {
-        let (_, _, _, _, _, default) = VaultConfig::new(Backend::local(), "t").into_parts();
+        let (_, _, _, _, default) = VaultConfig::new(Backend::local(), "t").into_parts();
         assert_eq!(default, None, "an unset socket means default resolution");
 
-        let (_, _, _, _, _, set) = VaultConfig::new(Backend::local(), "t")
+        let (_, _, _, _, set) = VaultConfig::new(Backend::local(), "t")
             .credsd_socket("/var/run/credsd/credsd.sock")
             .into_parts();
         assert_eq!(

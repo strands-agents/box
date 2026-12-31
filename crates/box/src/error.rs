@@ -51,7 +51,7 @@ impl Internal {
                 DaemonError::LiveParse { .. } => Code::B0105.into(),
                 // Its one use refuses a directory grant that reaches the gateway's CA key.
                 DaemonError::Refused { .. } => Code::B0102.into(),
-                DaemonError::NoProxyPort | DaemonError::CallerToken { .. } => Code::B0110.into(),
+                DaemonError::CallerToken { .. } => Code::B0110.into(),
             },
             // Whichever check noticed, the fix is to install the agent or correct its command.
             Self::AgentNotFound(_) => Code::B0114.into(),
@@ -705,9 +705,6 @@ pub(crate) enum DaemonError {
     #[error("the trusted Box operation refused: {reason}")]
     Refused { reason: String },
 
-    #[error("the egress proxy did not bind a port")]
-    NoProxyPort,
-
     #[error("cannot draw the egress gateway's caller token: {source}")]
     CallerToken { source: std::io::Error },
 }
@@ -1035,7 +1032,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 37] = [
+        let cases: [(BoxError, Kind); 36] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -1078,7 +1075,12 @@ mod tests {
             ),
             (
                 SuperviseError::AlsoShutdown {
-                    outcome: Box::new(DaemonError::NoProxyPort.into()),
+                    outcome: Box::new(
+                        DaemonError::CallerToken {
+                            source: std::io::Error::other("no entropy"),
+                        }
+                        .into(),
+                    ),
                     shutdown: Box::new(
                         Internal::HistoryFlush(policy::PolicyError::Evaluation("full".into()))
                             .into(),
@@ -1210,7 +1212,6 @@ mod tests {
                 Code::B0108.into(),
             ),
             (McpDiscoveryError::NoOutcome.into(), Code::B0109.into()),
-            (DaemonError::NoProxyPort.into(), Code::B0110.into()),
             (
                 DaemonError::CallerToken {
                     source: std::io::Error::other("no entropy"),

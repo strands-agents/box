@@ -1,5 +1,7 @@
 //! The policy engine's non-functional requirements, measured as control against treatment.
 
+mod support;
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -71,7 +73,7 @@ struct Opened {
 fn open(text: String) -> Opened {
     let history = tempfile::tempdir().expect("history directory");
     let engine =
-        PolicyEngine::open(sources(text), &history.path().join("dogwood.redb")).expect("opens");
+        support::engine::open(sources(text), &history.path().join("dogwood.redb")).expect("opens");
     Opened {
         engine,
         _history: history,
@@ -80,7 +82,7 @@ fn open(text: String) -> Opened {
 
 fn open_observed(text: String, observer: Arc<dyn DecisionObserver>) -> Opened {
     let history = tempfile::tempdir().expect("history directory");
-    let engine = PolicyEngine::open(sources(text), &history.path().join("dogwood.redb"))
+    let engine = support::engine::open(sources(text), &history.path().join("dogwood.redb"))
         .expect("opens")
         .observed_by(observer);
     Opened {

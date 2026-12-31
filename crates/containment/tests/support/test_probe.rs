@@ -1182,10 +1182,9 @@ fn run_probe(spec: &str) -> Result<bool, String> {
         "http" => http_probe(target)?,
         // `procargs:self` reads this process's own argv/environment,
         // `procargs:child` a child forked inside this same box, and
-        // `procargs:<pid>` a foreign process's. Under
-        // ProcessInfoMode::Isolated the first two must succeed and the last must
-        // be denied — a foreign read recovers the supervisor's real `env://`
-        // secrets out of its environment.
+        // `procargs:<pid>` a foreign process's. The first two must succeed and the
+        // last must be denied — a foreign read recovers the supervisor's real
+        // `env://` secrets out of its environment.
         "procargs" => match target {
             "self" => procargs_probe(std::process::id() as libc::pid_t),
             "child" => procargs_child_probe(),

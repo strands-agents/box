@@ -1,8 +1,6 @@
 //! Coordinates policy proposal state and live-authority transitions.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -62,7 +60,7 @@ enum Readiness {
     /// Serving the committed schema-independent subset while typed schemas are still staging
     /// (docs/design/decisions.md#discovery-serves-the-schema-independent-subset). Tool calls
     /// whose typed action is still pending are held (`pending_tools`). A subset that cannot even
-    /// validate makes `open_staged` return an error, so there is no deny-all state to reach at
+    /// validate makes `open` return an error, so there is no deny-all state to reach at
     /// runtime.
     Discovering,
     Ready,
@@ -90,7 +88,7 @@ enum StagedAuthority<'a> {
 }
 
 pub(super) struct Authority {
-    proposal: Mutex<Option<ProposalState>>,
+    proposal: Mutex<ProposalState>,
     live: Mutex<LiveAuthority>,
     warnings: Vec<PolicyWarning>,
     /// Whether a policy denial is recorded and let through instead of enforced.
@@ -98,74 +96,9 @@ pub(super) struct Authority {
 }
 
 impl Authority {
-    /// Opens a ready authority with a complete policy and schema set.
-    pub(super) fn open_complete(
-        sources: Vec<Policy>,
-        mcp_schemas: &[String],
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        Self::open_complete_with_grammars(sources, &[], mcp_schemas, history)
-    }
-
-    /// Opens a ready authority with a complete policy set, tool grammar schemas, and MCP schemas.
-    pub(super) fn open_complete_with_grammars(
-        sources: Vec<Policy>,
-        grammar_schemas: &[String],
-        mcp_schemas: &[String],
-        history: &Path,
-    ) -> Result<Self, PolicyError> {
-        let (engine, warnings) = DogwoodEngine::open_with_schemas(
-            &authored(&sources),
-            grammar_schemas,
-            mcp_schemas,
-            history,
-            &Operator::unanchored(),
-        )?;
-        Ok(Self {
-            proposal: Mutex::new(None),
-            live: Mutex::new(LiveAuthority {
-                engine,
-                readiness: Readiness::Ready,
-                pending_tools: BTreeSet::new(),
-                degraded_tools: BTreeSet::new(),
-                installed_policy: !sources.is_empty(),
-            }),
-            warnings,
-            log_only: false,
-        })
-    }
-
     /// Opens an authority that can remain blocked until runtime schemas make its policy set valid.
-    pub(super) fn open_staged(
-        operator: &Operator,
-        sources: Vec<Policy>,
-        history: &Path,
-    ) -> Result<Self, PolicyStagingError> {
-        Self::open_staged_with_engine(
-            operator,
-            sources,
-            Vec::new(),
-            DogwoodEngine::open_for_staging(history)?,
-        )
-    }
-
-    /// Opens a staging authority. Each schema set holds `grammar_schemas` below the MCP schemas.
-    pub(super) fn open_staged_file(
-        operator: &Operator,
-        sources: Vec<Policy>,
-        grammar_schemas: Vec<String>,
-        history: File,
-        label: std::path::PathBuf,
-    ) -> Result<Self, PolicyStagingError> {
-        Self::open_staged_with_engine(
-            operator,
-            sources,
-            grammar_schemas,
-            DogwoodEngine::open_for_staging_file(history, label)?,
-        )
-    }
-
-    fn open_staged_with_engine(
+    /// Each schema set holds `grammar_schemas` below the MCP schemas.
+    pub(super) fn open(
         operator: &Operator,
         sources: Vec<Policy>,
         grammar_schemas: Vec<String>,
@@ -235,7 +168,7 @@ impl Authority {
         };
 
         Ok(Self {
-            proposal: Mutex::new(Some(proposal)),
+            proposal: Mutex::new(proposal),
             live: Mutex::new(LiveAuthority {
                 engine,
                 readiness,
@@ -257,23 +190,18 @@ impl Authority {
     ///
     /// Validation runs before the live lock is taken, so text that does not validate costs no
     /// decision latency and leaves the previous authority serving every request. The authored
-    /// set is replaced wholesale and refused wholesale: `open_staged` may install the
+    /// set is replaced wholesale and refused wholesale: `open` may install the
     /// schema-independent subset and open `Discovering`, because at startup the typed schemas
     /// have not arrived yet and a box that denied everything until they did would be useless.
     /// Reject the entire replacement if any rule fails validation, and keep the current policy.
     pub(super) fn reload(&self, sources: &[Policy]) -> Result<(), PolicyStagingError> {
         // Same order as `stage_mcp_schema`: proposal first, then live. A reload that took them
         // the other way round would deadlock against a schema staging mid-discovery.
-        let mut proposal_guard = self
+        let mut proposal = self
             .proposal
             .lock()
             .map_err(|_| PolicyStagingError::Durable("policy staging lock poisoned".to_string()))?;
-        let Some(current) = proposal_guard.as_ref() else {
-            return Err(PolicyStagingError::Durable(
-                "the authority was not opened for runtime staging".to_string(),
-            ));
-        };
-        let mut proposed = current.clone();
+        let mut proposed = proposal.clone();
         // The operator and the discovered schemas carry over; only the authored rules change.
         proposed.candidates = candidates(&authored(sources)).map_err(Refused::into_error)?;
         proposed.ready = BTreeSet::new();
@@ -302,7 +230,7 @@ impl Authority {
         live.degraded_tools.clear();
         live.installed_policy = !sources.is_empty();
         drop(live);
-        *proposal_guard = Some(proposed);
+        *proposal = proposed;
         Ok(())
     }
 
@@ -327,16 +255,11 @@ impl Authority {
     /// Returns the selected schema's authority while its live lock remains held.
     fn stage_mcp_schema_locked<'a>(
         &'a self,
-        proposal: &mut Option<ProposalState>,
+        proposal: &mut ProposalState,
         server: &str,
         fragment: &str,
     ) -> Result<StagedAuthority<'a>, PolicyStagingError> {
-        let Some(current) = proposal.as_ref() else {
-            return Ok(StagedAuthority::Rejected {
-                reason: "the authority was not opened for runtime staging".to_string(),
-            });
-        };
-        let mut proposed = current.clone();
+        let mut proposed = proposal.clone();
         proposed
             .schemas
             .insert(server.to_string(), fragment.to_string());
@@ -364,7 +287,7 @@ impl Authority {
                     Ok(()) => {
                         proposed.mark_all_ready();
                         proposed.request_schemas.clear();
-                        *proposal = Some(proposed);
+                        *proposal = proposed;
                         live.readiness = Readiness::Ready;
                         live.pending_tools = BTreeSet::new();
                         live.degraded_tools.clear();
@@ -425,7 +348,7 @@ impl Authority {
                 live.pending_tools = pending_typed_tools(&proposed);
                 live.readiness = Readiness::Discovering;
                 proposed.request_schemas.clear();
-                *proposal = Some(proposed);
+                *proposal = proposed;
                 Ok(StagedAuthority::Accepted(live))
             }
         }
@@ -457,9 +380,7 @@ impl Authority {
         }
         // A retained rule waited for a schema that never arrived, so it leaves with the
         // previous run's placeholder schema and the ready subset becomes the final authority.
-        if let Some(proposal) = proposal.as_mut()
-            && !proposal.retained.is_empty()
-        {
+        if !proposal.retained.is_empty() {
             let ready = proposal.ready_policy_set();
             let (ready_schema, _) = validate_canonical_policy_set(
                 &ready,
@@ -475,21 +396,13 @@ impl Authority {
         }
         // The still-pending typed rules have not validated, so the tools they decide are not
         // enforceable. Hold them fail-closed and finish `Ready`.
-        let degraded = proposal
-            .as_ref()
-            .map(pending_typed_tools)
-            .unwrap_or_default();
-        if let Some(proposal) = proposal.as_mut() {
-            proposal.request_schemas.clear();
-        }
-        live.degraded_tools = degraded;
+        proposal.request_schemas.clear();
+        live.degraded_tools = pending_typed_tools(&proposal);
         live.pending_tools = BTreeSet::new();
         live.readiness = Readiness::Ready;
-        let servers = proposal
-            .as_ref()
-            .map(|proposal| servers_a_pending_rule_waits_for(proposal, &live.engine))
-            .unwrap_or_default();
-        Ok(servers.into_iter().collect())
+        Ok(servers_a_pending_rule_waits_for(&proposal, &live.engine)
+            .into_iter()
+            .collect())
     }
 
     /// Let every later recorded policy denial through instead of enforcing it.
@@ -721,9 +634,6 @@ impl Authority {
         let Ok(mut proposal) = self.proposal.lock() else {
             return (Decision::internal_fault(), None);
         };
-        let Some(proposal) = proposal.as_mut() else {
-            return (Decision::internal_fault(), None);
-        };
         let request_schema = match proposal.request_schema(server, fragment) {
             Ok(schema) => schema,
             Err(error) => {
@@ -815,57 +725,12 @@ impl Authority {
     }
 
     #[cfg(test)]
-    /// Opens a ready authority with a fixed test clock.
-    pub(super) fn open_with_test_clock(
-        sources: Vec<Policy>,
-        history: &Path,
-        now_secs: i64,
-    ) -> Result<Self, PolicyError> {
-        Ok(Self {
-            proposal: Mutex::new(None),
-            live: Mutex::new(LiveAuthority {
-                engine: DogwoodEngine::open_with_test_clock(
-                    &authored(&sources),
-                    history,
-                    now_secs,
-                )?,
-                readiness: Readiness::Ready,
-                pending_tools: BTreeSet::new(),
-                degraded_tools: BTreeSet::new(),
-                installed_policy: !sources.is_empty(),
-            }),
-            warnings: Vec::new(),
-            log_only: false,
-        })
-    }
-
-    #[cfg(test)]
     pub(super) fn advance_clock(&self, seconds: i64) {
         self.live
             .lock()
             .expect("test authority lock")
             .engine
             .advance_clock(seconds);
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_with_faults(
-        sources: Vec<Policy>,
-        history: &Path,
-        faults: std::sync::Arc<dogwood_local_engine::fault_injection::FaultInjector>,
-    ) -> Result<Self, PolicyError> {
-        Ok(Self {
-            proposal: Mutex::new(None),
-            live: Mutex::new(LiveAuthority {
-                engine: DogwoodEngine::open_with_faults(&authored(&sources), history, faults)?,
-                readiness: Readiness::Ready,
-                pending_tools: BTreeSet::new(),
-                degraded_tools: BTreeSet::new(),
-                installed_policy: !sources.is_empty(),
-            }),
-            warnings: Vec::new(),
-            log_only: false,
-        })
     }
 
     #[cfg(test)]
@@ -1500,7 +1365,7 @@ fn decoded_tool_action(namespace: &str, literal: &str) -> Option<(String, String
     mcp_tool_action(&action)
 }
 
-/// What `open_staged` refuses in `sources`, or its warnings and the rules it holds pending.
+/// What `Authority::open` refuses in `sources`, or its warnings and the rules it holds pending.
 pub(super) fn check_staged(
     operator: &Operator,
     sources: &[Policy],
@@ -1578,7 +1443,7 @@ fn is_inert(error: &PolicyError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1588,6 +1453,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_engine::history_file;
     use crate::{Delivery, DenyReason, Request};
 
     fn source(text: &str) -> Vec<Policy> {
@@ -1630,6 +1496,20 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
 
     fn governed() -> GovernedBox {
         GovernedBox::assigned("test-box")
+    }
+
+    /// Open the history at `path` with `sources`, as Box does.
+    fn open_staged(sources: Vec<Policy>, path: &Path) -> Result<Authority, PolicyStagingError> {
+        open_with_grammars(sources, Vec::new(), path)
+    }
+
+    fn open_with_grammars(
+        sources: Vec<Policy>,
+        grammar_schemas: Vec<String>,
+        path: &Path,
+    ) -> Result<Authority, PolicyStagingError> {
+        let engine = DogwoodEngine::open_for_staging_file(history_file(path), path.to_path_buf())?;
+        Authority::open(&Operator::unanchored(), sources, grammar_schemas, engine)
     }
 
     fn shell_request() -> Request<'static> {
@@ -1728,12 +1608,8 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
     #[test]
     fn a_tool_call_selects_its_own_source_schema() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("history.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("history.redb"))
+            .expect("the staged authority opens");
         let first: Arc<str> = generated("alpha", "read", "value").into();
         let second: Arc<str> = generated("alpha", "read", "label").into();
         accept_schema(&authority, "alpha", &first);
@@ -1756,12 +1632,8 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
     #[test]
     fn a_refused_source_schema_denies_the_call_and_keeps_the_live_schema() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("history.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("history.redb"))
+            .expect("the staged authority opens");
         let accepted: Arc<str> = generated("alpha", "read", "value").into();
         let wrong_server: Arc<str> = generated("beta", "read", "value").into();
         accept_schema(&authority, "alpha", &accepted);
@@ -1780,8 +1652,6 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                 .proposal
                 .lock()
                 .expect("proposal lock")
-                .as_ref()
-                .expect("staged authority")
                 .schemas
                 .get("alpha"),
             Some(&accepted.to_string())
@@ -1792,12 +1662,8 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
     #[test]
     fn cached_source_views_are_revalidated_after_policy_reload() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("history.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("history.redb"))
+            .expect("the staged authority opens");
         let label: Arc<str> = generated("alpha", "read", "label").into();
         let value: Arc<str> = generated("alpha", "read", "value").into();
         accept_schema(&authority, "alpha", &label);
@@ -1881,8 +1747,7 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
     #[test]
     fn cached_source_views_follow_the_ready_subset_when_another_server_stages() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
+        let authority = open_staged(
             source_with_pending_beta(),
             &history.path().join("history.redb"),
         )
@@ -1937,9 +1802,7 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
         let path = history.path().join("history.redb");
         let value: Arc<str> = generated("alpha", "read", "value").into();
         let beta = generated("beta", "read", "value");
-        let first =
-            Authority::open_staged(&Operator::unanchored(), source_with_pending_beta(), &path)
-                .expect("first authority opens");
+        let first = open_staged(source_with_pending_beta(), &path).expect("first authority opens");
         accept_schema(&first, "alpha", &value);
         accept_schema(&first, "beta", &beta);
         assert!(
@@ -1957,17 +1820,13 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
         );
         drop(first);
 
-        let reopened =
-            Authority::open_staged(&Operator::unanchored(), source_with_pending_beta(), &path)
-                .expect("history reopens");
+        let reopened = open_staged(source_with_pending_beta(), &path).expect("history reopens");
         accept_schema(&reopened, "alpha", &value);
         assert!(
             !reopened
                 .proposal
                 .lock()
                 .expect("proposal lock")
-                .as_ref()
-                .expect("staged")
                 .retained
                 .is_empty(),
             "beta's unresolved rule must remain installed from history"
@@ -2013,7 +1872,7 @@ forbid(principal, action == beta::Action::"read", resource)
 when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input.path: "/catalog" } ) };
 "#,
             );
-            Authority::open_staged(&Operator::unanchored(), rules, &path).expect("history opens")
+            open_staged(rules, &path).expect("history opens")
         };
         let first = open();
         accept_schema(&first, "beta", &generated("beta", "read", "value"));
@@ -2035,8 +1894,7 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn source_views_keep_degraded_tools_held_after_discovery_finishes() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
+        let authority = open_staged(
             source_with_pending_beta(),
             &history.path().join("history.redb"),
         )
@@ -2065,8 +1923,6 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
                 .proposal
                 .lock()
                 .expect("proposal lock")
-                .as_ref()
-                .expect("staged")
                 .request_schemas
                 .is_empty(),
             "discovery completion must retire earlier request views"
@@ -2090,12 +1946,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn source_view_cache_releases_catalogs_that_no_longer_have_an_owner() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("history.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("history.redb"))
+            .expect("the staged authority opens");
         let first: Arc<str> = generated("alpha", "read", "value").into();
         let second: Arc<str> = generated("alpha", "read", "label").into();
         accept_schema(&authority, "alpha", &first);
@@ -2113,8 +1965,6 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
                 .proposal
                 .lock()
                 .expect("proposal lock")
-                .as_ref()
-                .expect("staged")
                 .request_schemas
                 .len(),
             2
@@ -2134,8 +1984,6 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
                 .proposal
                 .lock()
                 .expect("proposal lock")
-                .as_ref()
-                .expect("staged")
                 .request_schemas
                 .len(),
             1,
@@ -2144,34 +1992,10 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     }
 
     #[test]
-    fn fixed_authority_rejects_runtime_schema_proposals() {
-        let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_complete(
-            source(r#"permit(principal, action == Box::Action::"shell:exec", resource);"#),
-            &[],
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("the fixed authority opens");
-
-        assert_eq!(
-            authority
-                .stage_mcp_schema("alpha", generated("alpha", "read", "path"))
-                .expect("the fixed-authority refusal is not terminal"),
-            SchemaStage::Rejected {
-                reason: "the authority was not opened for runtime staging".to_string(),
-            }
-        );
-    }
-
-    #[test]
     fn proposal_lock_poison_is_terminal() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("dogwood.redb"))
+            .expect("the staged authority opens");
         poison(&authority.proposal);
 
         let error = authority
@@ -2186,12 +2010,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn live_authority_lock_poison_is_terminal_for_staging() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("dogwood.redb"))
+            .expect("the staged authority opens");
         poison(&authority.live);
 
         let error = authority
@@ -2206,12 +2026,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn scope_lock_poison_is_terminal_for_staging() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("dogwood.redb"))
+            .expect("the staged authority opens");
         authority
             .live
             .lock()
@@ -2232,12 +2048,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn durable_commit_error_is_terminal() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("the staged authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("dogwood.redb"))
+            .expect("the staged authority opens");
         authority
             .live
             .lock()
@@ -2259,14 +2071,13 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
         )))
         .expect("the git grammar loads");
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_complete_with_grammars(
+        let authority = open_with_grammars(
             source(
                 r#"permit (principal, action == Tool::git::Action::"push", resource);
                 forbid (principal, action == Tool::git::Action::"push", resource)
                 when { context.input.force };"#,
             ),
-            &[grammar.schema()],
-            &[],
+            vec![grammar.schema()],
             &history.path().join("dogwood.redb"),
         )
         .expect("authority opens");
@@ -2321,9 +2132,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn live_authority_lock_poison_denies_decisions() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_complete(
+        let authority = open_staged(
             source(r#"permit(principal, action == Box::Action::"shell:exec", resource);"#),
-            &[],
             &history.path().join("dogwood.redb"),
         )
         .expect("the fixed authority opens");
@@ -2341,9 +2151,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn live_authority_lock_poison_refuses_records() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_complete(
+        let authority = open_staged(
             source(r#"permit(principal, action == Box::Action::"http:request", resource);"#),
-            &[],
             &history.path().join("dogwood.redb"),
         )
         .expect("the fixed authority opens");
@@ -2364,9 +2173,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     #[test]
     fn scope_lock_poison_refuses_records() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_complete(
+        let authority = open_staged(
             source(r#"permit(principal, action == Box::Action::"http:request", resource);"#),
-            &[],
             &history.path().join("dogwood.redb"),
         )
         .expect("the fixed authority opens");
@@ -2394,27 +2202,25 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
     }
 
     #[test]
-    fn fixed_open_refuses_unrecoverable_history() {
+    fn open_refuses_unrecoverable_history() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
         std::fs::write(&path, b"not a redb database").expect("the corrupt history writes");
 
         assert!(
-            Authority::open_complete(
+            open_staged(
                 source(r#"permit(principal, action == Box::Action::"shell:exec", resource);"#),
-                &[],
                 &path,
             )
             .is_err(),
-            "fixed open must refuse corrupt durable history"
+            "open must refuse corrupt durable history"
         );
     }
 
     #[test]
     fn complete_validation_overrides_stale_candidate_diagnostics() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
+        let authority = open_staged(
             source(r#"permit(principal, action == Box::Action::"shell:exec", resource);"#),
             &history.path().join("dogwood.redb"),
         )
@@ -2422,9 +2228,8 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
 
         {
             let mut proposal = authority.proposal.lock().expect("proposal lock");
-            let state = proposal.as_mut().expect("runtime proposal state");
-            state.ready.clear();
-            state.pending.insert(0, "stale diagnostic".to_string());
+            proposal.ready.clear();
+            proposal.pending.insert(0, "stale diagnostic".to_string());
             authority
                 .live
                 .lock()
@@ -2457,8 +2262,7 @@ when temporal { formerly within 1h ( Box::Action::"http:request"::request{ input
 permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" };"#,
         );
         {
-            let authority =
-                Authority::open_complete(canonical.clone(), &[], &path).expect("authority opens");
+            let authority = open_staged(canonical.clone(), &path).expect("authority opens");
             assert!(decide(&authority, &shell_request()).is_allow());
         }
         {
@@ -2508,8 +2312,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             // rule is the sole new policy, so the exhausted ordinal space rejects it at stage time.
             text: r#"permit(principal, action == alpha::Action::"read", resource);"#.to_string(),
         });
-        let authority = Authority::open_staged(&Operator::unanchored(), staged_sources, &path)
-            .expect("staged policy opens");
+        let authority = open_staged(staged_sources, &path).expect("staged policy opens");
         let result = authority
             .stage_mcp_schema("alpha", generated("alpha", "read", "path"))
             .expect("durable rejection is proposal-specific");
@@ -2618,11 +2421,7 @@ when temporal {
 };"#
             .to_string(),
         });
-        let refused = Authority::open_staged(
-            &Operator::unanchored(),
-            policies,
-            &history.path().join("dogwood.redb"),
-        );
+        let refused = open_staged(policies, &history.path().join("dogwood.redb"));
         match refused {
             Ok(_) => panic!("a misspelled field on a fixed action must refuse the load"),
             Err(PolicyStagingError::Policy(error)) => {
@@ -2639,12 +2438,8 @@ when temporal {
     #[test]
     fn a_typed_rule_opens_discovering_and_holds_only_its_pending_tool() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            discovering_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("a typed rule with tools/list permitted opens Discovering");
+        let authority = open_staged(discovering_source(), &history.path().join("dogwood.redb"))
+            .expect("a typed rule with tools/list permitted opens Discovering");
         // The pending typed tool is held with a transient PolicyPending (the pending-tool guard).
         let arguments = serde_json::json!({ "path": "x" });
         assert!(matches!(
@@ -2664,12 +2459,8 @@ when temporal {
     #[test]
     fn discovering_holds_a_pending_tool_then_allows_it_after_stage() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            discovering_source(),
-            &history.path().join("dogwood.redb"),
-        )
-        .expect("opens Discovering");
+        let authority = open_staged(discovering_source(), &history.path().join("dogwood.redb"))
+            .expect("opens Discovering");
         let in_bounds = serde_json::json!({ "path": "x" });
         assert!(
             matches!(
@@ -2701,7 +2492,7 @@ when temporal {
     #[test]
     fn degrades_a_server_whose_explicit_toolslist_forbid_leaves_a_typed_rule() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(&Operator::unanchored(),
+        let authority = open_staged(
             source(
                 r#"permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" };
 forbid(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" && context.input.method == "tools/list" };
@@ -2732,7 +2523,7 @@ permit(principal, action == alpha::Action::"read", resource);"#,
     #[test]
     fn degrades_a_default_denied_toolslist_with_a_typed_rule() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(&Operator::unanchored(),
+        let authority = open_staged(
             source(
                 r#"permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" && context.input.method == "initialize" };
 permit(principal, action == alpha::Action::"read", resource);"#,
@@ -2755,7 +2546,7 @@ permit(principal, action == alpha::Action::"read", resource);"#,
     #[test]
     fn degrades_a_hyphenated_server_and_denies_its_tool() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(&Operator::unanchored(),
+        let authority = open_staged(
             source(
                 r#"permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "issues-mcp" };
 forbid(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "issues-mcp" && context.input.method == "tools/list" };
@@ -2798,7 +2589,7 @@ permit(principal, action == issues_mcp::Action::"search", resource);"#,
     #[test]
     fn a_toolslist_forbid_without_a_typed_rule_loads_and_denies() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(&Operator::unanchored(),
+        let authority = open_staged(
             source(
                 r#"permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" };
 forbid(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" && context.input.method == "tools/list" };"#,
@@ -2820,9 +2611,8 @@ forbid(principal, action == Box::Action::"mcp:call", resource) when { context.in
         let path = history.path().join("dogwood.redb");
         // A store holding one shell:exec permit, then exhausted.
         {
-            let authority = Authority::open_complete(
+            let authority = open_staged(
                 source(r#"permit(principal, action == Box::Action::"shell:exec", resource);"#),
-                &[],
                 &path,
             )
             .expect("authority opens");
@@ -2857,7 +2647,7 @@ forbid(principal, action == Box::Action::"mcp:call", resource) when { context.in
 permit(principal, action == Box::Action::"mcp:call", resource) when { context.input.server == "alpha" };
 permit(principal, action == alpha::Action::"read", resource);"#,
         );
-        let error = Authority::open_staged(&Operator::unanchored(), sources, &path)
+        let error = open_staged(sources, &path)
             .err()
             .expect("an exhausted subset commit fails open closed");
         assert!(
@@ -2886,26 +2676,14 @@ permit(principal, action == alpha::Action::"read", resource);"#,
              (docs/design/decisions.md#a-server-whose-discovery-a-policy-denies-degrades-alone)"
         );
         assert!(
-            Authority::open_staged(
-                &Operator::unanchored(),
-                contradiction,
-                &history.path().join("c.redb")
-            )
-            .is_ok(),
+            open_staged(contradiction, &history.path().join("c.redb")).is_ok(),
             "open no longer refuses the contradiction \
              (docs/design/decisions.md#a-server-whose-discovery-a-policy-denies-degrades-alone)"
         );
 
         let clean = discovering_source();
         assert!(crate::PolicyEngine::validate_staged(&clean).is_ok());
-        assert!(
-            Authority::open_staged(
-                &Operator::unanchored(),
-                clean,
-                &history.path().join("d.redb")
-            )
-            .is_ok()
-        );
+        assert!(open_staged(clean, &history.path().join("d.redb")).is_ok());
     }
 
     struct ReleaseFaultOnDrop(Arc<FaultInjector>);
@@ -2919,24 +2697,20 @@ permit(principal, action == alpha::Action::"read", resource);"#,
     #[test]
     fn record_waits_for_the_authority_transaction() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("initial.redb"),
-        )
-        .expect("the blocked authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("initial.redb"))
+            .expect("the blocked authority opens");
         // The recording thread completes a request submitted before the staged transaction.
         // Seed the replacement test store with a policy so that request has a real token.
         drop(
-            DogwoodEngine::open(
-                r#"permit(principal, action == Box::Action::"http:request", resource);"#,
+            open_staged(
+                source(r#"permit(principal, action == Box::Action::"http:request", resource);"#),
                 &history.path().join("faulted.redb"),
             )
             .expect("the pre-transaction policy installs"),
         );
         let faults = Arc::new(FaultInjector::new());
         let _release = ReleaseFaultOnDrop(Arc::clone(&faults));
-        let engine = DogwoodEngine::open_for_staging_with_faults(
+        let engine = DogwoodEngine::open_with_faults(
             &history.path().join("faulted.redb"),
             Arc::clone(&faults),
         )
@@ -2996,15 +2770,11 @@ permit(principal, action == alpha::Action::"read", resource);"#,
     #[test]
     fn decision_waits_for_the_request_schema_after_the_durable_commit() {
         let history = tempfile::tempdir().expect("history directory");
-        let authority = Authority::open_staged(
-            &Operator::unanchored(),
-            staged_source(),
-            &history.path().join("initial.redb"),
-        )
-        .expect("the blocked authority opens");
+        let authority = open_staged(staged_source(), &history.path().join("initial.redb"))
+            .expect("the blocked authority opens");
         let faults = Arc::new(FaultInjector::new());
         let _release = ReleaseFaultOnDrop(Arc::clone(&faults));
-        let engine = DogwoodEngine::open_for_staging_with_faults(
+        let engine = DogwoodEngine::open_with_faults(
             &history.path().join("faulted.redb"),
             Arc::clone(&faults),
         )

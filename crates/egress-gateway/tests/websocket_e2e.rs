@@ -221,7 +221,7 @@ impl Session {
             None,
         )
         .unwrap();
-        let client = WorkloadClient::connect(gateway.port().unwrap(), HOST, upstream.port());
+        let client = WorkloadClient::connect(gateway.port(), HOST, upstream.port());
         client.set_read_timeout(Duration::from_secs(5));
         Self {
             gateway,
@@ -427,7 +427,7 @@ fn a_plain_handshake_is_refused_with_403() {
     let session = Session::start(false, LIMIT, echo(Arc::default()));
     let direct = format!("{HOST}:{}", session.upstream.port());
     for authority in [direct.as_str(), HOST] {
-        let mut plain = TcpStream::connect(("127.0.0.1", session.gateway.port().unwrap())).unwrap();
+        let mut plain = TcpStream::connect(("127.0.0.1", session.gateway.port())).unwrap();
         let handshake = format!(
             "GET http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
              Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\

@@ -24,9 +24,7 @@ use crate::ContainmentConfig;
 use crate::backend::{ContainmentBackend, SupportInfo};
 use crate::error::ContainmentError;
 use crate::floors::require_bounded_grant;
-use crate::model::{
-    BackendOverride, IpcMode, Network, Operation, ProcessInfoMode, Scope, SignalMode,
-};
+use crate::model::{Network, Operation, Scope};
 use crate::platform::Platform;
 
 /// This backend's mechanism name, as reported by `SupportInfo` and carried in
@@ -61,40 +59,6 @@ impl NamespaceBackend {
 
 impl ContainmentBackend for NamespaceBackend {
     fn validate_config(&self, config: &ContainmentConfig) -> Result<(), ContainmentError> {
-        // A wrong-mechanism override is a caller error, not a hint: it names a
-        // backend whose semantics this one does not implement.
-        match config.backend_override() {
-            BackendOverride::None => {}
-            other => {
-                return Err(ContainmentError::UnsupportedCapability {
-                    capability: format!("backend override {other:?}"),
-                    backend: MECHANISM.to_string(),
-                });
-            }
-        }
-
-        // The namespaces this backend creates deliver isolation unconditionally, so a request for
-        // unrestricted reach cannot be honoured -- it would be over-enforced, and the caller would
-        // never learn.
-        if config.signal_mode() != SignalMode::Isolated {
-            return Err(unenforceable(
-                "SignalMode::AllowAll: a PID namespace isolates signal delivery \
-                 unconditionally, so unrestricted signalling cannot be delivered",
-            ));
-        }
-        if config.process_info_mode() != ProcessInfoMode::Isolated {
-            return Err(unenforceable(
-                "ProcessInfoMode::AllowAll: the view mounts a fresh /proc, so \
-                 host process visibility cannot be delivered",
-            ));
-        }
-        if config.ipc_mode() != IpcMode::SharedMemoryOnly {
-            return Err(unenforceable(
-                "IpcMode::Full: an IPC namespace separates SysV objects and POSIX \
-                 message queues unconditionally",
-            ));
-        }
-
         // `AllowAll` is the operator's `contain_egress = false` trust grant: this leaf joins the host
         // network namespace (see `enter_namespaces`) rather than a private, routeless one, so the
         // host's routes are already present and there is nothing to lower here. `Blocked` and
@@ -658,8 +622,6 @@ mod tests {
     /// The most `/proc` entries a fresh PID namespace shows before host processes count as visible.
     const MAX_VISIBLE_PIDS_IN_FRESH_NAMESPACE: usize = 8;
 
-    /// The default request shape this backend accepts: every reach mode isolated,
-    /// which is also `ContainmentConfig::new`'s default.
     #[test]
     fn receiving_mounts_refuse_a_native_filesystem_handoff_before_setup() {
         let temporary = tempfile::tempdir().unwrap();
@@ -778,28 +740,6 @@ mod tests {
         }
     }
 
-    /// Each unrestricted reach mode is refused rather than over-enforced.
-    #[test]
-    fn every_unrestricted_reach_mode_is_refused() {
-        let backend = NamespaceBackend::with_probe_result(true);
-
-        for (label, config) in [
-            ("signal", acceptable().set_signal_mode(SignalMode::AllowAll)),
-            (
-                "process info",
-                acceptable().set_process_info_mode(ProcessInfoMode::AllowAll),
-            ),
-            ("ipc", acceptable().set_ipc_mode(IpcMode::Full)),
-        ] {
-            let error = backend.validate_config(&config).expect_err(label);
-
-            assert!(
-                matches!(error, ContainmentError::UnsupportedCapability { .. }),
-                "{label}: expected an unsupported-capability refusal, got {error:?}"
-            );
-        }
-    }
-
     /// `AllowAll` is the operator's `contain_egress = false` trust grant: the leaf joins the host
     /// network namespace (no `CLONE_NEWNET`) instead of a private routeless one, so the host's routes
     /// are already present. It validates rather than being refused.
@@ -850,25 +790,6 @@ mod tests {
         let error = backend
             .validate_config(&config)
             .expect_err("the connect port's listener already holds the port");
-
-        assert!(
-            matches!(error, ContainmentError::UnsupportedCapability { .. }),
-            "got {error:?}"
-        );
-    }
-
-    /// A wrong-mechanism override names a backend whose semantics this one does
-    /// not implement.
-    #[test]
-    fn a_wrong_mechanism_override_is_refused() {
-        let backend = NamespaceBackend::with_probe_result(true);
-        let config = acceptable().with_backend_override(BackendOverride::Seatbelt {
-            extensions_enabled: false,
-        });
-
-        let error = backend
-            .validate_config(&config)
-            .expect_err("a Seatbelt override must not be accepted here");
 
         assert!(
             matches!(error, ContainmentError::UnsupportedCapability { .. }),

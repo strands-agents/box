@@ -542,39 +542,6 @@ impl Network {
     }
 }
 
-/// Signal delivery mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignalMode {
-    /// Signals only to self and processes in the same containment domain.
-    #[default]
-    Isolated,
-    /// Signals to any process (unrestricted).
-    AllowAll,
-}
-
-/// Process info visibility mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessInfoMode {
-    /// Process info only for self and processes in the same containment domain.
-    #[default]
-    Isolated,
-    /// Process info for all processes.
-    AllowAll,
-}
-
-/// IPC mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IpcMode {
-    /// Only shared memory IPC allowed.
-    #[default]
-    SharedMemoryOnly,
-    /// Full IPC (shared memory + mach ports + etc).
-    Full,
-}
-
 /// This path with its deepest existing ancestor canonicalized and the absent remainder re-attached.
 ///
 /// `canonicalize` fails outright on an absent leaf, and a rule spelled as authored matches nothing
@@ -1001,20 +968,6 @@ fn parent_canonical(path: &Path) -> PathBuf {
         Ok(canonical) => canonical.join(name),
         Err(_) => path.to_path_buf(),
     }
-}
-
-/// Backend-specific overrides that only make sense for one enforcement mechanism.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum BackendOverride {
-    /// No backend-specific overrides — use each backend's defaults.
-    #[default]
-    None,
-    /// macOS Seatbelt backend.
-    Seatbelt {
-        /// Whether Seatbelt extension tokens are enabled.
-        extensions_enabled: bool,
-    },
 }
 
 #[cfg(test)]

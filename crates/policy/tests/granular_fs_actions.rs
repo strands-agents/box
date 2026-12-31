@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use policy::{
     ApprovedPath, Decision, FsOperation, GovernedBox, PathResolver, Policy, PolicyEngine,
-    PolicyError, Principal, Request,
+    PolicyError, PolicyStagingError, Principal, Request,
 };
 
 /// Mint the `ApprovedPath` a `Request::Fs` now demands.
@@ -37,7 +37,7 @@ fn approved(path: &str) -> ApprovedPath {
         .unwrap_or_else(|refusal| panic!("a fixture path must resolve: {refusal}"))
 }
 
-fn open(source: &str) -> Result<PolicyEngine, PolicyError> {
+fn open(source: &str) -> Result<PolicyEngine, PolicyStagingError> {
     support::open_policy(vec![Policy {
         origin: PathBuf::from("granular-fs.dw"),
         text: source.to_string(),
@@ -158,7 +158,7 @@ fn a_removed_action_name_is_a_hard_load_error() {
         assert!(
             matches!(
                 error,
-                PolicyError::Schema(_) | PolicyError::UnknownAction(_)
+                PolicyStagingError::Policy(PolicyError::Schema(_) | PolicyError::UnknownAction(_))
             ),
             "expected a load error naming the schema fault for `{removed}`, got {error:?}"
         );

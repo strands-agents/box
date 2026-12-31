@@ -1,8 +1,7 @@
 //! [`RouteSpec`] — the unresolved config-input shape the loader consumes.
 
 use crate::{
-    CredentialError, DEFAULT_PHANTOM_PREFIX, DestinationPattern, InjectMode, Locator, Result,
-    check_phantom_prefix,
+    DEFAULT_PHANTOM_PREFIX, DestinationPattern, InjectMode, Locator, Result, check_phantom_prefix,
 };
 
 /// The `credential_ref` a signed AWS route carries: a placeholder, never dereferenced.
@@ -29,11 +28,9 @@ pub enum PhantomCheck {
 pub(crate) enum RouteKind {
     /// A single secret attached at one location, standing behind a Phantom_Token.
     Opaque {
-        /// How the real (vault-resolved) secret is attached to the outbound request.
+        /// How the real (vault-resolved) secret is attached to the outbound request, and where the
+        /// harness has **already placed** the Phantom_Token that the vault recognises and replaces.
         inject: InjectMode,
-        /// Where the harness has **already placed** the Phantom_Token, so the vault can recognise and
-        /// strip it before attaching the real secret. MAY differ from `inject`.
-        harness: InjectMode,
         /// How strictly the vault checks the placeholder before it attaches the secret.
         phantom_check: PhantomCheck,
         /// The literal prefix the minted Phantom_Token carries, before its 64 hex chars.
@@ -42,8 +39,8 @@ pub(crate) enum RouteKind {
     /// A SigV4-signed AWS route: signed into several headers, so it has no single inject location and
     /// no phantom is minted for it.
     SignedAws {
-        /// The structured AWS config block (`source = "aws"`, optional `profile`), interpreted by the
-        /// AWS source at signing time.
+        /// The `aws://` or `credsd://` reference that the signing credentials resolve from, for each
+        /// request.
         config: Locator,
         /// An explicit `(service, region)` to sign under, instead of deriving them from the request
         /// host. Set for a re-routed backend whose host the box cannot derive a scope from (a gateway
@@ -74,7 +71,7 @@ pub(crate) enum RouteKind {
 pub struct RouteSpec {
     /// Which outbound requests this route applies to (host + path pattern).
     destination: DestinationPattern,
-    /// The pointer to the secret this route attaches (either surface form).
+    /// The pointer to the secret this route attaches.
     credential_ref: Locator,
     /// Which credential shape this route is.
     kind: RouteKind,
@@ -92,7 +89,6 @@ impl RouteSpec {
             destination,
             credential_ref,
             kind: RouteKind::Opaque {
-                harness: inject.clone(),
                 inject,
                 phantom_check: PhantomCheck::Strict,
                 phantom_prefix: DEFAULT_PHANTOM_PREFIX.to_string(),
@@ -100,7 +96,7 @@ impl RouteSpec {
         }
     }
 
-    /// A signed **AWS route** from a destination and its structured AWS config block.
+    /// A signed **AWS route** from a destination and its `aws://` or `credsd://` reference.
     #[must_use]
     pub fn signed_aws(destination: DestinationPattern, config: Locator) -> Self {
         Self {
@@ -156,26 +152,6 @@ impl RouteSpec {
         }
     }
 
-    /// Declare that the harness places the Phantom_Token somewhere other than where the real secret
-    /// attaches.
-    pub fn harness_location(mut self, mode: InjectMode) -> Result<Self> {
-        if let RouteKind::Opaque {
-            harness, inject, ..
-        } = &mut self.kind
-        {
-            if std::mem::discriminant(&mode) != std::mem::discriminant(inject) {
-                return Err(CredentialError::Credential(format!(
-                    "the harness places the placeholder as {} but the credential attaches as {}: \
-                     the vault would look for the phantom somewhere it was never placed",
-                    mode.placement_name(),
-                    inject.placement_name()
-                )));
-            }
-            *harness = mode;
-        }
-        Ok(self)
-    }
-
     /// Set how strictly the vault checks this route's Phantom_Token; a signed route ignores it.
     #[must_use]
     pub fn phantom_check(mut self, mode: PhantomCheck) -> Self {
@@ -218,20 +194,6 @@ impl RouteSpec {
     pub(crate) fn destination_display(&self) -> String {
         self.destination.as_written()
     }
-
-    /// The route's credential reference rendered for a diagnostic. The reference is disclosure-
-    /// sensitive, so this reuses the locator's own redacting `Debug` (scheme kept, body hidden); the
-    /// diagnostic constructor redacts again, so no raw locator can reach a log.
-    pub(crate) fn reference_display(&self) -> String {
-        // The redacting Debug renders e.g. `Uri("op://[REDACTED]")`; extract the inner redacted form
-        // so the diagnostic's own `redact_credential_ref` sees a `scheme://…` shape it can key on.
-        match &self.credential_ref {
-            Locator::Uri(s) => s.clone(),
-            Locator::Structured(_) => {
-                format!("{}://structured", self.credential_ref.scheme())
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -247,10 +209,9 @@ mod tests {
         InjectMode::header(format.to_string(), None).unwrap()
     }
 
-    /// An opaque route defaults its harness location to the inject location — the common
-    /// case, where the workload presents the phantom exactly where the real secret will go.
+    /// An opaque route defaults to the fail-closed check and the box's own phantom prefix.
     #[test]
-    fn opaque_defaults_harness_location_to_inject() {
+    fn opaque_defaults_to_the_strict_check_and_the_box_prefix() {
         let spec = RouteSpec::opaque(
             DestinationPattern::parse("*.github.com").unwrap(),
             a_ref(),
@@ -259,11 +220,10 @@ mod tests {
         match spec.kind() {
             RouteKind::Opaque {
                 inject,
-                harness,
                 phantom_check,
                 phantom_prefix,
             } => {
-                assert_eq!(inject, harness, "the default is one location, used twice");
+                assert_eq!(inject, &header("Bearer {}"));
                 assert_eq!(
                     *phantom_check,
                     PhantomCheck::Strict,
@@ -279,29 +239,7 @@ mod tests {
         assert_eq!(spec.credential_ref(), &a_ref());
     }
 
-    /// A divergent harness location is recorded without disturbing the inject location.
-    #[test]
-    fn harness_location_overrides_only_the_placeholder_location() {
-        let spec = RouteSpec::opaque(
-            DestinationPattern::parse("*.github.com").unwrap(),
-            a_ref(),
-            header("Bearer {}"),
-        )
-        .harness_location(header("token {}"))
-        .expect("two header placements differ only in their details");
-
-        match spec.kind() {
-            RouteKind::Opaque {
-                inject, harness, ..
-            } => {
-                assert_eq!(inject, &header("Bearer {}"));
-                assert_eq!(harness, &header("token {}"));
-            }
-            other => panic!("expected an opaque route, got {other:?}"),
-        }
-    }
-
-    /// The phantom-check builder overrides only the mode, leaving the placements intact.
+    /// The phantom-check builder overrides only the mode, leaving the placement intact.
     #[test]
     fn phantom_check_builder_sets_advisory_mode() {
         let spec = RouteSpec::opaque(
@@ -314,11 +252,10 @@ mod tests {
         match spec.kind() {
             RouteKind::Opaque {
                 inject,
-                harness,
                 phantom_check,
                 ..
             } => {
-                assert_eq!(inject, harness, "the placements are untouched");
+                assert_eq!(inject, &header("Bearer {}"), "the placement is untouched");
                 assert_eq!(*phantom_check, PhantomCheck::Advisory);
             }
             other => panic!("expected an opaque route, got {other:?}"),
@@ -353,16 +290,9 @@ mod tests {
     /// The phantom-prefix builder is a no-op on a signed route: it mints no phantom.
     #[test]
     fn phantom_prefix_is_a_no_op_on_a_signed_route() {
-        let config = Locator::structured(
-            [("source", "aws")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
-        .unwrap();
         let spec = RouteSpec::signed_aws(
             DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            config,
+            Locator::parse_uri("aws://").unwrap(),
         );
         let refined = spec
             .clone()
@@ -374,54 +304,21 @@ mod tests {
     /// The phantom-check builder is a no-op on a signed route: there is no placeholder to check.
     #[test]
     fn phantom_check_is_a_no_op_on_a_signed_route() {
-        let config = Locator::structured(
-            [("source", "aws")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
-        .unwrap();
         let spec = RouteSpec::signed_aws(
             DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            config,
+            Locator::parse_uri("aws://").unwrap(),
         );
         let refined = spec.clone().phantom_check(PhantomCheck::Advisory);
         assert_eq!(refined, spec, "a signed route has no placeholder to check");
     }
 
-    /// A harness placement of a different KIND than the inject placement is refused.
-    #[test]
-    fn a_harness_of_a_different_kind_than_the_inject_is_refused() {
-        let err = RouteSpec::opaque(
-            DestinationPattern::parse("*.github.com").unwrap(),
-            a_ref(),
-            header("Bearer {}"),
-        )
-        .harness_location(InjectMode::url_path("/v1/{}/models").unwrap())
-        .expect_err("a url_path harness cannot serve a header inject");
-
-        assert!(!err.is_soft(), "a mismatched pair fails closed");
-        let message = err.to_string();
-        assert!(
-            message.contains("url_path") && message.contains("header"),
-            "the error names both placements: {message}"
-        );
-    }
-
     /// The signed constructor takes **no** inject mode — a signed route has no single
     /// injection location, and the type is what makes that unrepresentable rather than re-validated.
     #[test]
-    fn signed_aws_carries_the_config_block_and_no_inject_location() {
-        let config = Locator::structured(
-            [("source", "aws"), ("profile", "prod")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
-        .unwrap();
+    fn signed_aws_carries_the_reference_and_no_inject_location() {
         let spec = RouteSpec::signed_aws(
             DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            config,
+            Locator::parse_uri("aws://prod").unwrap(),
         );
 
         match spec.kind() {
@@ -430,28 +327,6 @@ mod tests {
         }
         // Clone + equality round-trip (every component derives Eq).
         assert_eq!(spec.clone(), spec);
-    }
-
-    /// `harness_location` on a signed route is a no-op: there is no placeholder to find, so the value
-    /// is dropped rather than stored somewhere nothing reads it.
-    #[test]
-    fn harness_location_is_a_no_op_on_a_signed_route() {
-        let config = Locator::structured(
-            [("source", "aws")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        )
-        .unwrap();
-        let spec = RouteSpec::signed_aws(
-            DestinationPattern::parse("*.amazonaws.com").unwrap(),
-            config,
-        );
-        let refined = spec
-            .clone()
-            .harness_location(InjectMode::basic_auth())
-            .expect("a signed route accepts and ignores a harness location");
-        assert_eq!(refined, spec, "a signed route has no placeholder location");
     }
 
     /// The spec is only a pointer — its `Debug` must not leak the locator body (it derives from the

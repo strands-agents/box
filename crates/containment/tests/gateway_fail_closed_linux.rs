@@ -10,11 +10,8 @@
 
 #![cfg(target_os = "linux")]
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use egress_gateway::{
@@ -39,15 +36,6 @@ fn spawn_echo_upstream() -> SocketAddr {
         }
     });
     addr
-}
-
-/// A short, unique AF_UNIX socket path under the temp dir. `sun_path` is capped
-/// (108 bytes on Linux); pid + a per-process counter keep parallel runs from
-/// colliding. Same pattern as `end_to_end.rs::unique_sock_path`.
-fn unique_sock_path() -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let n = N.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!("slc-comp-{}-{n}.sock", std::process::id()))
 }
 
 /// Stands in for the `policy` crate at the gateway's authorization seam.
@@ -130,11 +118,7 @@ fn loopback_overrides() -> Vec<(String, std::net::IpAddr)> {
 fn an_unauthorized_destination_denies_rather_than_tunnelling() {
     let upstream = spawn_echo_upstream();
 
-    let sock = unique_sock_path();
-    let _ = std::fs::remove_file(&sock);
-
     let config = MitmConfig {
-        unix_socket_path: Some(sock.clone()),
         dns_overrides: loopback_overrides(),
         ..MitmConfig::default()
     };
@@ -145,18 +129,13 @@ fn an_unauthorized_destination_denies_rather_than_tunnelling() {
         CapabilitySet::default(),
         HostPolicy::allowing(&["allowed.test"]),
     )
-    .expect("start AF_UNIX proxy");
-    let proxy_sock = handle
-        .unix_socket_path()
-        .expect("socket path")
-        .to_path_buf();
+    .expect("start the gateway");
 
-    // Drive blocked.test over the socket: the policy has no permit for it, so the
+    // Drive blocked.test through the gateway: the policy has no permit for it, so the
     // gateway must refuse with 403 rather than open a tunnel.
-    let head = connect_over_unix(&proxy_sock, "blocked.test", upstream.port());
+    let head = connect_through(handle.port(), "blocked.test", upstream.port());
 
     handle.shutdown();
-    let _ = std::fs::remove_file(&sock);
 
     assert!(
         head.contains("403") && !head.contains("200 Connection Established"),
@@ -164,12 +143,11 @@ fn an_unauthorized_destination_denies_rather_than_tunnelling() {
     );
 }
 
-/// Connect to the AF_UNIX proxy and send a `CONNECT <host>:<port>` head,
-/// returning the proxy's response head. Mirrors the probe's `http-unix` client
-/// and `end_to_end.rs`'s AF_UNIX leg — the only client shape that works through
-/// an AF_UNIX forward proxy.
-fn connect_over_unix(proxy_sock: &Path, host: &str, port: u16) -> String {
-    let mut client = UnixStream::connect(proxy_sock).expect("connect AF_UNIX proxy");
+/// Connect to the gateway and send a `CONNECT <host>:<port>` head, returning the gateway's
+/// response head.
+fn connect_through(gateway_port: u16, host: &str, port: u16) -> String {
+    let mut client =
+        TcpStream::connect((Ipv4Addr::LOCALHOST, gateway_port)).expect("connect to the gateway");
     client.set_read_timeout(Some(Duration::from_secs(5))).ok();
     client
         .write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())

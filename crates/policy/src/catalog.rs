@@ -1282,7 +1282,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{Operator, Policy};
+    use crate::Policy;
+    use crate::test_engine;
 
     struct Fixture {
         catalogs: ToolCatalogs,
@@ -1293,8 +1294,7 @@ mod tests {
     fn fixture(kind: McpServerKind) -> Fixture {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &Operator::unanchored(),
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("catalog-test.cedar"),
                     text: r#"permit(principal, action == Box::Action::"mcp:call", resource);"#
@@ -1398,8 +1398,7 @@ mod tests {
     fn each_server_takes_only_its_own_left_out_tools() {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &Operator::unanchored(),
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("catalog-test.cedar"),
                     text: r#"permit(principal, action == Box::Action::"mcp:call", resource);"#
@@ -1745,8 +1744,7 @@ mod tests {
     fn unfinished_lists_past_the_run_budget_fail_discovery() {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &Operator::unanchored(),
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("catalog-test.cedar"),
                     text: r#"permit(principal, action == Box::Action::"mcp:call", resource);"#

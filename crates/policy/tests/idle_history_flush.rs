@@ -2,6 +2,8 @@
 
 #![cfg(unix)]
 
+mod support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
@@ -42,7 +44,7 @@ const WRITES_PER_WRITER: usize = 40;
 
 fn open_policy(directory: &Path, source: &str) -> Arc<PolicyEngine> {
     Arc::new(
-        PolicyEngine::open(
+        support::engine::open(
             vec![Policy {
                 origin: directory.join("policy.dw"),
                 text: source.to_owned(),

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::model::{SECRET_REFERENCE_TOKEN, SecretSourceOutput};
-use crate::sources::{SecretSource, uri_reference};
+use crate::sources::SecretSource;
 use crate::{CredentialError, Locator, Result, Secret, SecretSourceCommand, redact_credential_ref};
 
 /// How long one run of a program may take.
@@ -254,7 +254,7 @@ impl SecretSource for CommandSource {
 
     fn fetch(&self, loc: &Locator) -> Result<Secret> {
         let scheme = self.declaration.scheme();
-        let reference = uri_reference(loc, scheme)?;
+        let reference = loc.as_str();
         let (name, field) = split_reference(scheme, reference).map_err(|reason| {
             CredentialError::Credential(format!(
                 "the reference {} is malformed: {reason}",

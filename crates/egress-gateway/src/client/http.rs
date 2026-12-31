@@ -24,13 +24,13 @@ use crate::intercept::mitm::SharedState;
 use crate::intercept::mitm::http1::{self, ResponseHead, StreamedBody};
 use crate::intercept::mitm::listener::UpstreamCut;
 use crate::proxy::websocket::{Relay, Upgrade};
-use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, SocketShutdown, WriteCount};
+use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, WriteCount};
 
 /// The pinned upstream socket, and the deadline of the one exchange on it.
 pub(crate) struct Upstream<'a> {
     socket: TcpStream,
     /// Interrupts `socket` after hyper owns it.
-    interrupt: SocketShutdown,
+    interrupt: TcpStream,
     /// The name to verify, when the exchange runs inside TLS.
     tls: Option<ServerName<'static>>,
     deadline: Instant,
@@ -63,7 +63,7 @@ impl<'a> Upstream<'a> {
         completion: &'a ResponseCompletion,
     ) -> io::Result<Self> {
         Ok(Self {
-            interrupt: socket.shutdown_handle()?,
+            interrupt: socket.try_clone()?,
             socket,
             tls,
             deadline: Instant::now() + state.config.upstream_read_deadline,
@@ -94,7 +94,7 @@ impl<'a> Upstream<'a> {
                 let failure = ProxyError::Io(format!("{what}: {error}")).classified(category);
                 (error.kind(), failure)
             };
-            let tcp = socket.into_async().map_err(|e| {
+            let tcp = socket::into_async(socket).map_err(|e| {
                 let category = FailureCategory::of_kind(e.kind());
                 lost("upstream socket", e, category)
             })?;

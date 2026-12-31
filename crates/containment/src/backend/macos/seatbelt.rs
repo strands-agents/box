@@ -43,9 +43,7 @@ use crate::error::ContainmentError;
 use crate::floors::{
     credential_store_paths, data_volume_spelling, operator_home_spellings, require_bounded_grant,
 };
-use crate::model::{
-    BackendOverride, IpcMode, Network, Operation, PathGrant, ProcessInfoMode, Scope, SignalMode,
-};
+use crate::model::{Network, Operation, PathGrant, Scope};
 #[cfg(target_os = "macos")]
 use crate::platform::Platform;
 
@@ -187,15 +185,6 @@ fn group_by_path(config: &ContainmentConfig) -> Result<Vec<(&PathGrant, BTreeSet
 
 /// Refuse a configuration this fixed profile cannot express, before a rule is rendered.
 fn require_expressible(config: &ContainmentConfig) -> Result<()> {
-    if config.signal_mode() != SignalMode::Isolated
-        || config.process_info_mode() != ProcessInfoMode::Isolated
-        || config.ipc_mode() != IpcMode::SharedMemoryOnly
-        || !matches!(config.backend_override(), BackendOverride::None)
-    {
-        return Err(unsupported(
-            "configuration outside the fixed macOS Agent profile",
-        ));
-    }
     // Grouping is validation only. The renderer walks the grants themselves.
     let grouped = group_by_path(config)?;
     let with = |operation: Operation, scope: Scope| -> Vec<&PathGrant> {

@@ -1060,6 +1060,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::test_engine;
 
     fn demo_catalogs(policy: &Arc<PolicyEngine>) -> Arc<ToolCatalogs> {
         Arc::new(ToolCatalogs::new(
@@ -1104,7 +1105,7 @@ mod tests {
 
     fn interceptor(source: &str) -> InterceptorFixture {
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open(
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("adapter-test.cedar"),
                 text: source.to_string(),
@@ -1421,10 +1422,7 @@ mod tests {
         let limited = source(
             r#"permit(principal, action == Box::Action::"http:request", resource) unless { context.input.path == "/catalog/retired" };"#,
         );
-        let engine = Arc::new(
-            PolicyEngine::open_staged(&crate::Operator::unanchored(), vec![wide.clone()], &log)
-                .unwrap(),
-        );
+        let engine = Arc::new(test_engine::open(vec![wide.clone()], &log).unwrap());
         let interceptor = EgressPolicyInterceptor::into_handle(
             Arc::clone(&engine),
             Principal::agent(),
@@ -1746,8 +1744,7 @@ mod tests {
             when { context.input has a && context.input.a > 5 };
         "#;
         let history = tempfile::tempdir().expect("history directory");
-        let policy = PolicyEngine::open_staged(
-            &crate::Operator::unanchored(),
+        let policy = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("adapter-test.cedar"),
                 text: source.to_string(),
@@ -1789,8 +1786,7 @@ mod tests {
     ) {
         let history = tempfile::tempdir().expect("history directory");
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &crate::Operator::unanchored(),
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("adapter-test.cedar"),
                     text: source.to_string(),
@@ -3223,7 +3219,7 @@ mod tests {
     #[test]
     fn an_ipaddr_rule_is_refused_when_the_policy_loads() {
         let history = tempfile::tempdir().expect("history directory");
-        let Err(refusal) = PolicyEngine::open(
+        let Err(refusal) = test_engine::open(
             vec![Policy {
                 origin: PathBuf::from("adapter-test.cedar"),
                 text: r#"forbid(principal, action == Box::Action::"net:connect", resource)
@@ -4161,8 +4157,7 @@ mod tests {
         } = fixture;
         drop(interceptor);
         let policy = Arc::new(
-            PolicyEngine::open_staged(
-                &crate::Operator::unanchored(),
+            test_engine::open(
                 vec![Policy {
                     origin: PathBuf::from("adapter-test.cedar"),
                     text: source,

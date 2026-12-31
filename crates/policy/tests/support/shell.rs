@@ -1,5 +1,6 @@
 //! The hosted Shell over `box_shell`'s kernel, governed by a real policy.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,9 @@ use box_shell::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, Filesystem, HostSpawner,
     ShellKernel,
 };
-use policy::{GovernedBox, Policy, PolicyEngine, PolicyError, Principal, ShellPolicyInterceptor};
+use policy::{
+    GovernedBox, Policy, PolicyEngine, PolicyStagingError, Principal, ShellPolicyInterceptor,
+};
 use strands_shell::Shell;
 
 /// Run a future on the current-thread runtime the Shell requires.
@@ -38,7 +41,7 @@ pub(crate) fn policy(source: &str) -> Arc<PolicyEngine> {
 }
 
 /// One policy over `source`, or the refusal to load it.
-pub(crate) fn try_policy(source: &str) -> Result<PolicyEngine, PolicyError> {
+pub(crate) fn try_policy(source: &str) -> Result<PolicyEngine, PolicyStagingError> {
     super::open_policy(vec![Policy {
         origin: PathBuf::from("shell-e2e.dw"),
         text: source.to_string(),
@@ -49,10 +52,19 @@ pub(crate) fn try_policy(source: &str) -> Result<PolicyEngine, PolicyError> {
 pub(crate) fn adapter(policy: Arc<PolicyEngine>, home: Option<&str>) -> Arc<dyn EffectInterceptor> {
     let (principal, governed) = (Principal::agent(), GovernedBox::assigned("test-box"));
     match home {
-        Some(home) => {
-            ShellPolicyInterceptor::into_handle_reporting_under(policy, principal, governed, home)
-        }
-        None => ShellPolicyInterceptor::into_handle(policy, principal, governed),
+        Some(home) => ShellPolicyInterceptor::into_handle_reporting_under_with_spawn_credentials(
+            policy,
+            principal,
+            governed,
+            home,
+            BTreeMap::new(),
+        ),
+        None => ShellPolicyInterceptor::into_handle_with_spawn_credentials(
+            policy,
+            principal,
+            governed,
+            BTreeMap::new(),
+        ),
     }
 }
 

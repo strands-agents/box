@@ -5,16 +5,13 @@
 
 use std::path::PathBuf;
 
-use containment::{
-    BackendOverride, ContainmentConfig, IpcMode, Network, Operation, ProcessInfoMode, Scope,
-    SignalMode,
-};
+use containment::{ContainmentConfig, Network, Operation, Scope};
 
 const CROSS_CWD_CONFIG_ENV: &str = "STRANDS_BOX_CONTAINMENT_CROSS_CWD_CONFIG_48A46E9E6D4F4C3A";
 const CROSS_CWD_TARGET_ENV: &str = "STRANDS_BOX_CONTAINMENT_CROSS_CWD_TARGET_48A46E9E6D4F4C3A";
 
 #[test]
-fn defaults_are_deny_first_and_isolated() {
+fn defaults_are_deny_first() {
     let config = ContainmentConfig::new();
     let config_json: serde_json::Value =
         serde_json::from_str(&config.to_json().expect("serialize default config"))
@@ -23,10 +20,6 @@ fn defaults_are_deny_first_and_isolated() {
     assert_eq!(config_json["identity_requirements"], serde_json::json!([]));
     assert_eq!(config_json["write_protections"], serde_json::json!([]));
     assert_eq!(config.network(), &Network::Blocked);
-    assert_eq!(config.signal_mode(), SignalMode::Isolated);
-    assert_eq!(config.process_info_mode(), ProcessInfoMode::Isolated);
-    assert_eq!(config.ipc_mode(), IpcMode::SharedMemoryOnly);
-    assert!(matches!(config.backend_override(), BackendOverride::None));
 }
 
 /// **Every legal cell survives the wire, and none folds into another.**
@@ -468,13 +461,7 @@ fn round_trip_preserves_every_field() {
                 .listen(3000)
                 .listen(3001),
         )
-        .expect("network")
-        .set_signal_mode(SignalMode::AllowAll)
-        .set_process_info_mode(ProcessInfoMode::AllowAll)
-        .set_ipc_mode(IpcMode::Full)
-        .with_backend_override(BackendOverride::Seatbelt {
-            extensions_enabled: true,
-        });
+        .expect("network");
 
     let json = config.to_json().expect("serialize");
     let restored = ContainmentConfig::from_json(&json).expect("round trip");
@@ -509,15 +496,6 @@ fn round_trip_preserves_every_field() {
     );
 
     assert_eq!(restored.network(), config.network());
-    assert_eq!(restored.signal_mode(), SignalMode::AllowAll);
-    assert_eq!(restored.process_info_mode(), ProcessInfoMode::AllowAll);
-    assert_eq!(restored.ipc_mode(), IpcMode::Full);
-    assert!(matches!(
-        restored.backend_override(),
-        BackendOverride::Seatbelt {
-            extensions_enabled: true
-        }
-    ));
 
     // Re-serializing is byte-identical, so nothing folded or reordered on the way through.
     assert_eq!(restored.to_json().expect("re-serialize"), json);
@@ -712,7 +690,7 @@ fn loading_refuses_a_zero_connect_or_listen_port() {
         r#"{"localhost":{"connect":[8080],"listen":[0]}}"#,
     ] {
         let json = format!(
-            r#"{{"paths":[],"write_protections":[],"network":{network},"process":{{"signals":"isolated","info":"isolated","ipc":"shared_memory_only"}},"backend_override":"none","operator_home":null}}"#
+            r#"{{"paths":[],"write_protections":[],"network":{network},"operator_home":null}}"#
         );
         let error = ContainmentConfig::from_json(&json)
             .expect_err("port 0 is never a port")
@@ -732,7 +710,6 @@ fn unknown_fields_are_rejected() {
     for (find, replace) in [
         (r#""paths""#, r#""unknown":true,"paths""#),
         (r#""connect""#, r#""unknown":true,"connect""#),
-        (r#""signals""#, r#""unknown":true,"signals""#),
     ] {
         let crafted = json.replacen(find, replace, 1);
         assert_ne!(crafted, json, "the probe must have changed the payload");
@@ -743,18 +720,11 @@ fn unknown_fields_are_rejected() {
     }
 }
 
-/// An absent key is a load error too, so a payload cannot leave a mode to a default.
+/// An absent key is a load error too, so a payload cannot leave one to a default.
 #[test]
 fn absent_fields_are_rejected() {
     let json = ContainmentConfig::new().to_json().expect("serialize");
-    for key in [
-        "network",
-        "process",
-        "backend_override",
-        "paths",
-        "write_protections",
-        "operator_home",
-    ] {
+    for key in ["network", "paths", "write_protections", "operator_home"] {
         let mut value: serde_json::Value = serde_json::from_str(&json).expect("parse");
         value.as_object_mut().expect("object").remove(key);
         let crafted = serde_json::to_string(&value).expect("json");
@@ -808,6 +778,6 @@ fn grant_payload(original: &str, resolved: &str, operation: &str, scope: &str) -
     let original = PathBuf::from(original);
     let resolved = PathBuf::from(resolved);
     format!(
-        r#"{{"paths":[{{"original":{original:?},"resolved":{resolved:?},"operation":"{operation}","scope":"{scope}"}}],"write_protections":[],"network":"blocked","process":{{"signals":"isolated","info":"isolated","ipc":"shared_memory_only"}},"backend_override":"none","operator_home":null}}"#
+        r#"{{"paths":[{{"original":{original:?},"resolved":{resolved:?},"operation":"{operation}","scope":"{scope}"}}],"write_protections":[],"network":"blocked","operator_home":null}}"#
     )
 }

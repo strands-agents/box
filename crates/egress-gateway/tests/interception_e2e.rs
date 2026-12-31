@@ -263,11 +263,9 @@ fn recompute_sigv4(
     hex(&sign(&k_signing, string_to_sign.as_bytes()))
 }
 
-/// The proxy's TCP port. Every scenario in this file drives the default TCP transport, so
-/// `port()` (now `Option<u16>` after the AF_UNIX-pin migration) is always `Some` here; a `None`
-/// would mean a test wired up the AF_UNIX pin by mistake, so unwrap with a pointed message.
+/// The proxy's TCP port.
 fn proxy_port(handle: &egress_gateway::MitmHandle) -> u16 {
-    handle.port().expect("TCP-mode test always has a port")
+    handle.port()
 }
 
 /// Start the gateway trusting `upstream`'s CA, pinning `host` to loopback so the workload can address
@@ -516,12 +514,7 @@ fn a_backend_aws_auth_signs_over_the_backend_host() {
     // The signed route is keyed on the BACKEND host: the gateway's post-rewrite signing presents a
     // backend `Outbound`, so it matches here and signs over the backend host. The capability is
     // registered under the ORIGINAL destination, exactly as the box registers a backend vault.
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -714,12 +707,7 @@ fn a_signed_route_echo_of_the_signing_credentials_is_redacted() {
     let host = "s3.us-east-1.amazonaws.com";
     let upstream = signature_mismatch_upstream(host);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -755,12 +743,7 @@ fn a_signed_route_success_response_is_scanned_for_the_text_forms_only() {
     let host = "s3.us-east-1.amazonaws.com";
     let upstream = echo_upstream(host, "200 OK");
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -803,12 +786,7 @@ fn a_backend_echo_of_its_signing_credentials_is_redacted() {
     let upstream = signature_mismatch_upstream(backend_host);
     let port = upstream.port();
     let original = "api.github.test";
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -1211,12 +1189,7 @@ fn aws_sigv4_signs_and_reaches_upstream() {
     let port = upstream.port();
 
     // (1) credentials — an AWS typed route (no phantom minted for AWS, R-7).
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let spec = RouteSpec::signed_aws(pat(host, port), aws_auth);
     // A signed route resolves nothing at open — its credentials are fetched per request, because
     // session credentials expire. So this opens cleanly with no secret anywhere in reach.
@@ -1282,12 +1255,7 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
     let host = "bedrock-runtime.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start(host);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -1358,12 +1326,7 @@ fn a_signing_credential_signs_after_header_credentials_are_attached() {
     .unwrap();
     let phantom = opened.phantoms()[0].token().to_string();
     let header_store = Arc::new(opened.into_vault());
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "sign")
@@ -1500,12 +1463,7 @@ fn aws_sigv4_keeps_and_signs_each_range_field() {
     let host = "s3.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -1562,12 +1520,7 @@ fn a_header_credential_beside_a_signer_drops_range_before_signing() {
     .unwrap();
     let phantom = opened.phantoms()[0].token().to_string();
     let header_store = Arc::new(opened.into_vault());
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "sign")
@@ -1651,12 +1604,7 @@ fn a_partial_reply_to_a_header_credential_beside_a_signer_is_refused() {
     .unwrap();
     let phantom = opened.phantoms()[0].token().to_string();
     let header_store = Arc::new(opened.into_vault());
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "sign")
@@ -1703,12 +1651,7 @@ fn aws_sigv4_forwards_trace_headers_and_does_not_sign_them() {
     let host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
     let upstream = TlsUpstream::start(host);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -2371,12 +2314,7 @@ fn the_library_response_check_refuses_a_partial_reply_except_on_a_signed_route()
     );
 
     let signed_host = "s3.us-west-2.amazonaws.com";
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signer = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t")
@@ -2404,12 +2342,7 @@ fn the_library_response_check_passes_a_signed_partial_reply_on_a_host_another_ro
 
     let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
     let host = "s3.us-west-2.amazonaws.com";
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let signed = DestinationPattern::parse(&format!("{host}:443/@bucket/")).unwrap();
     let signer = Arc::new(
         Vault::open(
@@ -2523,12 +2456,7 @@ fn a_rerouted_request_that_only_a_backend_signer_edits_keeps_its_range_fields() 
     let original = "api.files.test";
     let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -2571,12 +2499,7 @@ fn a_rerouted_request_on_a_host_another_route_names_loses_its_range_fields() {
     let original = "api.files.test";
     let upstream = TlsUpstream::start_with_response(backend_host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "t").route(
@@ -3599,12 +3522,7 @@ fn a_signed_backend_reroute_keeps_set_cookie() {
     let port = upstream.port();
     let original = "api.cookie.test";
 
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let store = Arc::new(
         Vault::open(
             VaultConfig::new(Backend::local(), "tenant").route(
@@ -3800,12 +3718,7 @@ fn a_signed_request_on_a_host_another_route_names_keeps_its_range_fields() {
     let host = "s3.us-west-2.amazonaws.com";
     let upstream = TlsUpstream::start_with_response(host, PARTIAL_RESPONSE);
     let port = upstream.port();
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     // The request spells the route's `@` percent-encoded.
     let signed = DestinationPattern::parse(&format!("{host}:{port}/@bucket/")).unwrap();
     let signer = Arc::new(
@@ -3930,12 +3843,7 @@ fn a_signed_route_credential_echoed_as_a_header_name_is_refused() {
             Box::leak(reply.into_bytes().into_boxed_slice()),
         );
         let port = upstream.port();
-        let aws_auth = Locator::structured(
-            [("source".to_string(), "aws".to_string())]
-                .into_iter()
-                .collect(),
-        )
-        .unwrap();
+        let aws_auth = Locator::parse_uri("aws://").unwrap();
         let store = Arc::new(
             Vault::open(
                 VaultConfig::new(Backend::local(), "t")
@@ -5544,12 +5452,7 @@ fn plain_secret_only_to_reserved_name() {
 
 /// Open a vault with one signed route over `pattern`, and the capability set that serves it.
 fn signed_controls(pattern: &str) -> CapabilitySet {
-    let aws_auth = Locator::structured(
-        [("source".to_string(), "aws".to_string())]
-            .into_iter()
-            .collect(),
-    )
-    .unwrap();
+    let aws_auth = Locator::parse_uri("aws://").unwrap();
     let pattern = DestinationPattern::parse(pattern).unwrap();
     let store = Arc::new(
         Vault::open(

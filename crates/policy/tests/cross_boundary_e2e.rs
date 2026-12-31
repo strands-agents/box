@@ -36,7 +36,7 @@ use support::shell::{adapter, backend, policy, run, shell_on};
 const BOX_NAME: &str = "cross-boundary";
 
 fn proxy_port(handle: &MitmHandle) -> u16 {
-    handle.port().expect("a TCP-mode proxy always has a port")
+    handle.port()
 }
 
 /// Permit the transport legs the cross-boundary rule does not govern.

@@ -156,16 +156,6 @@ impl InjectMode {
         Ok(Self::QueryParam { name })
     }
 
-    /// The variant's name, for an error that has to say which placements disagree.
-    pub(crate) fn placement_name(&self) -> &'static str {
-        match self {
-            Self::Header { .. } => "header",
-            Self::BasicAuth => "basic_auth",
-            Self::UrlPath { .. } => "url_path",
-            Self::QueryParam { .. } => "query_param",
-        }
-    }
-
     /// Exactly one `{}` — not zero (the secret would never be substituted) and not two (only the
     /// first is filled, so the rest reaches the wire as a literal).
     fn check_one_slot(template: &str, what: &str) -> Result<()> {

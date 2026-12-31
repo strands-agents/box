@@ -12,10 +12,11 @@ use super::schema::grammar_action_schema;
 use super::shell_grammar::{FieldKind, FieldValue, Parsed};
 use super::{Grammar, GrammarInvocation, PendingGrammarResponse, ProgramFile};
 use crate::check::Refused;
-use crate::dogwood::check_against;
+use crate::dogwood::{DogwoodEngine, check_against};
 use crate::spelling::Operator;
+use crate::test_engine::history_file;
 use crate::{
-    Decision, DecisionObserver, DenyReason, GovernedBox, Policy, PolicyEngine, PolicyError,
+    Decision, DecisionObserver, DenyReason, GovernedBox, Policy, PolicyEngine, PolicyStagingError,
     Principal,
 };
 
@@ -322,15 +323,16 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub(super) fn open(source: &str, grammars: &[Grammar]) -> Result<Self, PolicyError> {
+    pub(super) fn open(source: &str, grammars: &[Grammar]) -> Result<Self, PolicyStagingError> {
         let history = tempfile::tempdir().expect("a history directory");
-        let engine = PolicyEngine::open_with_grammars(
+        let path = history.path().join("dogwood.redb");
+        let engine = PolicyEngine::open_over(
             vec![Policy {
                 origin: PathBuf::from("corpus.dw"),
                 text: source.to_string(),
             }],
-            grammars,
-            &history.path().join("dogwood.redb"),
+            grammars.iter().map(Grammar::schema).collect(),
+            DogwoodEngine::open_for_staging_file(history_file(&path), path)?,
         )?;
         Ok(Self {
             engine,
@@ -612,7 +614,7 @@ fn refused_corpus(
     events: &[Event<'_>],
     exact: &str,
     negated: &str,
-    error: &PolicyError,
+    error: &PolicyStagingError,
     failures: &mut Vec<String>,
 ) {
     if let Err(refused) = load(exact, grammar) {

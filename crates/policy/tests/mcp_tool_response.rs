@@ -1,5 +1,7 @@
 //! A finished MCP tool call records the tool's own `::response`, with the input its request recorded.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use dogwood_local_engine::{DurableLog, Record};
@@ -32,12 +34,8 @@ fn source(text: &str) -> Policy {
 }
 
 fn desk(policy: &str, history: &Path) -> PolicyEngine {
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
-        vec![source(&format!("{DESK_CALLS}{policy}"))],
-        history,
-    )
-    .expect("the policy opens");
+    let authority = support::engine::open(vec![source(&format!("{DESK_CALLS}{policy}"))], history)
+        .expect("the policy opens");
     assert_eq!(
         authority
             .stage_mcp_schema(
@@ -283,8 +281,7 @@ when temporal {
 #[test]
 fn a_tool_no_rule_declares_owes_no_tool_response() {
     let directory = tempfile::tempdir().expect("history directory");
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let authority = support::engine::open(
         vec![source(DESK_CALLS)],
         &directory.path().join("dogwood.redb"),
     )
@@ -315,8 +312,7 @@ forbid(principal, action == Box::Action::"shell:exec", resource)
 when temporal {{ formerly within 1h ( {clause} ) }};"#
         );
         let directory = tempfile::tempdir().expect("history directory");
-        let refusal = PolicyEngine::open_staged(
-            &policy::Operator::unanchored(),
+        let refusal = support::engine::open(
             vec![source(&policy)],
             &directory.path().join("dogwood.redb"),
         )
@@ -340,8 +336,7 @@ when temporal {{ formerly within 1h ( {clause} ) }};"#
 #[test]
 fn a_rule_on_a_non_mcp_error_still_loads() {
     let directory = tempfile::tempdir().expect("history directory");
-    PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    support::engine::open(
         vec![source(
             r#"forbid(principal, action == Box::Action::"shell:exec", resource)
 when temporal { formerly within 1h ( Box::Action::"http:request"::error{ input.host: _ } ) };"#,
@@ -365,7 +360,7 @@ fn an_entity_shaped_argument_records_the_same_input_on_both_legs() {
     };
     let tools = json!({"result": {"tools": [entity_tool("open"), entity_tool("close")]}});
     let directory = tempfile::tempdir().expect("history directory");
-    let authority = PolicyEngine::open_with_mcp_schemas(
+    let authority = support::engine::open_discovered(
         vec![source(
             r#"
 permit(principal, action == Box::Action::"mcp:call", resource)
@@ -376,7 +371,10 @@ unless temporal { formerly within 1h
   refs::Action::"open"::response{ input.ref.__entity.id: context.input.ref.__entity.id } };
 "#,
         )],
-        &[generate_mcp_schema("refs", &tools.to_string()).expect("the schema generates")],
+        &[(
+            "refs",
+            generate_mcp_schema("refs", &tools.to_string()).expect("the schema generates"),
+        )],
         &directory.path().join("dogwood.redb"),
     )
     .expect("the policy opens");
@@ -522,8 +520,7 @@ forbid(principal, action == desk::Action::"reset_password", resource)
 unless temporal {{ formerly within 1h ( desk::Action::"verify_identity"::response{{ output.reply: "{value}" }} ) }};"#
         );
         let directory = tempfile::tempdir().expect("history directory");
-        let opened = PolicyEngine::open_staged(
-            &policy::Operator::unanchored(),
+        let opened = support::engine::open(
             vec![source(&policy)],
             &directory.path().join("dogwood.redb"),
         );

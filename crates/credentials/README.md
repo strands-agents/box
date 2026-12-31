@@ -41,8 +41,7 @@ let opened = Vault::open(
 
 The library name is `credentials`; the package name is `strands-box-credentials`.
 `VaultConfig` is a consuming builder, so each method returns the config. `routes(iter)`
-adds many at once. `require_scoped_aws_profile()` denies the ambient AWS identity: a signed
-route that names no profile then fails at signing time, per request, rather than at `open`.
+adds many at once.
 
 `require_every_route` makes an absent secret abort the open instead of appearing in
 `skipped()`. Use it when a destination left reachable and uncredentialed is worse
@@ -56,12 +55,8 @@ at one location, standing behind a phantom. **Signed AWS**
 location with no phantom; and **strip-phantom** (`RouteSpec::strip_phantom`) mints a placeholder the
 workload presents and strips it, attaching nothing (a re-routed destination's own secret). A signed
 route takes no inject location and mints no phantom, because nothing is placed for
-the vault to recognize. Add `harness_location(mode)` to an opaque route when the
-workload presents the phantom somewhere other than where the real secret attaches. It returns
-`Result<RouteSpec>`, and it refuses a `mode` of a different *kind* from the inject mode. The two
-may differ in details: a phantom in `x-phantom` with the secret into `Authorization` is legal,
-because both are header placements. A `url_path` harness with a `header` inject is not. On a
-signed route the call is accepted and changes nothing, because there is no inject location.
+the vault to recognize. On an opaque route, the workload presents the phantom where the real secret
+attaches.
 
 ## Request path
 
@@ -131,7 +126,6 @@ through one. See [Declared secret sources](#declared-secret-sources).
 |---|---|---|
 | `env://NAME` | A process environment variable. A nine-name denylist refuses `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_PROFILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `LD_PRELOAD`, and `LD_LIBRARY_PATH`, case-insensitively. | soft when the variable is unset |
 | `file:///path` | File contents, trailing newline stripped. | soft when the file is missing or unreadable |
-| `op://vault/item/field` | The authenticated 1Password CLI. | hard: `op read` returns one exit code for missing, locked, and signed-out, so there is no "absent" signal to trust |
 | `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own `credential_process` runner. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached when it has an expiry. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `SCHEME://NAME` or `SCHEME://NAME#FIELD`, for a declared `SCHEME` | The stdout of the declared program, or one string field of it. Only `Backend::declared` resolves it. | hard: a program cannot signal "absent" |
@@ -184,14 +178,14 @@ The example passes `TMPDIR`, because `op` keeps the session of `op signin` in a 
 
 | Part | Rule |
 |---|---|
-| Scheme | A lowercase letter, then lowercase letters, digits, `+`, `.`, or `-`. No declaration can claim one of the nine reserved schemes: `env`, `file`, `aws`, `credsd`, `secret`, `cmd`, `oauth2`, `aws-signed`, and `strip-phantom`. The last two are the crate's own route markers. `SecretSourceCommand::check_scheme` is the check. A declared `op` takes the place of the built-in `op://` source. Two declarations of one scheme are refused. |
+| Scheme | A lowercase letter, then lowercase letters, digits, `+`, `.`, or `-`. No declaration can claim one of the nine reserved schemes: `env`, `file`, `aws`, `credsd`, `secret`, `cmd`, `oauth2`, `aws-signed`, and `strip-phantom`. The last two are the crate's own route markers. `SecretSourceCommand::check_scheme` is the check. Two declarations of one scheme are refused. |
 | Protocol | `SecretSourceCommand::PROTOCOL`, which is `box.secret-source.v1`. Any other value is refused. |
 | Command | The program, then its arguments. The program is an absolute path. The source runs it with no shell. A command with no `{ref}` in its arguments is refused. |
 | `{ref}` | The source replaces `{ref}` inside each argument with `NAME`, the text after `SCHEME://` without `#FIELD`. A reference whose text after `SCHEME://` starts with `-` is refused, so the program cannot read it as a flag. |
 | Environment | `HOME` when the operator has one, `PATH=/usr/bin:/bin`, and each variable in `pass_env` or `pass_secret_env` that is set. An entry that ends with `*` passes each variable with that prefix. No entry replaces `HOME` or `PATH`. The entries `*`, `PATH`, and `HOME` are refused, and so is an entry with a `*` before its end. `SecretSourceCommand::passes_as_secret` says whether `pass_secret_env` names a variable, by an exact entry or by a prefix entry. |
 | Bounds | No stdin. The working directory is `/`. A run of more than 30 seconds, or more than 1 MiB of stdout, stops the program and fails the fetch. A non-zero exit fails the fetch. |
 | `output` | `text` (the default): stdout is the secret. `json`: stdout is one JSON string, and the decoded string is the secret. Any other JSON value, such as `null`, is refused. The source strips one trailing `\n` or `\r\n` first. With each form, the `#FIELD` rule then applies to the secret. |
-| `#FIELD` | The source parses the secret as a JSON object and returns that one string field. Without `#FIELD`, a secret that is a JSON object is refused with each `output`, so that one destination never gets all the keys. The built-in `op://` source returns such a secret whole, so a declared `op` differs from it here. |
+| `#FIELD` | The source parses the secret as a JSON object and returns that one string field. Without `#FIELD`, a secret that is a JSON object is refused with each `output`, so that one destination never gets all the keys. |
 | Program file | The source keeps the opened file of each declaration. It starts the program only while the declared path names that file, by device and inode, and it compares again after the program exits. When the path names another file, or no file, the fetch fails and the output of that run is not read. |
 | One fetch | The backend keeps each fetched secret until `close_declared`, or until its last clone drops. Two references that differ only in `#FIELD` name one secret, so the program runs once for both. `Backend` is `Clone`, and each clone shares the fetch. A run that fails, or whose output the source cannot read, is not kept. A run whose output is read is kept, also when the `#FIELD` step or the content check then refuses the value. |
 

@@ -10,34 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use box_shell::{EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit};
-use policy::{
-    GovernedBox, Outcome, Policy, PolicyEngine, Principal, Request, ShellPolicyInterceptor,
-};
+use policy::{GovernedBox, Outcome, Policy, Principal, Request};
 
 const HOME: &str = "/home/operator";
 const PROJECT: &str = "/home/operator/project";
 
 fn interceptor(source: &str, home: Option<&str>) -> Arc<dyn EffectInterceptor> {
-    let policy = Arc::new(
-        support::open_policy(vec![Policy {
-            origin: PathBuf::from("shell-cwd.dw"),
-            text: source.to_string(),
-        }])
-        .expect("policy loads"),
-    );
-    match home {
-        Some(home) => ShellPolicyInterceptor::into_handle_reporting_under(
-            policy,
-            Principal::agent(),
-            GovernedBox::assigned("cwd-test"),
-            home,
-        ),
-        None => ShellPolicyInterceptor::into_handle(
-            policy,
-            Principal::agent(),
-            GovernedBox::assigned("cwd-test"),
-        ),
-    }
+    support::shell::adapter(support::shell::policy(source), home)
 }
 
 async fn admit(
@@ -342,7 +321,7 @@ async fn reopened_history_preserves_old_cwd_spelling_and_records_new_spelling() 
             }};"#
         ),
     }];
-    let policy = PolicyEngine::open(sources.clone(), &history).expect("initial policy opens");
+    let policy = support::engine::open(sources.clone(), &history).expect("initial policy opens");
     let (_, request_id) = policy.decide(
         &GovernedBox::assigned("cwd-test"),
         &Principal::agent(),
@@ -374,13 +353,8 @@ async fn reopened_history_preserves_old_cwd_spelling_and_records_new_spelling() 
         .expect("historical absolute-directory outcome records");
     drop(policy);
 
-    let policy = Arc::new(PolicyEngine::open(sources, &history).expect("history reopens"));
-    let interceptor = ShellPolicyInterceptor::into_handle_reporting_under(
-        policy,
-        Principal::agent(),
-        GovernedBox::assigned("cwd-test"),
-        HOME,
-    );
+    let policy = Arc::new(support::engine::open(sources, &history).expect("history reopens"));
+    let interceptor = support::shell::adapter(policy, Some(HOME));
     complete(
         admit(interceptor.as_ref(), "shell:spawn", "old_probe", PROJECT)
             .await

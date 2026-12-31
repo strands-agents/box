@@ -4,6 +4,7 @@
 mod tests {
     use super::super::*;
     use crate::run::native_enforcement::fault;
+    use crate::test_support::engine;
     use policy::Policy;
     use std::cell::{Cell, RefCell};
     use std::io::Read;
@@ -197,7 +198,7 @@ mod tests {
                 path = serde_json::to_string(policy_path.as_ref()).unwrap()
             ),
         }];
-        let engine = PolicyEngine::open(sources.clone(), &history).unwrap();
+        let engine = engine::open(sources.clone(), &history).unwrap();
         let governed = GovernedBox::assigned("after-effect");
         let completed = |engine: &PolicyEngine| {
             engine
@@ -299,7 +300,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), expected);
         drop(child);
         drop(engine);
-        let reopened = PolicyEngine::open(sources, &history).unwrap();
+        let reopened = engine::open(sources, &history).unwrap();
         assert_eq!(
             completed(&reopened),
             cancellation != Cancellation::BeforeEffect,

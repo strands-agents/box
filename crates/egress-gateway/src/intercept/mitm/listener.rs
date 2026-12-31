@@ -1,7 +1,7 @@
 //! The accept loop and per-connection handler.
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -15,7 +15,6 @@ use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
 use crate::error::FailureCategory;
-use crate::transport::socket::{Socket, SocketShutdown};
 
 /// The bounded set of connections whose workers have not finished.
 pub(super) struct Connections {
@@ -29,18 +28,19 @@ struct ConnectionState {
     sockets: Vec<Arc<ConnectionSockets>>,
 }
 
-/// The sockets shutdown interrupts on one connection: the client, and the upstream once it replies.
+/// Clones of the sockets shutdown interrupts on one connection: the client, and the upstream once
+/// it replies.
 struct ConnectionSockets {
-    client: SocketShutdown,
-    upstream: OnceLock<SocketShutdown>,
+    client: TcpStream,
+    upstream: OnceLock<TcpStream>,
 }
 
 impl ConnectionSockets {
     fn shutdown(&self) {
         // Client first: the workload must not get the end of a body the upstream close cut short.
-        self.client.shutdown();
+        let _ = self.client.shutdown(Shutdown::Both);
         if let Some(upstream) = self.upstream.get() {
-            upstream.shutdown();
+            let _ = upstream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -74,7 +74,7 @@ impl Connections {
         true
     }
 
-    fn acquire(self: &Arc<Self>, socket: SocketShutdown) -> Option<Permit> {
+    fn acquire(self: &Arc<Self>, socket: TcpStream) -> Option<Permit> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !state.stopped && state.sockets.len() == self.max {
             state = self.freed.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -108,7 +108,7 @@ pub(crate) struct UpstreamCut {
 
 impl UpstreamCut {
     /// Have shutdown interrupt `upstream`, at once if shutdown has begun.
-    pub(crate) fn arm(self, upstream: SocketShutdown) {
+    pub(crate) fn arm(self, upstream: TcpStream) {
         // `shutdown` holds this lock, so it either finds the upstream or this finds `stopped`.
         let state = self
             .connections
@@ -116,7 +116,7 @@ impl UpstreamCut {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if state.stopped {
-            upstream.shutdown();
+            let _ = upstream.shutdown(Shutdown::Both);
         } else {
             // One cut per connection, so the cell is empty.
             let _ = self.sockets.upstream.set(upstream);
@@ -167,11 +167,10 @@ impl Drop for WorkerThreads {
 }
 
 /// Accept bounded connections, then interrupt their sockets and join their workers on shutdown.
-pub(super) fn accept_loop<S: Socket + Send + 'static>(
-    incoming: impl Iterator<Item = io::Result<S>>,
+pub(super) fn accept_loop(
+    incoming: impl Iterator<Item = io::Result<TcpStream>>,
     state: Arc<SharedState>,
     connections: Arc<Connections>,
-    connect_only: bool,
 ) {
     let mut workers = WorkerThreads {
         connections: connections.clone(),
@@ -186,10 +185,10 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
             Ok(s) => s,
             Err(_) => continue,
         };
-        let Ok(shutdown) = stream.shutdown_handle() else {
+        let Ok(socket) = stream.try_clone() else {
             continue;
         };
-        let Some(permit) = connections.acquire(shutdown) else {
+        let Some(permit) = connections.acquire(socket) else {
             break;
         };
         let state = state.clone();
@@ -199,7 +198,7 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
         };
         if let Ok(thread) = std::thread::Builder::new().spawn(move || {
             let _permit = permit;
-            let _ = crate::proxy::server::serve_connection(stream, &state, connect_only, cut);
+            let _ = crate::proxy::server::serve_connection(stream, &state, cut);
         }) {
             workers.threads.push(thread);
         }
@@ -490,9 +489,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    fn idle_socket() -> SocketShutdown {
-        let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
-        SocketShutdown::Unix(socket)
+    /// Both ends of one connection.
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0, client)
+    }
+
+    fn idle_socket() -> TcpStream {
+        socket_pair().0
     }
 
     #[test]
@@ -527,7 +532,7 @@ mod tests {
         use std::io::Read;
         use std::time::Duration;
 
-        let (mut worker_socket, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (mut worker_socket, mut client) = socket_pair();
         worker_socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -536,7 +541,7 @@ mod tests {
             .unwrap();
         let connections = Arc::new(Connections::new(1));
         let permit = connections
-            .acquire(worker_socket.shutdown_handle().unwrap())
+            .acquire(worker_socket.try_clone().unwrap())
             .unwrap();
         assert!(connections.shutdown());
         let mut byte = [0; 1];
@@ -789,7 +794,7 @@ mod tests {
             emitter: Box::new(StubEmitter::new()),
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
-            listening: None,
+            listening: SocketAddr::from(([127, 0, 0, 1], 0)), // no dial reaches port 0
         }
     }
 
@@ -883,7 +888,7 @@ mod tests {
         for (listening, dialed) in cases {
             let policy = AddressPolicy::permit_all();
             let mut shared = state(policy.clone());
-            shared.listening = Some(listening);
+            shared.listening = listening;
             let pinned = PinnedDestination::from_ips(port, vec![dialed]);
             assert!(
                 matches!(
@@ -1090,7 +1095,7 @@ mod tests {
             emitter: Box::new(StubEmitter::new()),
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
-            listening: None,
+            listening: SocketAddr::from(([127, 0, 0, 1], 0)), // no dial reaches port 0
         }
     }
 

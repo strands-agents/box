@@ -28,23 +28,21 @@ use crate::intercept::mitm::listener::{
 };
 use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
 use crate::proxy::websocket::{self, Handshake};
-use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
+use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, WriteCount};
 
-/// Serve one connection. `connect_only` refuses plain HTTP, for the AF_UNIX transport.
-pub(crate) fn serve_connection<C: Socket>(
-    client: C,
+/// Serve one connection.
+pub(crate) fn serve_connection(
+    client: TcpStream,
     state: &SharedState,
-    connect_only: bool,
     cut: UpstreamCut,
 ) -> Result<()> {
     socket::block_on(async {
-        let client = client
-            .into_async()
+        let client = socket::into_async(client)
             .map_err(|e| ProxyError::Io(format!("client socket: {e}")))?;
         let tunnel = Cell::new(None);
         let completion = ResponseCompletion::new(cut);
         serve(client, &completion, |request, head| {
-            first_request(request, head, state, connect_only, &tunnel, &completion)
+            first_request(request, head, state, &tunnel, &completion)
         })
         .await?;
         match tunnel.take() {
@@ -70,7 +68,6 @@ async fn first_request(
     mut request: Request<Incoming>,
     head: Vec<u8>,
     state: &SharedState,
-    connect_only: bool,
     tunnel: &Cell<Option<Tunnel>>,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
@@ -112,9 +109,6 @@ async fn first_request(
         }));
         // The upstream is open; acknowledge the CONNECT.
         return Ok(WorkloadResponse::connected());
-    }
-    if connect_only {
-        return Ok(WorkloadResponse::bare(400));
     }
     let invited = match caller {
         Ok(invited) => invited,

@@ -2,7 +2,7 @@
 //!
 //! These tests execute actual Python source in the Monty interpreter, service every OS
 //! suspension through [`ScriptPolicyInterceptor`] against a real [`PolicyEngine`], and assert
-//! the rules bite. Nothing is stubbed: the same `PolicyEngine::open` → `decide` → `record`
+//! the rules bite. Nothing is stubbed: the same `PolicyEngine` opener → `decide` → `record`
 //! path the Shell adapter uses is the one under test here.
 //!
 //! The host loop below is also the reference for how an embedder drives this seam, and

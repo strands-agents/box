@@ -54,8 +54,7 @@ pub enum PolicyError {
     #[error("policy uses an unsupported clause: {0}")]
     UnsupportedClause(String),
 
-    /// The durable engine could not open or recover its store, install sources,
-    /// submit an event, or flush history.
+    /// The durable engine could not submit an event or flush history.
     #[error("policy history failure: {0}")]
     Evaluation(String),
 

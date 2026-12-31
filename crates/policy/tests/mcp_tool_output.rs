@@ -1,6 +1,8 @@
 //! A tool's declared `structuredContent` is recorded as `output.structured` on its
 //! own `::response`, so a precondition can require what the tool answered.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use dogwood_local_engine::{DurableLog, Record};
@@ -41,8 +43,7 @@ unless temporal {
 "#;
 
 fn desk(policy: &str, history: &Path) -> PolicyEngine {
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let authority = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("policy.dw"),
             text: format!("{DESK_CALLS}{policy}"),
@@ -144,8 +145,7 @@ fn a_rule_on_output_structured_loads_and_a_misspelled_field_is_refused() {
     let directory = tempfile::tempdir().expect("history directory");
     let _authority = desk(VERIFIED_BEFORE_RESET, &directory.path().join("a.redb"));
     let misspelled = VERIFIED_BEFORE_RESET.replace("structured.verified", "structured.verifed");
-    let refused = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let refused = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("policy.dw"),
             text: format!("{DESK_CALLS}{misspelled}"),
@@ -370,8 +370,7 @@ fn a_nested_output_schema_generates_and_a_rule_reads_a_nested_field() {
     let schema = generate_mcp_schema("desk", NESTED).expect("the nested schema generates");
     println!("{schema}");
     let directory = tempfile::tempdir().expect("history directory");
-    let authority = PolicyEngine::open_staged(
-        &policy::Operator::unanchored(),
+    let authority = support::engine::open(
         vec![Policy {
             origin: PathBuf::from("policy.dw"),
             text: r#"
