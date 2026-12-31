@@ -1759,7 +1759,7 @@ fn post_with_headers(
 }
 
 /// Each way a request can name a charset other than UTF-8, alone or beside UTF-8.
-const OTHER_CHARSETS: [&[&str]; 20] = [
+const OTHER_CHARSETS: [&[&str]; 21] = [
     &["application/json; charset=utf-7"],
     &["application/json;charset=UTF-7"],
     &["application/json; charset=\"utf-7\""],
@@ -1772,6 +1772,7 @@ const OTHER_CHARSETS: [&[&str]; 20] = [
     &["application/json; charset=\"utf-8\"; charset=\"utf-7\""],
     &["application/json; charset=\"utf-8"],
     &["application/json; charset=\""],
+    &["application/json; charset=\" \", text/plain"],
     &["application/json; charset=utf-16"],
     &["application/json; charset=iso-8859-1"],
     &["application/json; charset=us-ascii"],
@@ -1788,7 +1789,7 @@ const OTHER_CHARSETS: [&[&str]; 20] = [
 /// The gateway reads an MCP request's body as UTF-8, so a request that tells the server to read
 /// it in another charset is refused as any other frame the box cannot judge is: no byte reaches
 /// the server, and the record gives the reason in fixed words. The charset is checked before
-/// the body is read, so a body that is no frame at all is refused for the charset too.
+/// the frame is classified, so a body that is no frame at all is refused for the charset too.
 #[test]
 fn an_mcp_request_that_names_a_charset_other_than_utf8_is_refused_and_recorded() {
     let host = "mcp-request-charset.test";
@@ -1802,14 +1803,7 @@ fn an_mcp_request_that_names_a_charset_other_than_utf8_is_refused_and_recorded()
             let upstream = TlsUpstream::start(host);
             let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
             let response = post_with_content_types(&handle, host, &upstream, content_types, body);
-            assert!(
-                response.starts_with("HTTP/1.1 403 "),
-                "{content_types:?} {body:?}: {response}"
-            );
-            assert!(
-                response.ends_with("\r\n\r\nMCP frame refused"),
-                "{content_types:?} {body:?}: {response}"
-            );
+            assert_eq!(response, MCP_FRAME_REFUSED, "{content_types:?} {body:?}");
             assert_eq!(upstream.request_count(), 0, "{content_types:?} {body:?}");
             let denials: Vec<(String, String, String)> = emitter
                 .records()
@@ -1934,7 +1928,7 @@ const OTHER_CODINGS: [&[(&str, &str)]; 10] = [
 /// The gateway reads an MCP request's body as the bytes it carries, so a request that tells the
 /// server to decode them is refused as a request that names another charset is: no byte reaches
 /// the server, and the record gives the reason in fixed words. The coding is checked before the
-/// body is read, so a body that is no frame at all is refused for the coding too.
+/// frame is classified, so a body that is no frame at all is refused for the coding too.
 #[test]
 fn an_mcp_request_that_names_a_content_coding_is_refused_and_recorded() {
     let host = "mcp-request-coding.test";
