@@ -253,17 +253,12 @@ flowchart TD
    the gateway does to a request because its response is scanned, it does to every request to that
    host and port, not only to a request that matched a route.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
-   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed, and removes
-   `Accept-Charset`, so the server answers in its own charset. Unless the
+   gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed. Unless the
    request is only signed, the gateway also makes a `GET` or `HEAD` [ask for the whole response](../user/egress.md#ranged-requests-on-a-credential-route).
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, and to any request to a
    host and port an `env://` or credsd token route can send its secret to, because it can't scan one.
-   For the same reason it refuses a response with a body whose `Content-Type` names
-   [a charset the scan can't read](../user/egress.md#response-charset-on-a-credential-route), such
-   as UTF-16, and ends a response whose body starts with a UTF-16 or UTF-32 byte-order mark before
-   any of that body reaches the workload.
    Unless the request is only signed, it also refuses [a response that is a range of bytes](../user/egress.md#ranged-requests-on-a-credential-route).
    It replaces
    each copy of every `env://` secret, and of every token a credsd token route keeps, that a route can send to the response's host and port, on any
@@ -517,7 +512,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted, on every path of every host name and port its route can send it to | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A copy in a response from another port of the host. The same server under another name or address, such as `127.0.0.1` for `host.box.internal`, another DNS name, an IP address, or a backend a route re-routes to reached by its own name. A signed route's credentials, echoed on another path of the host than the request that carried them. A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, in UTF-16 or UTF-32 with no charset named and no byte-order mark, or inside a [WebSocket](./egress.md#websocket) message after its `101`. A copy that arrives in parts, in the partial responses to requests that only a signed route signs, which keep their range fields: each part is scanned on its own. In a response body, when two forms of a `basic_auth` credential, or two secrets one host and port can receive, overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the host and port in the original value and writes one marker over each stretch they cover. |
+| A copy of an `env://` secret in a response is redacted, on every path of every host name and port its route can send it to | A short secret that also matches other text in a response: every match is replaced. Box warns at open about a short `basic_auth` secret; see [placement](../user/egress.md#placement). A copy in a response from another port of the host. The same server under another name or address, such as `127.0.0.1` for `host.box.internal`, another DNS name, an IP address, or a backend a route re-routes to reached by its own name. A signed route's credentials, echoed on another path of the host than the request that carried them. A server that returns the secret in a form the scrub can't match, for example re-encoded other than as the user page lists for `query_param`, or inside a [WebSocket](./egress.md#websocket) message after its `101`. A copy that arrives in parts, in the partial responses to requests that only a signed route signs, which keep their range fields: each part is scanned on its own. In a response body, when two forms of a `basic_auth` credential, or two secrets one host and port can receive, overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the host and port in the original value and writes one marker over each stretch they cover. |
 | A copy of a credsd token is redacted from a response from its route's host and port, on any path, while Box holds it, and until 30 seconds past the expiry the daemon gave for it | A token returned later than that: by an issuer whose clock is more than 30 seconds behind the daemon's, or by one that accepts a token past the expiry the daemon gave. A response from another port of the host, or from a host the token's route does not name. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
@@ -533,8 +528,6 @@ instead. With `always`, a plain `git ls-remote` works.
 | Each request | A signed request to a host with no readable service and region, or an AWS profile that doesn't resolve | 403, `blocked by egress control` |
 | Each request | Policy refuses `http:request` | 403 that names the rule |
 | Response | A compressed response to a credentialed request, or to any request to a host and port an `env://` or credsd token route can send its secret to | `response blocked by egress control` |
-| Response | A response to such a request, with a body, whose `Content-Type` names a charset the scan can't read | `response blocked by egress control` |
-| Response | A whole response to such a request whose body starts with a UTF-16 or UTF-32 byte-order mark | The response ends without its body |
 | Response | A response header name that holds a credential the response is scanned for | 403, `response blocked by egress control: a header name holds a credential`, after the request was sent |
 
 ## Example: a coding agent with three credentials
