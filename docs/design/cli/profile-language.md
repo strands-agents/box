@@ -276,7 +276,9 @@ exception: the load binds it to the folder of each file before the merge, so a `
 - `root` is the folder of the real file that `[agent] command` element 0 names, and in a tool pack
   `box` rewrites it to `tool.<name>.root` ([Root steps](#root-steps), [Tool packs](#tool-packs)).
   `tool.<name>.root` exists only for a tool whose program the host has
-  ([Resolution](#resolution)).
+  ([Resolution](#resolution)). A value that names the folder of a tool that `tool::prepare`
+  skipped stops the run as a program that the host lacks does, with the reason, so
+  `box profile create` keeps the profile.
 - `storage.<dir>` in a tool table names the tool's own directory first
   ([Tool storage](#tool-storage)).
 - `cache` exists only in a tool table. It is `<workspace>/.cache/<name>` for a tool of the agent,
@@ -526,7 +528,8 @@ filesystem entry, such as one `command` element. When the `when` holds, `box` pu
 place of the table. When it does not hold, `box` drops the key or the element. A flag and its
 value in `command` are two elements, so each needs the same `when`. Element 0 of an `[agent]`,
 `[tool.<name>]`, or `[mcp.<name>]` `command` takes no `when`, and neither does the `secret` of an
-`[egress.<name>]` route. The load of its file stops
+`[egress.<name>]` route. A pack's whole `[egress]` or `[telemetry]` takes none, because it would
+apply after the merge to what the profile and other packs declare there. The load of its file stops
 ([decisions.md](decisions.md#a-when-never-drops-a-program)).
 
 ## Composition
@@ -1606,8 +1609,14 @@ above it, before its own cache. The agent can write the project, so a detected `
 access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server itself still runs in
 the project. npm starts a package's program through its `script-shell` setting, and `box` points
 that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
-project and then runs `/bin/sh`. `prepare_storage` writes the script beside the cache, where no
-process in the box can write. It is not a file in the pack, because the installer removes the
+project and then starts the program by its path. `prepare_storage` writes the script beside the cache, where no
+process in the box can write. The script first looks up the program on the `PATH` that npm made, and
+npm's own Node.js follows each folder and link on the way to it. When the way goes through the project, the
+agent can change what runs, so the server doesn't start. npm hands over every program there, so this holds
+for each place where npm finds one: its global folder, where `npm link` can lead to the project, a
+`node_modules/.bin` above the folder it starts in, or a path in the command. Box Core drops what a server
+writes to stderr, so the script ends with status 126, which the
+[pack's README](../../../resources/packs/npx/README.md#troubleshooting) explains. It is not a file in the pack, because the installer removes the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
 an npm script that the server runs later keeps its own folder. npm then downloads each package that
 the command names, so `box` skips a server that would get another package than the project has
@@ -1620,24 +1629,50 @@ the command names, so `box` skips a server that would get another package than t
 - The command has no `-p`, `node_modules/.bin/<name>` exists, and `node_modules/<name>/package.json`
   does not, so the program comes from a package of another name.
 
-The package is the one that each `-p` names, or else the first word of the command that is neither an
-option nor the value of one, as `npx` reads it. `box` writes a word with a variable as `*`, and Box Core
-then takes any value there from the agent. So `box` also skips a server with a variable in the package
-or in a word before it. The words after the package go to the server and can have one.
+The package is the one that each `-p` names, or else the first word that is neither an option nor the
+value of one. We list the words that `box` knows, and not the ones that it refuses, because npm has about
+180 options and gets more. `npx::Run::read` knows a few options, `--`, a program's name after `-p`, and
+three forms of a package: a name with or without a version, an address on another host, and a full path
+outside the project. It skips a server with any other word, and the reason says what to write. The reason
+names an option, and never a package that `box` doesn't know, because an address can hold a password.
 
-A package can also be a path. npm links to a folder and does not copy it, so the server's code stays
-where the path leads. `box` skips a path that leads into the project, as written or through a link,
-because the agent can change that code. It also skips a relative path that leads out of the project,
-because npm would look for it below the cache.
+`npx` reads its words twice, and that decides which options `box` can know. It first looks for the word
+that ends its options, and puts `--` in front of it. There, an option that npm doesn't list as a switch
+takes the next word for its value. Then npm reads all the words by what each option really takes. In
+`npx --no-fund tickets -p ./x`, the first reading gives `tickets` to `--no-fund`, so npm takes the `-p` for
+itself and runs the program `tickets` of `./x`. `--no-fund` and `--no-audit` are therefore not on the list,
+and `@box/node` turns both off in the server's environment. A switch takes only `true` or `false` after a
+`=`: in `npx --audit=0 tickets`, npm runs the package `0`. `--node-options` takes only a limit, because a
+flag such as `--report-uncaught-exception` makes Node write the server's environment into the project.
+
+`box` writes a word with a variable as `*`, and Box Core then takes any value there from the agent. So a
+variable in the package, or in a word before it, skips the server too. npm also takes `-p` and
+`--node-options` from `npm_config_package` and `npm_config_node_options` in the entry's `env`, and `box`
+reads them the same way. It does not look for a package in the user's `.npmrc`, so when the operator puts
+the server's `HOME` in the project, the agent can name one there.
+
+npm links to the folder of a package and does not copy it, so the server's code stays where the path leads.
+`box` skips a path that leads into the project, as written or through a link, so that the reason comes
+before the run, and so that npm doesn't start an install script of that package. A path holds only
+characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`. A
+relative path starts at the cache for npm, so `box` doesn't know it.
+
+The words after the package, or after the program of `-p`, are the server's, and can have a variable. For
+`npx`, `SCRIPT_SHELL` keeps each of them one word, also when the agent's value holds `{a,b}` or `[x]`,
+which npm leaves without quotes.
+`box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
+([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
 An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc`
-names the registry of its package (`npx::project_registry`), because npm would ask the public
-registry for a private name. The `env` and the options of the entry can name the registry, and so can
-a `.npmrc` that the server has a grant to read. `box` reads both files as lines of `key = value`. The
-agent can cause these skips, so the entry, with its `env`, also stays out of the agent's settings. The
-agent's own `npx` tool starts
-where the agent runs it and takes the project's packages, as it does outside the box.
+skips a server when only the project's `.npmrc` names the registry of its package
+(`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
+registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
+npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`
+before a `.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it
+doesn't see a registry that only a file without a grant names. `box` reads both files as lines of
+`key = value`. The agent can cause these skips, so the entry, with its `env`, also stays out of the agent's
+settings. The agent's own `npx` tool starts where the agent runs it and takes the project's packages, as it
+does outside the box.
 
 A launcher tool and an MCP server can share a program name. Hosted shell commands select the
 ordinary tool by its resolved executable. Native MCP calls use the alias and exact server
@@ -1724,6 +1759,56 @@ so `Compiled` holds the `@id` of each generated rule, and the refusal says which
 The combined policy is one program. Output order gives no rule priority. An applicable `forbid`
 wins over a `permit`. Box Core rejects duplicate `@id` values across authored and generated rules.
 
+## Files that an earlier box could write
+
+`box run` compares the files that it is about to use with what each earlier box could write, and asks
+once ([decisions.md](decisions.md#a-file-an-earlier-box-could-write-needs-a-yes)). It does so after the
+checks of the run's own grants, and before it writes the run's files. A no leaves nothing behind.
+
+`Launcher::shared` reads each `~/.strands/box/r/<box ID>/box.toml`, of every profile and every
+project. There the grants are already filled in. `Grants` holds, for the agent, each tool, and each
+stdio MCP server, its `write` and `write_file` entries, and its `deny` and `deny_write` entries. A
+process could write a file when the first list covers the real path and the second does not. The
+folder that holds a link on the way to the file counts like the file, because a box can turn that
+link. A link to the profile file that the operator names is not followed this way. A run folder with
+no `box.toml` counts for nothing, and neither does one that does not parse, because Box Core starts
+no box from it. One that `box` cannot read stops the run.
+
+`shared::used_files` names what the run uses, files only: the program of the agent, of each tool, of
+each stdio MCP server, and of each secret source, with its `#!` interpreters, each existing file in
+their arguments and in those after `--`, each existing file that is the value of one of their
+variables, the source of each copy into storage, and each script of an imported hook. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
+and a box that can write a file can change how it looks. It does not count against earlier boxes of the
+same profile when the run's own box can write it (`Used::own`): the profile accepts that its box
+changes its own arguments, such as a database, or the source of a server that the agent works on. A
+program always counts. `compile_run` adds the profile file, its policy files, each file that it
+imported hooks from, and each MCP source that waits for an answer. `box` holds such an MCP source back
+(`Sources::check_settings`), so its servers are known, and asked about, only after a yes. A hooks file
+that `box` refuses to read does not count. The arguments of a detected server that no profile extends
+are left out, as in [the run's own check](decisions.md#a-detected-servers-arguments-are-not-programs).
+
+An interpreter after an `env` line with a flag or an assignment, other than `env -S <program>`, is not
+followed. The interpreters before that line still count.
+
+A profile file that runs by its path and its policy files need an answer whoever wrote them
+(`Used::by_path`), and not only when an earlier box could write them. So do a hooks file and an MCP
+settings file in the folder of `cloned_folder` (`Used::settings`), because each names scripts or
+programs that the run then allows, and the profile file shows only the name of the settings file.
+
+The answers are in `~/.strands/box/storage/<profile>/.shared-files.json`, beside the folder that the
+profile's box can write: the real path of each file, and the SHA-256 of each version with a yes. `box` does
+not read a file over 256 MiB, which would hold up the start, so it keeps no answer for one, and each run
+asks. The file's times and length could not stand for its contents: on XFS a program can exchange the
+contents of two files and keep both.
+For the profile file and a hooks file it is the text that `box` parsed, and for each rule file the
+joined policy, so a box that runs meanwhile cannot change what the yes covers. After a yes, `box` prepares the run again and reads each file again, so a file that changed during the question asks again. A policy that `box` reloads during
+the run is not compared. When another box that could write the file still holds the lock on its run
+folder, the question names it, because it can change the file after the answer. The box that this run
+uses again does not count. An earlier yes to the same contents asks nothing, also while such a box runs.
+
+`--no-ask` (`Launcher::no_ask`) skips the question about a profile file that runs by its path and
+records nothing. A file that an earlier box could write still stops the run, with no question.
+
 ## Safety rules
 
 | Risk | Rule |
@@ -1749,12 +1834,14 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A source file changes after the check | A first copy takes a file only when the file it opens has the device, inode, size, and times it planned, and reaches storage only when every file still has them once the copy is made ([copies](#copies)). A `sync` update reads a file only when it has the device and inode it planned. |
 | The box rewrites what a later run trusts | The policy forbids writes, deletes, and moves in `~/.strands/box` except the run's own storage, and `box run` refuses a write grant there ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). |
 | A grant follows a link the box planted | A filesystem entry that resolves through a link stops the run when the link is inside a place a box can write: the workspace, the run's storage, `~/.strands/box`, or a write grant of the agent, a tool, or a stdio MCP server. `box` checks each entry after it fills in the profile, and it compares the real folder that holds the link. So a link above such a place is followed, such as `/tmp` on macOS or a home folder that is a link. |
+| A profile file hides a path behind a link that came with it | A filesystem entry or the `source` of a copy stops the run when it goes through a link that can have come with the file, and a copied folder leaves out such a link when it leads out of that folder (`Refusals::through_cloned_link`). A link can have come with the file when it is in the outermost folder below the home folder that holds the file (`cloned_folder`), because nothing on the disk says for sure where its project ends: an archive can bring its own `.git`. The question shows the name of the file, and its text does not show where a link leads. |
 | A box plants an MCP configuration for a later run | A `[[mcp-servers]]` `file` that is, holds, or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, is not read, and neither is one that `box` reaches through a step in one of them ([decisions.md](decisions.md#no-file-a-box-can-write-is-an-input)). |
+| An earlier box of another profile or folder changed a file that this run uses | `box run` compares the file with the write grants in each run folder, and asks ([Files that an earlier box could write](#files-that-an-earlier-box-could-write)). |
 | A detected server runs what a box planted | A stdio server's program, its real file, its `#!` interpreter, and each full `PATH` directory must lie outside those places, or the server is skipped. A `[mcp.<name>]` table with no `type` counts as a write grant holder, so its `write` entries join the places checked. |
 | A stdio server finds a program a box planted through `PATH` | An entry of the operator's `PATH` that is not a full path (`.`, an empty part, or one that starts with `~`) finds programs in the workspace, where each server starts. It reaches no stdio server that inherits that `PATH`, whether `box` detects the server or the profile declares it. A table whose `env.PATH` the profile writes keeps it as written. |
 | A detected server's key reaches the agent | For a server declared from host settings, a remote key reaches `box.toml` only as `secret.ref = "env://<VAR>"`, and a header that holds a variable but is not exactly one, or a variable in its `url` other than a whole query value, prevents that declaration. A field `box` does not read, a plain header included, goes into no `box.toml` table ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). A stdio server's key is a value in its own `[mcp.<name>] env`, which only its own sandbox gets ([decisions.md](decisions.md#a-local-servers-key-is-in-box-toml)). An imported entry that a final stdio declaration matches keeps no environment fields, and neither does an imported stdio entry whose `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or that sets such a variable. An imported stdio entry with that value in an argument keeps no `args`, and an imported entry, stdio or not, keeps no other field that holds that value, and is not imported when its `url` holds it. Other entries keep their original fields in the agent's settings, including literal keys ([MCP import](decisions.md#mcp-import-does-not-require-generated-policy)). A profile table with no `type` gives a detected server no key ([MCP servers](profiles.md#mcp-servers)). |
 | A detected server carries a vault credential | A detected stdio server whose `references` or `variable-names` field reads a `pass-secret-env` variable of a declared source, a prefix entry included, is skipped, whether the variable is set or not. So is one whose `env` or arguments hold the operator's value of a variable that an entry covers, a prefix entry included, one whose `command`, `env`, or `variable-names` field reads a variable that a `secret.env` names for a key from a source, a remote server whose key comes from one or from a variable with the operator's value of one, and a server with that value in another setting, such as a header, its `url`, or a stdio server's `cwd`. `box` finds the value as written, percent-encoded, or in a base64 word, each also after it fills in a variable of an `env` value, a `command`, or a remote key, and with a `:-default` read as the value, and in no other form ([profiles.md](profiles.md#mcp-servers)). |
-| A detected server's `env` loads code or redirects the box | An `env` name that makes a program load code, or `PATH`, skips the server, and a name the box sets itself is dropped. A relative `HOME` or `TMPDIR` skips the server. A full path is copied, so a home in the workspace is one the agent reads and writes too. Any other `env` value with a path in it skips the server when the path starts with `./`, `../`, or a `~/` that `box` did not fill in, or is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, and so does a path list with a part that is not a full path. A value that opens as options do is no path list, and the report names its variable ([profiles.md](profiles.md#mcp-servers)). |
+| A detected server's `env` loads code or redirects the box | An `env` name that makes a program load code, or `PATH`, skips the server, and a name the box sets itself is dropped. A relative `HOME` or `TMPDIR` skips the server. A full path is copied, so a home in the workspace is one the agent reads and writes too. Any other `env` value with a path in it skips the server when the path starts with `./`, `../`, or a `~/` that `box` did not fill in, or is or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, and so does a path list with a part that is not a full path. A variable that tells `uv` where to get a package or what to run it with skips the server when a part of it is neither a full path nor an `http`, `https`, or `file` URL, and `UV_PYTHON` skips it unless it is a full path or a version in numbers. A value that opens as options do is no path list, and the report names its variable ([profiles.md](profiles.md#mcp-servers)). |
 | A box plants a settings file that picks a later profile's provider | A starter's `[[source]]` place in the current directory, `~/.strands/box`, or a write grant that detection can fill before the answers is not read, and neither is one that detection reaches through a step in one of them, and a value can only pick a starter choice or fill an input that `pattern` or `values` bounds. A pack keeps a settings folder under any other grant read-only with `deny_write` ([detection](detection.md#what-detection-never-reads)). |
 | A host path reads as a template | `box` escapes each tool's real file before it fills in placeholders, so a path that holds `${{` stays literal. |
 

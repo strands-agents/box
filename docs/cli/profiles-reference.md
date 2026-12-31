@@ -269,7 +269,7 @@ written.
 | `storage.<dir>` | A storage directory that `[storage] directories` names. In a tool table, a directory of the tool's [own storage](packs-reference.md#give-a-tool-its-own-storage) comes first. |
 | `inputs.<name>` | The value of an [input](packs-reference.md#inputs). |
 | `root` | The folder that holds the real file of a program, after links. In a tool pack, it is the pack's own tool, the same as `tool.<name>.root`. In an `[agent]` table, it is the program that `[agent] command` runs. Anywhere else, it is an error. See [Root and its steps](packs-reference.md#root-and-its-steps). |
-| `tool.<name>.root` | `root` for the program that `[tool.<name>]` runs, such as `/opt/homebrew/Cellar/git/2.56.0_1/bin`. |
+| `tool.<name>.root` | `root` for the program that `[tool.<name>]` runs, such as `/opt/homebrew/Cellar/git/2.56.0_1/bin`. When your machine lacks the program, or the box can't run it, a value that names the folder stops the run and says why. `box profile create` still saves the profile and lists the reason as a step. |
 | `cache` | In a tool table, the tool's cache at `${{ workspace }}/.cache/<name>`, which the tool creates when needed. When an MCP server uses the tool's pack, it is the server's cache in profile storage. Anywhere else, it is an error. |
 | `macos.developer_dir` | The Apple developer folder that `xcode-select -p` reports, such as `/Library/Developer/CommandLineTools`. Only in a value under `when = "macos"`. If `xcode-select` fails, the tool that names it is skipped. |
 | `macos.toolchain` | The folder in the developer folder that holds `cc`, such as `/Library/Developer/CommandLineTools/usr/bin`. The same rules as `macos.developer_dir`. |
@@ -344,8 +344,10 @@ element) or that starts with a path name, such as `${{ home }}` or a `program` i
 
 `box` refuses a path that goes through a link inside a folder the box can write, because the agent
 could change that link. Those folders are your project, the run's storage, `~/.strands/box`, and
-each folder that a `write` entry names. Name the real path instead. A link above such a folder is
-fine, such as `/tmp` on macOS. An entry whose path does not exist stops the run, so mark an
+each folder that a `write` entry names. For a
+[profile file that you run by its path](cli.md#run-a-profile-file), it also refuses each link in the
+outermost folder below your home that holds the file, such as `~/src`, because the link can have come with
+the file. Name the real path instead. A link above such a folder is fine, such as `/tmp` on macOS. An entry whose path does not exist stops the run, so mark an
 entry that some machines lack `optional = true`.
 [Values](../design/cli/profile-language.md#values) says how `box` writes each value safely into
 the run's files.
@@ -378,7 +380,9 @@ command = [
 ```
 
 The first element of a `command` is the program, and it takes no `when`. Use an input such as
-`${{ inputs.team.program }}` to choose the program. A route's `secret` and `credential` take no `when` either. A
+`${{ inputs.team.program }}` to choose the program. A route's `secret` and `credential` take no `when` either, and
+neither does a pack's whole `[egress]` or `[telemetry]`: a pack puts it on one route or one target. A
+pack also names no route or target `value`, because `box` reads that name beside a `when` as the table's value. A
 placeholder in `when` that gives anything other than `true` or `false` is an error.
 
 `box` applies `when` after the merge, so a table that drops out takes with it what every pack and

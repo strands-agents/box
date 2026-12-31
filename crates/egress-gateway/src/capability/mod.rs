@@ -39,25 +39,35 @@ pub(crate) enum ExchangeResponse {
         redactors: Vec<ResponseRedactor>,
         /// Whether a partial response is refused.
         whole: bool,
+        /// Whether every `Set-Cookie` is removed.
+        strip_set_cookie: bool,
     },
 }
 
 impl ExchangeResponse {
-    fn capture(&mut self, redactor: Option<ResponseRedactor>) {
+    fn capture(&mut self, redactor: Option<ResponseRedactor>, strip_set_cookie: bool) {
         match self {
             Self::Unmatched => {
                 *self = Self::Matched {
                     redactors: redactor.into_iter().collect(),
                     whole: false,
+                    strip_set_cookie,
                 };
             }
-            Self::Matched { redactors, .. } => redactors.extend(redactor),
+            Self::Matched {
+                redactors,
+                strip_set_cookie: strip,
+                ..
+            } => {
+                redactors.extend(redactor);
+                *strip |= strip_set_cookie;
+            }
         }
     }
 
     /// Record that [`controls`](Self::controls) refuses a partial response.
     fn expect_whole(&mut self) {
-        self.capture(None);
+        self.capture(None, false);
         if let Self::Matched { whole, .. } = self {
             *whole = true;
         }
@@ -67,7 +77,7 @@ impl ExchangeResponse {
     /// signature of a re-route.
     pub(crate) fn extend(&mut self, redactors: Vec<ResponseRedactor>) {
         for redactor in redactors {
-            self.capture(Some(redactor));
+            self.capture(Some(redactor), false);
         }
     }
 
@@ -77,7 +87,12 @@ impl ExchangeResponse {
         status: u16,
         headers: &mut HeaderMap,
     ) -> std::result::Result<ResponseControls, ResponseRefusal> {
-        let Self::Matched { redactors, whole } = self else {
+        let Self::Matched {
+            redactors,
+            whole,
+            strip_set_cookie,
+        } = self
+        else {
             return Ok(ResponseControls::default());
         };
         // Names are checked first, against every form: a name is short, so the forms kept for an
@@ -94,6 +109,12 @@ impl ExchangeResponse {
                 "the response to a request on a credential route is partial ({what}); it is \
                  refused rather than delivered in part"
             )));
+        }
+        // The gateway took over this exchange's `Cookie` header, so the workload cannot send a
+        // cookie of its own on it: drop every `Set-Cookie`, before the scrub so two secret-bearing
+        // lines cannot collide.
+        if strip_set_cookie {
+            headers.remove("set-cookie");
         }
         // Some forms are scanned only in an error response, where an upstream echoes the request.
         let redactors: Vec<ResponseRedactor> = redactors
@@ -265,7 +286,7 @@ impl CapabilitySet {
         let mut range_fields_removed = false;
         let mut evaluate = |credential: &'s CredentialCapability, req: &InterceptedRequest| {
             let edits = credential.on_request(req)?;
-            response.capture(edits.redactor);
+            response.capture(edits.redactor, edits.strip_set_cookie);
             if edits.whole_response && whole.is_none() {
                 whole = Some(credential.pattern());
             }
@@ -1276,7 +1297,7 @@ mod tests {
             assert_eq!(req.headers.get("range"), Some("bytes=0-9"));
 
             let mut kept = ExchangeResponse::Unmatched;
-            kept.capture(None);
+            kept.capture(None, false);
 
             for response in [unmatched, kept] {
                 let mut reply = HeaderMap::new();
@@ -1294,7 +1315,7 @@ mod tests {
             let mut response = ExchangeResponse::Unmatched;
             for credential in set.matching(&target.as_destination()) {
                 let edits = credential.on_request(&req).unwrap();
-                response.capture(edits.redactor);
+                response.capture(edits.redactor, edits.strip_set_cookie);
             }
             response
         }

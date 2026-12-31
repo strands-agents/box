@@ -1487,6 +1487,45 @@ fn a_root_step_that_is_not_parent_is_refused() {
 }
 
 #[test]
+fn the_folder_of_a_tool_whose_own_table_does_not_resolve_is_a_step_that_says_why() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    binary(&trees.path("bin/dev"));
+    binary(&trees.path("bin/user"));
+    pack(
+        &host,
+        "dev",
+        "[tool.dev]\nprogram = \"dev\"\n\
+         env.CC = { value = \"${{ macos.toolchain }}\", when = \"macos\" }",
+    );
+    pack(
+        &host,
+        "user",
+        "[tool.user]\nprogram = \"user\"\nenv.DEV = \"${{ tool.dev.root }}\"",
+    );
+    let error = trial(&host, &[&trees.path("bin")])
+        .os("macos")
+        .command_output(
+            &["/usr/bin/xcode-select", "-p"],
+            &text(&trees.folder("Developer")),
+        )
+        .with("dev")
+        .with("user")
+        .tools(Vec::<String>::new())
+        .generate()
+        .expect_err("a folder of a tool that box skips")
+        .to_string();
+    assert!(
+        error.contains("`tool.dev.root` names the folder of dev (dev), and box skips that tool: "),
+        "{error}"
+    );
+    assert!(
+        error.contains("`macos.toolchain`: the developer folder "),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_env_line_with_flags_names_its_interpreter() {
     let host = FakeHost::new();
     let trees = Trees::new();
@@ -1785,7 +1824,7 @@ fn mcp_launcher_path_keeps_the_selected_runtime_before_the_launcher_directory() 
     script_with(&launchers.join("npx"), "#!/usr/bin/env node\n");
     write(
         &host.home().join(".claude.json"),
-        r#"{"mcpServers":{"memory":{"command":"npx"}}}"#,
+        r#"{"mcpServers":{"memory":{"command":"npx","args":["memory"]}}}"#,
     );
     let generated = trial(&host, &[&runtime, &launchers])
         .option("claude.import-mcp", "true")
