@@ -780,7 +780,6 @@ pub(crate) fn copy_files_waiting(
             .map(|(path, reason)| (tilde(home, path), reason.clone()))
             .collect(),
         synced: storage.notices.clone(),
-        ..Copied::default()
     };
     let not_copied = &mut copied.not_copied;
     let syncs = storage.files.iter().any(|file| file.sync) || !storage.turned_off.is_empty();
