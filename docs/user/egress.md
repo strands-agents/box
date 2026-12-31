@@ -569,6 +569,10 @@ percent-encoded forms of these values and the space-separated hex bytes that S3 
 those values, about 1 KB for a session credential, before each chunk reaches the workload. This
 applies to a [backend](#backends) signed with `aws://` too.
 
+The signature is replaced in two written forms: the 64 lower-case hex digits as the gateway wrote
+them, on every status, and the space-separated hex bytes of those digits, in an error response. A
+copy in any other form, such as the digits in upper case, is not replaced.
+
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
