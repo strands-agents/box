@@ -199,11 +199,7 @@ impl<'a> Run<'a> {
         let mut next = || {
             match words.next() {
             // `box` writes `*` for a word with a variable
-            Some("*") => Err(
-                "lets the agent choose what `npx` runs, through a variable; write out that word and \
-                 each one before it, or declare the server in your profile"
-                    .to_string(),
-            ),
+            Some("*") => Err(chosen_by_agent(PROGRAM)),
             Some(word) => Ok(word),
             None => Err(
                 "gives `npx` nothing to run; add the package, such as `tickets@1.2.3`, or after \
@@ -280,11 +276,27 @@ fn unknown_option(option: &str) -> String {
         _ if option.ends_with(REGISTRY) => {
             "takes only with `=` and an address such as `https://npm.example.com`"
         }
-        _ => "doesn't know, so it can't tell what runs",
+        _ => UNKNOWN,
     };
+    refused_option(PROGRAM, option, what)
+}
+
+/// What `box` says of an option that it doesn't know.
+pub(crate) const UNKNOWN: &str = "doesn't know, so it can't tell what runs";
+
+/// The reason for an `option` of the launcher `program`, which `box` can't use because it `what`.
+pub(crate) fn refused_option(program: &str, option: &str, what: &str) -> String {
     format!(
-        "has the npx option {option}, which box {what}; leave it out, or declare the server in your \
-         profile"
+        "has the {program} option {option}, which box {what}; leave it out, or declare the server in \
+         your profile"
+    )
+}
+
+/// The reason for a variable in what the launcher `program` runs, or before it.
+pub(crate) fn chosen_by_agent(program: &str) -> String {
+    format!(
+        "lets the agent choose what `{program}` runs, through a variable; write out that word and each \
+         one before it, or declare the server in your profile"
     )
 }
 

@@ -31,69 +31,117 @@ pub(crate) const EXPANDED_FIELDS: &[&str] = &["command", "args", "env"];
 /// The programs that fetch a server's code when it starts.
 pub(crate) const LAUNCHERS: &[&str] = &["npx", "uvx", "bunx", "pnpx", "docker"];
 
+/// The options of `uvx`, `bunx`, and `pnpx` that `box` knows. A missing one only skips a server that has a
+/// variable, and a wrong switch would let the agent choose the package.
+const LAUNCHER_OPTIONS: [LauncherOptions; 3] = [
+    LauncherOptions {
+        program: "uvx",
+        switches: &[
+            "--compile-bytecode",
+            "--isolated",
+            "--lfs",
+            "--managed-python",
+            "--native-tls",
+            "--no-binary",
+            "--no-build",
+            "--no-build-isolation",
+            "--no-cache",
+            "--no-config",
+            "--no-env-file",
+            "--no-index",
+            "--no-managed-python",
+            "--no-progress",
+            "--no-python-downloads",
+            "--no-sources",
+            "--offline",
+            "--quiet",
+            "--refresh",
+            "--reinstall",
+            "--system-certs",
+            "--upgrade",
+            "--verbose",
+            "-U",
+            "-n",
+            "-q",
+            "-qq",
+            "-v",
+        ],
+        values: &[
+            "--default-index",
+            "--extra-index-url",
+            "--from",
+            "--index",
+            "--index-url",
+            "--python",
+            "--with",
+            "-i",
+            "-p",
+            "-w",
+        ],
+    },
+    LauncherOptions {
+        program: "bunx",
+        switches: &["--bun", "--silent", "--verbose", "--yes", "-y"],
+        values: &["--package", "--registry", "-p"],
+    },
+    LauncherOptions {
+        program: "pnpx",
+        switches: &["--silent", "--yes", "-s", "-y"],
+        values: &["--allow-build", "--package", "--registry"],
+    },
+];
+
+struct LauncherOptions {
+    program: &'static str,
+    /// Those that take no value in any version, so that the word after one can be the package.
+    switches: &'static [&'static str],
+    /// Those that take the next word, when they hold no `=`.
+    values: &'static [&'static str],
+}
+
 /// Why `box` doesn't start the server `table` with `uvx`, `bunx`, or `pnpx`: the agent fills in a
 /// variable, and one in the package, or before it, would let it choose the code that gets the
 /// server's keys. `npx::unclear_package` answers this for `npx`.
 fn package_by_variable(table: &toml::Table) -> Option<String> {
     let (program, words) = table.get("command")?.as_array()?.split_first()?;
     let program = Path::new(program.as_str()?).file_name()?.to_str()?;
-    if !["uvx", "bunx", "pnpx"].contains(&program) {
+    let known = LAUNCHER_OPTIONS.iter().find(|it| it.program == program)?;
+    let words: Vec<&str> = words.iter().filter_map(toml::Value::as_str).collect();
+    // `box` writes `*` for a word with a variable
+    if !words.contains(&"*") {
         return None;
     }
-    let mut may_be_a_value = false;
-    for word in words.iter().filter_map(toml::Value::as_str) {
-        // `box` writes `*` for a word with a variable
-        if word == "*" {
-            return Some(format!(
-                "has a variable that can be part of what `{program}` runs, and the agent fills in its \
-                 value; write out that word and each one before it, or declare the server in your \
-                 profile"
-            ));
+    let chosen = || Some(npx::chosen_by_agent(program));
+    let unknown = |option| Some(npx::refused_option(program, option, npx::UNKNOWN));
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        let (option, has_value) = word
+            .split_once('=')
+            .map_or((word, false), |(option, _)| (option, true));
+        match word {
+            "*" => return chosen(),
+            "--" => return (words.next()? == "*").then(chosen)?,
+            // pnpm takes one after a switch for its value
+            "true" | "false" => return unknown(word),
+            _ if !word.starts_with('-') => return None,
+            _ if known.switches.contains(&option) || is_python_version(word) => {}
+            _ if !known.values.contains(&option) => return unknown(option),
+            _ if has_value => {}
+            _ => match words.next()? {
+                "*" => return chosen(),
+                value if value.starts_with('-') => return unknown(option),
+                _ => {}
+            },
         }
-        let is_option = word.starts_with('-');
-        if !is_option && !may_be_a_value {
-            return None;
-        }
-        may_be_a_value = is_option && !word.contains('=') && !SWITCHES.contains(&word);
     }
     None
 }
 
-/// The options of `uvx`, `bunx`, and `pnpx` that take no value, so that the word after one can be the
-/// package; any other option can take that word.
-const SWITCHES: &[&str] = &[
-    "--",
-    "--bun",
-    "--compile-bytecode",
-    "--isolated",
-    "--lfs",
-    "--managed-python",
-    "--no-binary",
-    "--no-build",
-    "--no-build-isolation",
-    "--no-cache",
-    "--no-config",
-    "--no-env-file",
-    "--no-index",
-    "--no-managed-python",
-    "--no-progress",
-    "--no-python-downloads",
-    "--no-sources",
-    "--offline",
-    "--quiet",
-    "--refresh",
-    "--reinstall",
-    "--silent",
-    "--system-certs",
-    "--upgrade",
-    "--verbose",
-    "--yes",
-    "-U",
-    "-n",
-    "-q",
-    "-v",
-    "-y",
-];
+/// Whether `word` is an option such as `-p3.12`, which holds its value.
+fn is_python_version(word: &str) -> bool {
+    word.strip_prefix("-p")
+        .is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+}
 
 /// The interpreters and package runners that run code their arguments name.
 const RUNTIMES: &[&str] = &[
@@ -8812,41 +8860,61 @@ mod tests {
     /// The agent fills in a variable, so it would choose the code that gets the server's key.
     #[test]
     fn a_launched_server_whose_package_the_agent_can_choose_is_skipped_without_its_key() {
+        const VARIABLE: Option<&str> = Some("lets the agent choose what");
+        const UNKNOWN: Option<&str> = Some("which box doesn't know");
         let mut host = Host::new();
-        for name in ["uvx", "bunx", "pnpx"] {
-            host.launcher(name);
+        for launcher in &LAUNCHER_OPTIONS {
+            host.launcher(launcher.program);
         }
-        for (command, skipped) in [
-            ("uvx ${PACKAGE}", true),
-            ("uvx tickets@${VERSION}", true),
-            ("uvx --from ${PACKAGE} tickets", true),
-            ("uvx --from=${PACKAGE} tickets", true),
-            // the agent's value can be an option, such as `--with=<package>`
-            ("uvx --from tickets ${PROGRAM}", true),
-            ("uvx --python 3.12 ${PACKAGE}", true),
-            ("uvx --index-url ${INDEX} tickets", true),
-            ("bunx -y ${PACKAGE}", true),
-            ("pnpx --package ${PACKAGE} tickets", true),
-            ("uvx tickets ${WORKSPACE}", false),
-            ("uvx --from tickets serve ${WORKSPACE}", false),
-            ("uvx --from=tickets serve ${WORKSPACE}", false),
-            (
-                "uvx --quiet -v --no-progress -U tickets ${WORKSPACE}",
-                false,
-            ),
-            ("bunx --bun tickets ${WORKSPACE}", false),
-            ("pnpx -y -- tickets ${WORKSPACE}", false),
-        ] {
+        let check = |command: &str, expected: Option<&str>| {
             let (program, args) = command.split_once(' ').expect("arguments");
             let args: Vec<&str> = args.split(' ').collect();
             let entry = serde_json::json!({"command": program, "args": args});
             let reason = host.unclear(&entry, "");
-            let expected = skipped.then_some("can be part of what");
             let holds = match (&reason, expected) {
                 (Some(reason), Some(expected)) => reason.contains(expected),
                 (reason, expected) => reason.is_none() && expected.is_none(),
             };
             assert!(holds, "{command}: {reason:?}");
+        };
+        for (command, expected) in [
+            ("uvx ${PACKAGE}", VARIABLE),
+            ("uvx tickets@${VERSION}", VARIABLE),
+            ("uvx --from=${PACKAGE} tickets", VARIABLE),
+            // the agent's value can be an option, such as `--with=<package>`
+            ("uvx --from tickets ${PROGRAM}", VARIABLE),
+            ("pnpx -- ${PACKAGE}", VARIABLE),
+            ("uvx tickets ${WORKSPACE}", None),
+            ("uvx -p3.12 --from=tickets serve ${WORKSPACE}", None),
+            ("pnpx -y -- tickets ${WORKSPACE}", None),
+            // pnpm gives the words after `-c` to a shell, and no later option changes that
+            ("pnpx -c --package=tickets serve ${WORKSPACE}", UNKNOWN),
+            ("pnpx -n tickets ${WORKSPACE}", UNKNOWN),
+            ("pnpx --yes true ${WORKSPACE}", UNKNOWN),
+            ("uvx --from --with tickets ${WORKSPACE}", UNKNOWN),
+            ("uvx --new tickets ${WORKSPACE}", UNKNOWN),
+            ("uvx --new tickets", None),
+        ] {
+            check(command, expected);
+        }
+        for LauncherOptions {
+            program,
+            switches,
+            values,
+        } in LAUNCHER_OPTIONS
+        {
+            for switch in switches {
+                check(&format!("{program} {switch} ${{PACKAGE}}"), VARIABLE);
+                check(&format!("{program} {switch} tickets ${{WORKSPACE}}"), None);
+            }
+            for option in values {
+                check(&format!("{program} {option} ${{VALUE}} tickets"), VARIABLE);
+                check(&format!("{program} {option} x ${{PACKAGE}}"), VARIABLE);
+                check(
+                    &format!("{program} {option} x tickets ${{WORKSPACE}}"),
+                    None,
+                );
+            }
         }
         let entry = serde_json::json!({"command": "uvx", "args": ["${PACKAGE}"]});
         let own = "[t]\ntype = \"stdio\"\ncommand = [\"uvx\", \"tickets\"]";

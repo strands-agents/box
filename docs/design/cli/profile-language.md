@@ -1657,9 +1657,11 @@ characters that each npm reads as they are, because npm 10 reads a path as a URL
 relative path starts at the cache for npm, so `box` doesn't know it.
 
 The same holds for a server that `uvx`, `bunx`, or `pnpx` starts (`mcp::package_by_variable`): a `*`
-skips it unless the package stands before. `box` reads only the options that take no value there, such as
-`--quiet`, and any other option may take the next word. So `uvx --from tickets *` skips the server, because
-the value could be `--with=<package>`, and `uvx --from tickets serve *` starts it.
+skips it unless the package stands before. The three read one letter in different ways: `-n` is a switch for
+`uvx` and takes a value in pnpm 11, and pnpm gives the words after `-c` to a shell. So `LAUNCHER_OPTIONS` has one
+list for each, and an option that is in none skips a server with a variable, whatever comes after it. A
+missing option costs only such a server. So `uvx --from tickets *` skips the server, because the value could
+be `--with=<package>`, and `uvx --from tickets serve *` starts it.
 
 The words after the package, or after the program of `-p`, are the server's, and can have a variable. For
 `npx`, `SCRIPT_SHELL` keeps each of them one word, also when the agent's value holds `{a,b}` or `[x]`,
