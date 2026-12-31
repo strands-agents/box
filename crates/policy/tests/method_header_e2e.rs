@@ -609,7 +609,7 @@ fn a_request_denied_as_written_gets_that_denial_whatever_its_header_names() {
 /// denial recorded, also when its header names a method that policy permits and when a rule
 /// reads the method of recorded requests.
 #[test]
-fn a_request_denied_as_written_is_sent_on_in_log_only_mode_with_its_denial_recorded() {
+fn a_request_denied_as_written_is_sent_on_in_log_only_mode_whatever_its_header_names() {
     for more in ["", READS_RECORDED_METHOD] {
         sent_on_in_log_only_mode(&format!("{GET_ONLY}{more}"));
     }
