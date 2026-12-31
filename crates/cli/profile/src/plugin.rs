@@ -1167,7 +1167,7 @@ pub(crate) fn reference_names(
 /// Each credential reference in `table`, as `(its key path, its key as written, the reference)`:
 /// the `secret` and each `credential.<id>` of each egress route, MCP server, and telemetry target,
 /// and the `auth` of each backend of a route.
-fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
+pub(crate) fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
     let mut found = Vec::new();
     for section in ["egress", "mcp", "telemetry"] {
         let entries = table
