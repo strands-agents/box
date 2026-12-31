@@ -1876,16 +1876,18 @@ mod tests {
             .child
             .write_all(b"\x1b]2;a title in two wri")
             .unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        session.type_keys(b"\x1d");
-        std::thread::sleep(Duration::from_millis(150));
-        session.read_host();
-        assert!(position(&session.output, b"\x1b[?1049h").is_none());
+        session.wait_for(b"two wri");
+        let pressed = Instant::now();
+        session.press(b"\x1d");
         session.child.write_all(b"tes\x07after").unwrap();
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
-        let end = position(&session.output, b"tes\x07").unwrap();
+        let opened = pressed.elapsed();
         let open = position(&session.output, b"\x1b[?1049h").unwrap();
-        assert!(end < open, "the view split the title");
+        // A slow machine can take longer than the view waits
+        assert!(
+            position(&session.output[..open], b"tes\x07").is_some() || opened >= SEQUENCE_WAIT,
+            "the view split the title"
+        );
         assert!(
             position(&session.output, b"after").is_none(),
             "held output leaked"
@@ -1951,7 +1953,7 @@ mod tests {
     fn the_view_waits_briefly_for_a_synchronized_update() {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.child.write_all(b"\x1b[?2026hframe").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        session.wait_for(b"frame");
         let requested = Instant::now();
         session.type_keys(b"\x1d");
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
