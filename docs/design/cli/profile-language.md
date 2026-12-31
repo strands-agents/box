@@ -1639,8 +1639,10 @@ which npm leaves without quotes.
 `box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
 ([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
-An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc` names the registry of its package
+An installed package does not skip the server: npm downloads the package of the same name. As npm does,
+`box` looks in the project and in each folder above it, and the nearest one that knows the name decides
+(`npx::known_in`). So a package at the top of a repository counts for a project below it. `box` also
+skips a server when only an `.npmrc` in the project, or above it up to the home, names the registry of its package
 (`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
 registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
 npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`

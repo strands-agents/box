@@ -126,41 +126,50 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         Err(reason) => return Some(reason),
     };
     let project = project?;
-    let installed = project.join("node_modules");
-    let (name, programs) = own_package(project);
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
             return None;
         };
-        let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
-        // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
-        let linked = real.as_ref().is_some_and(|real| {
-            let mut below = real.strip_prefix(project).unwrap_or(real).iter();
-            !below.any(|part| part == "node_modules")
-        });
-        let local = linked
-            || name.as_deref() == Some(package)
-            || !run.by_option && programs.iter().any(|program| program == package);
-        if local {
-            return Some(format!(
-                "runs {package} with `npx`, and the project has a local package of that name, so npx \
-                 would download another one; write its version, such as `{package}@1.2.3`, to \
-                 download it, or declare the server in your profile"
-            ));
-        }
-        let program = !run.by_option
-            && !package.contains('/')
-            && installed.join(".bin").join(package).exists()
-            && !installed.join(package).join("package.json").exists();
-        program.then(|| {
-            format!(
-                "runs `npx {package}`, and the project has a program of that name but no package \
-                 {package:?}, so npx would download another one; name its package with \
-                 `-p <package>`, or write the version, such as `{package}@1.2.3`"
-            )
-        })
+        // npm looks up to `/`, and the nearest folder that knows the name decides
+        let mut folders = project.ancestors();
+        folders
+            .find_map(|folder| known_in(folder, package, run.by_option))?
+            .err()
     });
     unclear.or_else(|| project_registry(&run, table, home))
+}
+
+/// Whether `folder` knows the npm package `package`, with the reason when npx would download another one of
+/// that name in its place.
+fn known_in(folder: &Path, package: &str, by_option: bool) -> Option<Result<(), String>> {
+    let installed = folder.join("node_modules");
+    let (name, programs) = own_package(folder);
+    let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
+    // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
+    let linked = real.as_ref().is_some_and(|real| {
+        let mut below = real.strip_prefix(folder).unwrap_or(real).iter();
+        !below.any(|part| part == "node_modules")
+    });
+    let local = linked
+        || name.as_deref() == Some(package)
+        || !by_option && programs.iter().any(|program| program == package);
+    if local {
+        return Some(Err(format!(
+            "runs {package} with `npx`, and the project has a local package of that name, so npx would \
+             download another one; write its version, such as `{package}@1.2.3`, to download it, or \
+             declare the server in your profile"
+        )));
+    }
+    let program =
+        !by_option && !package.contains('/') && installed.join(".bin").join(package).exists();
+    if program && !installed.join(package).join("package.json").exists() {
+        return Some(Err(format!(
+            "runs `npx {package}`, and the project has a program of that name but no package \
+             {package:?}, so npx would download another one; name its package with `-p <package>`, or \
+             write the version, such as `{package}@1.2.3`"
+        )));
+    }
+    (program || real.is_some()).then_some(Ok(()))
 }
 
 /// The value that `table` sets for the variable `name`, when it is not empty; npm reads its own
@@ -359,7 +368,14 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
 /// can change, names the registry of its package, so npm would ask the public one for that name.
 fn project_registry(run: &Run<'_>, table: &toml::Table, home: &Path) -> Option<String> {
     let env = |name| variable(table, name);
-    let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
+    // npm reads the one of the repository for a package below its top; the user's own comes on its own
+    let above = Path::new(env(PROJECT)?).ancestors();
+    let above = above.take_while(|folder| *folder != home);
+    let mut project: Vec<_> = above
+        .filter_map(|folder| read_small(&folder.join(NPMRC)).ok())
+        .collect();
+    project.reverse();
+    let project = project.join("\n");
     let user = env("npm_config_userconfig").map_or_else(
         || env("HOME").map_or(home, Path::new).join(NPMRC),
         PathBuf::from,
@@ -533,6 +549,35 @@ mod tests {
         }
         let (code, _) = run(&home.join("outside"), "linked", &["-c", "linked"]);
         assert_eq!(code, Some(0), "npm starts any other script as it is");
+    }
+
+    /// npm reads the `.npmrc` at the top of a repository for a package below it, and Box leaves the one in the
+    /// home to the check of the user's own.
+    #[test]
+    fn an_npmrc_above_the_project_counts_up_to_the_home() {
+        let home = tempfile::tempdir().expect("a home");
+        let home = canonical(home.path()).expect("a real path");
+        let project = home.join("repository/packages/app");
+        std::fs::create_dir_all(&project).expect("a package of a repository");
+        let table = toml::toml! {
+            command = ["npx", "-y", "@acme/server"]
+            env = { KEY = "k" }
+        };
+        let reason = |file: &str| {
+            let file = home.join(file);
+            let line = "@acme:registry=https://npm.example.com/\n";
+            std::fs::write(&file, line).expect("npm's settings");
+            let mut table = table.clone();
+            let path = project.display().to_string();
+            let env = table["env"].as_table_mut().expect("the variables");
+            env.insert(PROJECT.into(), path.into());
+            let reason = unclear_package(&table, &home);
+            std::fs::remove_file(&file).expect("no settings");
+            reason
+        };
+        let named = reason("repository/.npmrc").expect("a reason");
+        assert!(named.contains("sets `@acme:registry`"), "{named}");
+        assert_eq!(reason(".npmrc"), None);
     }
 
     #[test]

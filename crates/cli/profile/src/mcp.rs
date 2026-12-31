@@ -8191,6 +8191,20 @@ mod tests {
         let mut host = Host::new();
         host.npx();
         host.project = crate::profile::ProjectAccess::Write;
+        // a folder above the project, such as the top of its repository
+        let above = host.home().join("node_modules");
+        for made in [".bin", "above-listed", "own", "listed"] {
+            std::fs::create_dir_all(above.join(made)).expect("the packages above");
+        }
+        std::fs::create_dir_all(host.home().join("packages/above")).expect("a package");
+        symlink("../packages/above", above.join("above")).expect("a link");
+        for made in [
+            ".bin/above-tool",
+            ".bin/listed",
+            "above-listed/package.json",
+        ] {
+            std::fs::write(above.join(made), "").expect("a file");
+        }
         let packages = host.workspace().join("node_modules");
         for made in [".bin", "listed"] {
             std::fs::create_dir_all(packages.join(made)).expect("the project's packages");
@@ -8254,6 +8268,11 @@ mod tests {
             (&["-y", "${PACKAGE}"], false, VARIABLE),
             (&["--registry", "${REGISTRY}", "other@1"], false, VARIABLE),
             (&["-y", "@acme/server@1", "${WORKSPACE}"], false, None),
+            (&["-y", "above"], false, LOCAL),
+            (&["-y", "above@1.2.3"], false, None),
+            (&["-y", "above-tool"], false, PROGRAM),
+            (&["-y", "above-listed"], false, None),
+            // the nearest one decides: `own` is installed above, and the program `listed` is alone there
             (&["-y", "own"], false, LOCAL),
             (&["-y", "outside"], false, LOCAL),
             (&["-y", "@acme/server"], false, LOCAL),
