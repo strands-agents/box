@@ -27,7 +27,7 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `HttpPathContext`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
-| Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
+| Errors | `FailureCategory`, `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
@@ -136,6 +136,12 @@ A capability returns either its mutations — empty when it does not apply to th
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
 
+The response leg follows the host and port, not the route's path. Every response from a host and
+port is scanned for each fixed secret and kept token a capability can send there, on any path. Another port of
+the host is not scanned. What that changes for a
+workload, and what is not scanned, is in
+[Responses from a route's host](../../docs/user/egress.md#responses-from-a-routes-host).
+
 The intercepting gateway keeps the scrubber for a rotating token, and for the credentials a
 signed AWS request carried, with the request through response delivery. The separate
 `apply_to_request` and `apply_to_response` calls cannot carry that state.
@@ -169,9 +175,9 @@ A capability governs the requests its `credentials::DestinationPattern` matches.
 This crate adds no matcher of its own. `Target::as_destination()` borrows a `Target` as a
 `credentials::Destination` (`host`, `port`, `path`), with the path the server receives. The
 adapter matches the path that `EffectAttempt::HttpRequest` reports instead, and a
-capability whose pattern does not match returns no mutations on either leg. On
-the response leg the caller passes the request's target to `apply_to_response`,
-because a response has no target of its own.
+capability whose pattern does not match returns no request mutations. On the
+response leg the caller passes the request's target to `apply_to_response`, because
+a response has no target of its own; the scrub follows that target's host and port.
 
 `DestinationPattern::parse` reads `host[:port][/path]`:
 
@@ -291,7 +297,8 @@ when no byte moves in either direction for that long, and each byte starts the w
 
 Responses stream through bounded buffers, including credentialed responses and ordinary HTTP MCP
 results. Credential controls scrub headers before release and body chunks before delivery, including
-matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.
+matches across chunk boundaries. A nonempty encoded response to a credentialed request, or from a
+host and port whose responses are scanned, is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
 its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
 instead of being collected, unless a credential route, a backend, or an MCP server needs the whole
@@ -346,6 +353,11 @@ can still block shutdown.
 | `403` | `ControlDenied` |
 | `502` | `UpstreamConnect`, `Intercept`, `ResponseLimit`, `Io` |
 | `503` | `Config`, `Bind` |
+| its inner error's | `Classified` |
+
+A failure the gateway answers itself carries `x-strands-box-egress: failed` and a body of one
+`FailureCategory` word, never the error's text. `Classified` records the category where the
+failure happened; `ProxyError::category` gives `could-not-complete` for any other variant.
 
 `ProxyError` is `#[non_exhaustive]`. `Result<T>` is the crate alias for
 `std::result::Result<T, ProxyError>`.

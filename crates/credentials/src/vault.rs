@@ -69,9 +69,21 @@ impl BoundSecret {
 }
 
 /// The secret a response to a destination is scanned for.
+#[derive(Clone, Copy)]
 enum Held<'a> {
     Fixed(&'a Secret),
     Rotating(&'a Arc<RotatingToken>),
+}
+
+impl Held<'_> {
+    /// Whether `other` is the same fixed secret, or the same rotating token route.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fixed(one), Self::Fixed(two)) => one.as_str() == two.as_str(),
+            (Self::Rotating(one), Self::Rotating(two)) => Arc::ptr_eq(one, two),
+            _ => false,
+        }
+    }
 }
 
 /// Attach `secret`, with a scrubber for it when the caller keeps one.
@@ -717,21 +729,101 @@ impl Vault {
         }
     }
 
-    /// Scan for the secret bound to this destination, if any, and every token it still redacts.
+    /// Scan for every secret this vault can send to the response's host and port, on any path:
+    /// each fixed secret, and every token a rotating route still redacts.
+    ///
+    /// The scan follows the host and port the response came from, not the binding of its own path.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        match self.response_secret(&res.destination)? {
-            (Held::Fixed(secret), inject) => Redactions::scan(&res, secret, inject),
-            (Held::Rotating(token), inject) => {
-                let forms: Vec<_> = token
-                    .redactable()
-                    .iter()
-                    .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
-                    .collect();
-                // One pass over the original body, as a streamed one gets, so a token that starts
-                // with another is replaced whole in both.
-                Redactions::scan_forms(&res, &forms, crate::legs::scans_tokens_together(inject))
+        let Destination { host, port, .. } = res.destination;
+        let groups = self
+            .host_secrets(host, port)
+            .into_iter()
+            .map(|(held, inject)| match held {
+                Held::Fixed(secret) => (
+                    crate::legs::spellings(inject, secret.as_str()),
+                    crate::legs::scans_forms_together(inject),
+                ),
+                Held::Rotating(token) => {
+                    let forms: Vec<_> = token
+                        .redactable()
+                        .iter()
+                        .flat_map(|secret| crate::legs::spellings(inject, secret.as_str()))
+                        .collect();
+                    // One pass, as a streamed body gets, so a token that starts with another is
+                    // replaced whole in both.
+                    (forms, crate::legs::scans_tokens_together(inject))
+                }
+            });
+        Redactions::scan_all(&res, groups)
+    }
+
+    /// One scrubber per secret [`Self::redact_leaks`] scans a response from `destination`'s host
+    /// and port for, except the one [`Self::response_redactor`] returns for `destination` itself,
+    /// which the request's own attachment already scans for. The scrubber for a rotating token
+    /// covers each token it still redacts and each one read later.
+    pub fn other_route_redactors(&self, destination: Destination<'_>) -> Vec<ResponseRedactor> {
+        let own = self.response_secret(&destination);
+        self.host_secrets(destination.host, destination.port)
+            .into_iter()
+            .filter(|(held, inject)| {
+                !own.as_ref()
+                    .is_some_and(|(own, placed)| own.same(held) && placed == inject)
+            })
+            .map(|(held, inject)| match held {
+                Held::Fixed(secret) => ResponseRedactor::new(secret, inject),
+                Held::Rotating(token) => ResponseRedactor::rotating(token, inject, None),
+            })
+            .collect()
+    }
+
+    /// Whether [`Self::redact_leaks`] scans a response from `host` on `port` for any secret,
+    /// without building a scrubber or reading a token.
+    pub fn scans_host(&self, host: &str, port: u16) -> bool {
+        self.host_bindings(host, port).next().is_some()
+    }
+
+    /// The secret of each binding whose pattern matches `host` and `port`, whatever its path:
+    /// fixed or rotating. A pattern with no port matches ports 443 and 80, as it does for a
+    /// request.
+    fn host_bindings<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> impl Iterator<Item = (Held<'a>, &'a InjectMode)> {
+        let box_owned = self
+            .box_owned
+            .iter()
+            .filter(move |(pattern, _)| pattern.host_matches(host, port))
+            .map(|(_, owner)| (Held::Fixed(&owner.secret), &owner.inject));
+        let opaque = self
+            .opaque
+            .iter()
+            .filter(move |(pattern, _)| pattern.host_matches(host, port))
+            .map(|(_, binding)| {
+                let held = match &binding.secret {
+                    BoundSecret::Fixed(secret) => Held::Fixed(secret),
+                    BoundSecret::Rotating(token) => Held::Rotating(token),
+                };
+                (held, &binding.inject)
+            });
+        box_owned.chain(opaque)
+    }
+
+    /// The secrets this vault scans a response from `host` on `port` for: those of every binding
+    /// whose pattern matches that host and port, whatever its path.
+    ///
+    /// A secret two routes share under one placement is listed once, so it is scanned for once.
+    fn host_secrets<'a>(&'a self, host: &'a str, port: u16) -> Vec<(Held<'a>, &'a InjectMode)> {
+        let mut secrets: Vec<(Held<'a>, &InjectMode)> = Vec::new();
+        for (held, inject) in self.host_bindings(host, port) {
+            if !secrets
+                .iter()
+                .any(|(seen, placed)| seen.same(&held) && *placed == inject)
+            {
+                secrets.push((held, inject));
             }
         }
+        secrets
     }
 
     /// Create a scrubber for the secret bound to `destination`, which for a rotating token covers
@@ -2276,6 +2368,165 @@ mod tests {
             scrubbed(redactor.unwrap(), b"first-token second-token"),
             b"[REDACTED] [REDACTED]"
         );
+    }
+
+    /// A token route on `pattern` that reads the credsd credential `name`.
+    fn credsd_route_on(pattern: &str, name: &str) -> RouteSpec {
+        RouteSpec::opaque(
+            DestinationPattern::parse(pattern).unwrap(),
+            Locator::parse_uri(&format!("credsd://{name}")).unwrap(),
+            header_mode(),
+        )
+    }
+
+    /// Pass `body` through each of `redactors` in turn, as a streamed response is.
+    fn scrubbed_by(redactors: Vec<ResponseRedactor>, body: &str) -> String {
+        let mut body = body.as_bytes().to_vec();
+        for redactor in redactors {
+            body = scrubbed(redactor, &body);
+        }
+        String::from_utf8(body).unwrap()
+    }
+
+    /// The body of `text` after the whole-response scan for a response from `destination`.
+    fn scanned_body(vault: &Vault, destination: Destination<'_>, text: &str) -> String {
+        vault
+            .redact_leaks(Inbound {
+                destination,
+                headers: &[],
+                body: text.as_bytes(),
+            })
+            .and_then(|found| found.body().map(<[u8]>::to_vec))
+            .map_or_else(|| text.to_owned(), |body| String::from_utf8(body).unwrap())
+    }
+
+    /// A fixed secret and a token route of one host are both scanned for on every path of the
+    /// host and port, each route leaves out only its own, and a scrubber built for another path
+    /// follows a token read later and keeps the one it replaced.
+    #[test]
+    fn a_fixed_secret_and_a_kept_token_of_one_host_are_scanned_on_every_path() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let second = token_reply_of(r#""2099-01-01T00:00:00Z""#, "second-token");
+        let first = token_reply_of(r#""1970-01-01T00:01:40Z""#, "first-token");
+        let vault = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("fixed-token"))), "t")
+                .credsd_socket(credsd_answering("host-mixed", [first, second]))
+                .route(opaque_route("first.example.com/a/"))
+                .route(credsd_route_on("first.example.com/b/", "github")),
+        )
+        .unwrap()
+        .into_vault();
+        let text = "fixed-token first-token second-token";
+
+        for port in [443, 80] {
+            assert!(vault.scans_host(host, port), "{port}");
+            assert_eq!(
+                scanned_body(&vault, dest(host, port, "/other"), text),
+                "[REDACTED] [REDACTED] second-token",
+                "{port}"
+            );
+        }
+        assert!(!vault.scans_host(host, 8443));
+        assert_eq!(scanned_body(&vault, dest(host, 8443, "/other"), text), text);
+
+        // Each route's own secret is left to its own scrubber.
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 2);
+        assert_eq!(others("/a/x").len(), 1);
+        assert_eq!(others("/b/x").len(), 1);
+        assert_eq!(
+            scrubbed_by(others("/a/x"), text),
+            "fixed-token [REDACTED] second-token"
+        );
+        assert_eq!(
+            scrubbed_by(others("/b/x"), text),
+            "[REDACTED] first-token second-token"
+        );
+        assert!(
+            vault
+                .other_route_redactors(dest(host, 8443, "/other"))
+                .is_empty()
+        );
+
+        // Built before the read, used after it.
+        let before = others("/other");
+        let token = match &vault
+            .resolve_opaque(&dest(host, 443, "/b/x"))
+            .unwrap()
+            .unwrap()
+            .secret
+        {
+            BoundSecret::Rotating(token) => Arc::clone(token),
+            BoundSecret::Fixed(_) => panic!("an expiring token rotates"),
+        };
+        read_next(&token, &clock, 85, "first-token", "second-token");
+        let all = "[REDACTED] [REDACTED] [REDACTED]";
+        assert_eq!(scrubbed_by(before, text), all);
+        assert_eq!(scrubbed_by(others("/other"), text), all);
+        assert_eq!(scanned_body(&vault, dest(host, 443, "/other"), text), all);
+    }
+
+    /// Two token routes of one host that read different credentials are both scanned for on
+    /// every path, and each route leaves out only its own token.
+    #[test]
+    fn two_token_routes_of_one_host_are_both_scanned_on_every_path() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let expiry = r#""2099-01-01T00:00:00Z""#;
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(
+                    "host-two-tokens",
+                    [
+                        token_reply_of(expiry, "token-one"),
+                        token_reply_of(expiry, "token-two"),
+                    ],
+                ))
+                .route(credsd_route_on("first.example.com/a/", "one"))
+                .route(credsd_route_on("first.example.com/b/", "two")),
+        )
+        .unwrap()
+        .into_vault();
+        let text = "token-one token-two";
+        let all = "[REDACTED] [REDACTED]";
+
+        assert_eq!(scanned_body(&vault, dest(host, 443, "/other"), text), all);
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 2);
+        assert_eq!(scrubbed_by(others("/other"), text), all);
+        assert_eq!(others("/a/x").len(), 1);
+        assert_eq!(scrubbed_by(others("/a/x"), text), "token-one [REDACTED]");
+        assert_eq!(others("/b/x").len(), 1);
+        assert_eq!(scrubbed_by(others("/b/x"), text), "[REDACTED] token-two");
+    }
+
+    /// One credsd credential on two routes of one host is scanned for once on another path, and
+    /// not again on either route.
+    #[test]
+    fn a_token_two_routes_of_one_host_share_is_scanned_for_once() {
+        let _clock = crate::rotating::tests::ManualClock::install();
+        let host = "first.example.com";
+        let expiry = r#""2099-01-01T00:00:00Z""#;
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(credsd_answering(
+                    "host-shared-token",
+                    [
+                        token_reply_of(expiry, "token-one"),
+                        token_reply_of(expiry, "token-one"),
+                    ],
+                ))
+                .route(credsd_route_on("first.example.com/a/", "github"))
+                .route(credsd_route_on("first.example.com/b/", "github")),
+        )
+        .unwrap()
+        .into_vault();
+        let others = |path: &'static str| vault.other_route_redactors(dest(host, 443, path));
+        assert_eq!(others("/other").len(), 1);
+        assert_eq!(scrubbed_by(others("/other"), "x token-one"), "x [REDACTED]");
+        assert!(others("/a/x").is_empty());
+        assert!(others("/b/x").is_empty());
     }
 
     /// A bearer token route whose daemon answers each of `tokens` in turn, as `(expiry, token)`.

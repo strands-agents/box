@@ -580,7 +580,8 @@ impl Boundary {
             // outbound to any IP host and the system resolver; the Linux namespace backend joins the host network namespace
             // (no private netns for this leaf), so the server reaches whatever the host can — the
             // public internet, the VPC, and the host's own services. The PID, user, and IPC axes are
-            // unchanged, and the filesystem view gains only the host's resolver files.
+            // unchanged, the filesystem view gains only the host's resolver files, and the syscall
+            // filter gains only `sendmmsg`.
             EgressMode::Native => Network::AllowAll,
             EgressMode::Closed => Network::Blocked,
             EgressMode::Gateway => Network::Localhost {

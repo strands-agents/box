@@ -77,6 +77,11 @@ jobs:
     needs: [authorization-check]
     outputs:
       risk-head: ${{ steps.risk-target.outputs.head }}
+      issue_id: ${{ steps.parse.outputs.issue_id }}
+      mode: ${{ steps.parse.outputs.mode }}
+      branch_name: ${{ steps.parse.outputs.branch_name }}
+      head_repo: ${{ steps.parse.outputs.head_repo }}
+      head_sha: ${{ steps.parse.outputs.head_sha }}
     environment:
       name: ${{ needs.authorization-check.outputs.approval-env }}
       deployment: false
@@ -248,6 +253,12 @@ jobs:
     steps:
       - name: Execute write operations
         uses: strands-agents/devtools/strands-command/actions/strands-finalize@main
+        with:
+          issue_id: ${{ needs.setup-and-process.outputs.issue_id }}
+          mode: ${{ needs.setup-and-process.outputs.mode }}
+          branch_name: ${{ needs.setup-and-process.outputs.branch_name }}
+          head_repo: ${{ needs.setup-and-process.outputs.head_repo }}
+          head_sha: ${{ needs.setup-and-process.outputs.head_sha }}
 
   publish-risk:
     needs: [setup-and-process, execute-readonly-agent, finalize]
