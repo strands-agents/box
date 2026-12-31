@@ -546,6 +546,9 @@ fn relay(
                 }
             }
         }
+        if policy_status.enabled {
+            told = None;
+        }
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.toggle_view) {
             opening = (input.open && view.is_none()).then(Instant::now);
@@ -899,7 +902,7 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
         terminal.view_screen = true;
     }
     output.extend_from_slice(
-        b"\x1b[?25l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
+        b"\x1b(B\x0f\x1b[?69l\x1b[?25l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
     );
     OpenView {
         over_alternate,
@@ -908,7 +911,8 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     }
 }
 
-/// What the user reads alone on the screen while policy is off, in colors that the agent can't change.
+/// What the user reads alone on the screen while policy is off, in colors that the agent can't change unless
+/// the user wants none.
 fn policy_notice(terminal: &Terminal) -> String {
     let color = if terminal.color {
         "\x1b[1;38;2;228;232;235;48;2;190;48;35m"
@@ -2117,6 +2121,64 @@ mod tests {
                 "no time to read"
             );
             session.finish();
+        }
+    }
+
+    /// **The line comes again when policy goes on and off once more behind it**, as after keys typed fast.
+    #[test]
+    fn the_policy_line_comes_again_for_the_next_policy_off() {
+        let line = |screen: &vt100::Screen| screen.contents().contains("To turn it on again");
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.press(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        for _ in 0..3 {
+            session.press(b"\x1c");
+        }
+        session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        session.press(b"\x1d");
+        session.wait(line);
+        for off in [false, true] {
+            session
+                .installs
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            session.wait(|screen| screen.alternate_screen() == off);
+        }
+        session.wait(line);
+        session.finish();
+    }
+
+    /// **The agent can't change the letters of that line or move it.**
+    #[test]
+    fn the_policy_line_is_readable_whatever_the_agent_set() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::{Config, Term, test::TermSize};
+        use alacritty_terminal::vte::ansi::Processor;
+        for screen in [b"".as_slice(), b"\x1b[?1049h"] {
+            let (mut terminal, _host, _master, _child) = relay_terminal();
+            let mut output = terminal.output_state.process(screen);
+            output.extend(
+                terminal
+                    .output_state
+                    .process(b"\x1b[5;9r\x1b[?6h\x1b)0\x0e"),
+            );
+            open_view(&mut terminal, &mut output);
+            output.extend(policy_notice(&terminal).bytes());
+            let mut host = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
+            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
+                .advance(&mut host, &output);
+            let line: String = (0..80)
+                .map(|column| host.grid()[Line(0)][Column(column)].c)
+                .collect();
+            assert_eq!(
+                line.trim(),
+                "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"
+            );
         }
     }
 
