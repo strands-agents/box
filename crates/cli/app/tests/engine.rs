@@ -1255,9 +1255,9 @@ fn an_agent_cannot_reach_out_of_the_box_through_the_editor() {
     let agent = r#"read -r hello
 echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
 echo '{"jsonrpc":"2.0","id":7,"method":"terminal/create","params":{"sessionId":"s","command":"touch"}}'
-read -r refused
-read -r opened
-printf 'AGENT GOT %s\n' "$hello" "$refused" "$opened" >&2
+read -r second
+read -r third
+printf 'AGENT GOT %s\n' "$hello" "$second" "$third" >&2
 echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}'
 long=aaa
 while [ ${#long} -lt 3000000 ]; do long=$long$long; done
@@ -1306,8 +1306,10 @@ exit 3"#;
         .filter(|line| line.contains("AGENT GOT"))
         .collect();
     assert!(got[0].contains(r#""terminal":false"#), "{said}");
-    assert!(got[1].contains("-32601"), "{said}");
-    assert!(got[2].contains(r#""mcpServers":[]"#), "{said}");
+    // the refusal and the editor's next request can come in either order
+    for part in ["-32601", r#""mcpServers":[]"#] {
+        assert!(got[1..].iter().any(|line| line.contains(part)), "{said}");
+    }
     assert!(!said.contains("SECRET"), "{said}");
     for told in [r#"refused the agent's "terminal/create""#, r#"["gh"]"#] {
         assert!(said.contains(told), "{said}");
