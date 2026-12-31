@@ -84,7 +84,11 @@ An [enrichment plugin](plugins.md#label-each-host-with-a-plugin) runs a helper p
 machine, outside the box. Install that program in `~/.strands/box/helpers/<entry>/`, named for the
 entry its rules read, such as `helpers/threat/`, with everything it runs on: its environment, model,
 data, and settings. Then point the plugin's program input there. `box` stops the run when the
-program is anywhere else. The plugin's `plugin.toml` stays in `plugins/` or in a collection.
+program is anywhere else. The program's `#!` interpreter, and a file its command names, can be a
+link in `helpers/` that leads out of it, as the interpreter of a Python virtual environment leads to
+the Python it was made from; `box` then checks where the link leads, and each link on the way, as
+it checks a file outside `~/.strands/box`. The plugin's `plugin.toml` stays in `plugins/` or in a
+collection.
 
 While a profile lists an enrichment plugin, no box reaches `helpers/`, and `box` refuses a grant
 into it or a `read`, `write`, `exec`, or `list` folder that holds it, such as all of `~/.strands/box`. The

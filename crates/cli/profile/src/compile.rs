@@ -1819,10 +1819,14 @@ fn refuse_outside_program(
         }))
         .filter(|(_, file, _)| file.is_absolute());
     for (what, file, reference) in files {
-        if let Some(root) = writable_root(&file, profile, run) {
+        if let Some((step, root)) = writable_root(&file, profile, run) {
+            let through = match step == file {
+                true => String::new(),
+                false => format!(" leads through {}, which", step.display()),
+            };
             return Err(refused(format!(
-                "{what} {}{} lies in {root}, which a box can write; {noun} runs outside every \
-                 sandbox",
+                "{what} {}{}{through} lies in {root}, which a box can write; {noun} runs outside \
+                 every sandbox",
                 file.display(),
                 crate::error::completed(reference)
             )));
@@ -1842,10 +1846,15 @@ fn refuse_outside_program(
     Ok(())
 }
 
-/// The place that a box can write on any run that `path`, as written or real, lies in: the
-/// workspace, the run's storage, or a box home outside its [`crate::host::HELPERS`].
-fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'static str> {
-    [
+/// The path that decides it, and the place that a box can write on any run that it lies in: the
+/// workspace, the run's storage, or a box home. A path inside the run's [`crate::host::HELPERS`],
+/// which no box writes, is decided by [`crate::host::judged_paths`].
+fn writable_root(
+    path: &Path,
+    profile: &Resolved,
+    run: &Run<'_>,
+) -> Option<(PathBuf, &'static str)> {
+    let roots: Vec<(&Path, &'static str)> = [
         (run.workspace, "the workspace"),
         (profile.storage.root.as_path(), "the run's storage"),
     ]
@@ -1856,11 +1865,28 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
             .map(|box_home| (box_home.as_path(), "the box home")),
     )
     .filter(|(root, _)| !root.as_os_str().is_empty())
-    .find(|(root, what)| {
-        crate::lang::lies_under(path, root)
-            && !(*what == "the box home" && crate::host::in_helpers(path, root))
-    })
-    .map(|(_, what)| what)
+    .collect();
+    let helpers: Vec<PathBuf> = run
+        .box_homes
+        .first()
+        .map(|box_home| {
+            [
+                box_home.join(crate::host::HELPERS),
+                crate::host::resolved(box_home).join(crate::host::HELPERS),
+            ]
+        })
+        .into_iter()
+        .flatten()
+        .chain(helper_root(run))
+        .collect();
+    crate::host::judged_paths(path, &helpers)
+        .into_iter()
+        .find_map(|step| {
+            roots
+                .iter()
+                .find(|(root, _)| crate::lang::lies_under(&step, root))
+                .map(|(_, what)| (step.clone(), *what))
+        })
 }
 
 /// The permits that `access` gives on the project folder, and the forbids on changes to its

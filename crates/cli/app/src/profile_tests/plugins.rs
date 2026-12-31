@@ -1063,6 +1063,94 @@ fn an_enrichment_helper_in_a_place_that_a_box_can_write_is_refused() {
     );
 }
 
+/// A link in `helpers/` that leads out of it, as a virtual environment's interpreter leads to the
+/// Python it was made from, is judged where it leads: to a file no box writes it compiles, and
+/// through a link in the box home outside `helpers/` it is refused, naming that link.
+#[test]
+fn a_link_out_of_the_helpers_folder_is_judged_where_it_leads() {
+    let (scene, mut host) = plugins_scene();
+    plugin(
+        &scene,
+        "blocklist",
+        "[plugin]\nname = \"@box/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    let base = scene.root.join("base/bin/python3");
+    binary(&base);
+    let venv = scene.home().join(".strands/box/helpers/dns/venv/bin");
+    std::fs::create_dir_all(&venv).expect("the environment");
+    let python = venv.join("python3");
+    std::os::unix::fs::symlink(&base, &python).expect("a link to the base interpreter");
+    let script = venv.join("blocklist");
+    crate::fixtures::write(&script, &format!("#!{}\nexit 0\n", python.display()));
+    crate::fixtures::executable(&script);
+    let text = format!(
+        "plugins = [\"@box/blocklist\"]\n[project]\naccess = \"none\"\n\
+         [agent]\ncommand = [\"/usr/bin/true\"]\n[options]\nblocklist.path = {:?}\n",
+        script.display().to_string()
+    );
+    scene
+        .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+        .expect("an interpreter that links to a file no box writes");
+    let relay = scene.home().join(".strands/box/relay/python3");
+    std::fs::create_dir_all(relay.parent().expect("a folder")).expect("a folder in the box home");
+    std::os::unix::fs::symlink(&base, &relay).expect("a link in the box home");
+    std::fs::remove_file(&python).expect("the first link");
+    std::os::unix::fs::symlink(&relay, &python).expect("a link through the box home");
+    assert_eq!(
+        refused(&scene, &text, &mut host),
+        format!(
+            "its interpreter {} leads through {}, which lies in the box home, which a box can \
+             write; an enrichment helper runs outside every sandbox",
+            python.display(),
+            std::fs::canonicalize(relay.parent().expect("a folder"))
+                .expect("the real folder")
+                .join("python3")
+                .display()
+        )
+    );
+    // A link in the box home that leads back into `helpers/` is judged as well.
+    let inside = venv.join("python3.real");
+    binary(&inside);
+    std::fs::remove_file(&relay).expect("the relay");
+    std::os::unix::fs::symlink(&inside, &relay).expect("a relay back into the helpers folder");
+    assert!(
+        refused(&scene, &text, &mut host).contains("leads through"),
+        "a link out and back in is refused"
+    );
+}
+
+/// A secret source's program written in `helpers/` of the box home, where that folder is a link,
+/// is refused for the link: the folder that no box writes is the box home's own.
+#[test]
+fn a_source_program_through_a_linked_helpers_folder_is_refused() {
+    let (scene, mut host) = plugins_scene();
+    let elsewhere = scene.root.join("elsewhere");
+    binary(&elsewhere.join("vault"));
+    let box_home = scene.home().join(".strands/box");
+    std::fs::create_dir_all(&box_home).expect("the box home");
+    std::os::unix::fs::symlink(&elsewhere, box_home.join("helpers")).expect("a link");
+    let program = box_home.join("helpers/vault");
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [secret-source.vault]\ncommand = [{:?}, \"read\", \"{{ref}}\"]\n",
+        program.display()
+    );
+    let reason = refused(&scene, &text, &mut host);
+    let link = std::fs::canonicalize(&box_home)
+        .expect("the real box home")
+        .join("helpers");
+    assert!(
+        reason.contains(&format!(
+            "leads through {}, which lies in the box home",
+            link.display()
+        )),
+        "the refusal names the linked helpers folder: {reason}"
+    );
+}
+
 /// A `helpers/` that is a link to another folder is refused, even for a program named at the
 /// link's target, because the folder Box keeps from every box is the box home's own.
 #[test]

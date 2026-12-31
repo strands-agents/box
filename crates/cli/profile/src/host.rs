@@ -265,6 +265,26 @@ pub(crate) fn in_helpers(path: &Path, box_home: &Path) -> bool {
         && within(&resolved(path), &real_helpers)
 }
 
+/// The paths that decide whether a box could change the file `path` leads to: `path` itself, or,
+/// when it is written inside one spelling of `helpers`, the folder that no box writes, each link it
+/// follows outside that folder and the file it reaches. The folder itself is outside it.
+pub(crate) fn judged_paths(path: &Path, helpers: &[PathBuf]) -> Vec<PathBuf> {
+    let inside = |path: &Path| {
+        helpers
+            .iter()
+            .any(|folder| path != folder && within(path, folder))
+    };
+    if !inside(path) {
+        return vec![path.to_path_buf()];
+    }
+    crate::lang::links(path)
+        .into_iter()
+        .map(|(link, _)| link)
+        .chain([resolved(path)])
+        .filter(|step| !inside(step))
+        .collect()
+}
+
 /// Check `BOX_HOME` before a command reads it.
 pub fn check_box_home() -> Result<(), Error> {
     box_home(std::env::var_os(BOX_HOME_VARIABLE), Path::new("")).map(|_| ())

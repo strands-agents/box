@@ -173,6 +173,9 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   because the program runs outside every sandbox (`Error::SourceProgramUnderWrite`). Each of them
   that lies in the workspace, the run's storage, or a box home outside its `helpers/`
   (`host::in_helpers`), as written or real, stops the compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
+  A path written inside the run's `helpers/` that links out of it, such as a virtual environment's
+  interpreter, is judged by each link it follows outside that folder, the `helpers` entry itself
+  included, and the file it reaches (`host::judged_paths`), since no box writes inside the folder.
   An element under `~` is read under the home for this check too, and so is a path that a
   reference completes.
   `mcp::check_links` then refuses each of them that reaches its file through a
