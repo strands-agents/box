@@ -1657,14 +1657,13 @@ before the run, and so that npm doesn't start an install script of that package.
 characters that each npm reads as they are, because npm 10 reads a path as a URL, where `%2e%2e` is `..`. A
 relative path starts at the cache for npm, so `box` doesn't know it.
 
-The same holds for a server that `uvx`, `bunx`, or `pnpx` starts (`mcp::package_by_variable`): a `*`
-skips it unless the package stands before. The three read one option in different ways: `-p` takes a
-Python version in `uvx` and a package in `bunx`, and pnpm knows it as `--parseable`, with no value. `bunx` also
-reads options after `--`, and pnpm gives the words after `-c` to a shell. So `LAUNCHER_OPTIONS` has one list for
+The same holds for a server that `uvx`, `bunx`, or `pnpx` starts (`mcp::package_by_variable`): a `*` skips it
+unless the package stands before. The three read one option in different ways: `-p` takes a Python version in
+`uvx` and a package in `bunx`, and pnpm knows it as `--parseable`, with no value. `bunx` ignores `--` and
+reads options after it, and pnpm gives the words after `-c` to a shell. So `LAUNCHER_OPTIONS` has one list for
 each, and an option that is in none skips a server with a variable, whatever comes after it. A missing option
-costs only such a server. With `pnpx`, a value needs a `=`: pnpm 10 looks for the program before it knows
-`--package`, takes the value for it, and then reads options in the server's words. So `uvx --from tickets *`
-skips the server, because the value could be `--with=<package>`, and `uvx --from tickets serve *` starts it.
+costs only such a server. So `uvx --from tickets *` skips the server, because the value could be
+`--with=<package>`, and `uvx --from tickets serve *` starts it.
 
 The words after the package, or after the program of `-p`, are the server's, and can have a variable. For
 `npx`, `SCRIPT_SHELL` keeps each of them one word, also when the agent's value holds `{a,b}` or `[x]`,

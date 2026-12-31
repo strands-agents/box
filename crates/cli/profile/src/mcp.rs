@@ -36,28 +36,31 @@ pub(crate) const LAUNCHERS: &[&str] = &["npx", "uvx", "bunx", "pnpx", "docker"];
 const LAUNCHER_OPTIONS: [LauncherOptions; 3] = [
     LauncherOptions {
         program: "uvx",
-        switches: "--compile-bytecode --isolated --lfs --managed-python --native-tls --no-binary --no-build \
-                   --no-build-isolation --no-cache --no-config --no-env-file --no-index --no-managed-python \
-                   --no-progress --no-python-downloads --no-sources --offline --quiet --refresh --reinstall \
-                   --system-certs --upgrade --verbose -U -n -q -qq -v",
-        values: "--allow-insecure-host --build-constraints --cache-dir --color --config-file \
-                 --config-setting --config-settings-package --constraints --default-index --directory \
-                 --env-file --exclude-newer --exclude-newer-package --extra-index-url --find-links \
-                 --fork-strategy --from --index --index-strategy --index-url --keyring-provider --link-mode \
-                 --no-binary-package --no-build-isolation-package --no-build-package --no-sources-package \
-                 --overrides --prerelease --prerelease-package --project --python --python-platform \
-                 --refresh-package --reinstall-package --resolution --torch-backend --upgrade-group \
-                 --upgrade-package --with --with-editable --with-requirements -C -P -b -c -f -i -p -w",
+        switches: "--compile-bytecode --isolated --lfs --managed-python --native-tls --no-binary \
+                   --no-build --no-build-isolation --no-cache --no-config --no-env-file \
+                   --no-index --no-managed-python --no-progress --no-python-downloads \
+                   --no-sources --offline --quiet --refresh --reinstall --system-certs --upgrade \
+                   --verbose -U -n -q -qq -v -vv",
+        values: "--allow-insecure-host --build-constraint --build-constraints --cache-dir \
+                 --color --config-file --config-setting --config-settings-package --constraint \
+                 --constraints --default-index --directory --env-file --exclude-newer \
+                 --exclude-newer-package --extra-index-url --find-links --fork-strategy --from \
+                 --index --index-strategy --index-url --keyring-provider --link-mode \
+                 --no-binary-package --no-build-isolation-package --no-build-package \
+                 --no-sources-package --override --overrides --prerelease --prerelease-package \
+                 --project --python --python-platform --refresh-package --reinstall-package \
+                 --resolution --torch-backend --upgrade-group --upgrade-package --with \
+                 --with-editable --with-requirements -C -P -b -c -f -i -p -w",
     },
     LauncherOptions {
         program: "bunx",
-        switches: "--bun --silent --verbose --yes -y",
+        switches: "--bun --silent --verbose --yes -b -y",
         values: "--package --registry -p",
     },
     LauncherOptions {
         program: "pnpx",
         switches: "--silent --yes -s -y",
-        values: "--allow-build --package --registry",
+        values: "--allow-build --package --registry --reporter",
     },
 ];
 
@@ -92,20 +95,15 @@ fn package_by_variable(table: &toml::Table) -> Option<String> {
             .map_or((word, false), |(option, _)| (option, true));
         match word {
             "*" => return chosen(),
-            // `bunx` reads options after it too
-            "--" => match words.next()? {
-                "*" => return chosen(),
-                next if next.starts_with('-') => return unknown(next),
-                _ => return None,
-            },
+            // `bunx` ignores it, and the others read no option after it
+            "--" if program == "bunx" => {}
+            "--" => return (words.next()? == "*").then(chosen)?,
             // pnpm takes one after a switch for its value
             "true" | "false" => return unknown(word),
             _ if !word.starts_with('-') => return None,
             _ if holds(known.switches, option) || is_python_version(word) => {}
             _ if !holds(known.values, option) => return unknown(option),
             _ if has_value => {}
-            // pnpm 10 takes the value for the package, and then reads options in the server's own words
-            _ if program == "pnpx" => return unknown(option),
             _ => match words.next()? {
                 "*" => return chosen(),
                 value if value.starts_with('-') => return unknown(option),
@@ -8848,7 +8846,8 @@ mod tests {
         let check = |command: &str, expected: Option<&str>| {
             let (program, args) = command.split_once(' ').expect("arguments");
             let args: Vec<&str> = args.split(' ').collect();
-            let entry = serde_json::json!({"command": program, "args": args});
+            let env = serde_json::json!({"KEY": "k"});
+            let entry = serde_json::json!({"command": program, "args": args, "env": env});
             let reason = host.unclear(&entry, "");
             let holds = match (&reason, expected) {
                 (Some(reason), Some(expected)) => reason.contains(expected),
@@ -8882,10 +8881,11 @@ mod tests {
             ("bunx --bun -p tickets serve ${WORKSPACE}", None),
             ("pnpx -y -- tickets ${WORKSPACE}", None),
             ("pnpx --package=tickets serve ${WORKSPACE}", None),
-            ("bunx -- -p ${PACKAGE} serve", UNKNOWN),
+            ("pnpx --package tickets serve ${WORKSPACE}", None),
+            ("bunx -- -p ${PACKAGE} serve", VARIABLE),
+            ("bunx -- -p tickets serve ${WORKSPACE}", None),
             // pnpm gives the words after `-c` to a shell, and no later option changes that
             ("pnpx -c --package=tickets serve ${WORKSPACE}", UNKNOWN),
-            ("pnpx --package tickets serve ${WORKSPACE}", UNKNOWN),
             ("pnpx -p tickets ${WORKSPACE}", UNKNOWN),
             ("pnpx --yes true ${WORKSPACE}", UNKNOWN),
             ("uvx --from --with tickets ${WORKSPACE}", UNKNOWN),
