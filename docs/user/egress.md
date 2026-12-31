@@ -168,6 +168,34 @@ header. A new credential can still reach the agent on a route that puts its cred
 in a response body, in a `Location` URL, or in another header. The gateway does not carry forward a
 session that the server rotates. The route keeps sending the value from `secret.ref`.
 
+### A credential that a response writes another way
+
+The gateway finds a credential in a response by comparing bytes. It looks for the credential as
+stored, and for the other forms that this page lists for the route: the base64 value and the
+password alone with `basic_auth`, the encoded spellings with `query_param`, and the error forms of
+a signed route under [Credential sources](#credential-sources). It does not read JSON, HTML, or
+any other format. So with every placement, a response that holds the credential in a format's own
+notation is delivered as the server sent it, and a program that reads that format gets the
+credential.
+
+For a route whose credential is `fake-key/ab+c1`:
+
+| The response holds | A server writes this when it | The gateway |
+|---|---|---|
+| `fake-key/ab+c1` | copies the credential as it received it | Replaces it with `[REDACTED]`. |
+| `fake-key\/ab+c1` | writes JSON with `/` as `\/` | Delivers it. |
+| `fake-key/ab\u002Bc1` | writes JSON with some characters as `\u` sequences, in either letter case | Delivers it. |
+| `fake-key&#x2F;ab+c1` | writes HTML or XML with character references | Delivers it. |
+
+Every JSON string also holds `"` as `\"` and `\` as `\\`, and some JSON encoders write each
+character outside ASCII as a `\u` sequence. The gateway does not match those forms either.
+
+Where the service lets you choose the credential, use one made only of ASCII letters, digits, `-`,
+and `_`. The JSON encoders in common use write those characters as they are, so a JSON response
+holds such a credential as stored, and the gateway replaces it. For a credential that holds other
+characters, such as a base64 value with `/` or `+`, check that the server does not send it back in
+a response before you put it on a route.
+
 ### A credential in a response header name
 
 The gateway replaces a credential in a response's header values and body. A header name can't hold

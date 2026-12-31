@@ -106,6 +106,10 @@ Box does not provide the following protections:
 - Ingress does not authenticate callers. See [who can reach the agent](ingress.md#who-can-reach-the-agent).
 - Box has no credential reference for one AWS source alone. See
   [hold an `aws://` route to one AWS source](../user/egress.md#hold-an-aws-route-to-one-aws-source).
+- The gateway replaces a route's credential in a response only in the forms the user guide lists.
+  A response that holds the credential in another notation, such as a JSON string that writes `/`
+  as `\/` or a character as a `\u` sequence, is delivered as the server sent it. See
+  [a credential that a response writes another way](../user/egress.md#a-credential-that-a-response-writes-another-way).
 - Box decides the requests it forwards to a remote MCP server. It can't contain the server or
   control what it does with an allowed request.
 - Strands Shell, Monty, the gateway, and Dogwood run outside every sandbox. Their defects have
