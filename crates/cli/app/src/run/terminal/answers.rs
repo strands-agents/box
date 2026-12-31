@@ -20,11 +20,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// Read the input up to the answer to a question of `box`, which the terminal sends after each answer
 /// that it owes the agent, and leave what the user types after that to the shell.
 pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
-    let wait = if terminal.output_state.answered {
-        SLOW_WAIT
-    } else {
-        WAIT
-    };
+    let wait = if terminal.answered { SLOW_WAIT } else { WAIT };
     let last = Instant::now() + LONGEST_WAIT;
     let mut deadline = Instant::now() + wait;
     let (question, answer) = question(terminal.size.ws_row, terminal.size.ws_col)?;
@@ -39,7 +35,7 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
             .unwrap_or(0);
         let left = deadline.saturating_duration_since(Instant::now());
         if here == answer.len() || left.is_zero() {
-            terminal.output_state.answered |= here == answer.len();
+            terminal.answered |= here == answer.len();
             return Ok(());
         }
         let mut ready = libc::pollfd {
@@ -81,4 +77,16 @@ fn question(rows: u16, columns: u16) -> io::Result<(String, String)> {
     }
     question += "\x1b8";
     Ok((question, answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **The agent can't ask the last question itself**, because it is another one each time.
+    #[test]
+    fn each_question_is_new() {
+        let [first, second] = [(); 2].map(|()| question(24, 80).unwrap());
+        assert_ne!(first.1, second.1);
+    }
 }

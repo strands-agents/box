@@ -770,9 +770,6 @@ fn relay(
                 revents: 0,
             },
         ];
-        terminal
-            .output_state
-            .wait_for_answer(output.is_empty() && view.is_none(), fds[1].fd != -1);
         if unsafe { libc::poll(fds.as_mut_ptr(), 4, 30) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -852,7 +849,6 @@ fn relay(
         }
         input.available = worker.is_some() && visible;
         input.agent_mouse = terminal.output_state.sgr_mouse();
-        input.expects_answer = terminal.output_state.owes(answers::SLOW_WAIT);
         let start = input.between_units();
         if fds[1].revents != 0 {
             match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
@@ -867,7 +863,7 @@ fn relay(
                 Err(e) => return Err(e.into()),
             }
         }
-        terminal.output_state.answered |= input.answered;
+        terminal.answered |= input.answered;
         input.flush_escape(&mut forwarded_input);
         if pending_input.push(&forwarded_input, start) {
             diagnostics.message(
@@ -893,8 +889,6 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     let over_alternate = terminal.output_state.alternate().is_some();
     let synchronized = terminal.output_state.synchronized();
     terminal.output_state.cut(output);
-    // A question that waits in `output` reaches the host before the view does
-    terminal.output_state.wait_for_answer(true, true);
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
@@ -1112,6 +1106,8 @@ struct Terminal {
     view_key: crate::key_bindings::Key,
     active: bool,
     color: bool,
+    /// Whether the terminal has answered in this run.
+    answered: bool,
     output_state: native::OutputState,
 }
 
@@ -1126,6 +1122,7 @@ impl Terminal {
             view_screen: false,
             view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             output_state: native::OutputState::default(),
             color: std::env::var("TERM").is_ok_and(|term| term != "dumb")
                 && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
@@ -1142,10 +1139,8 @@ impl Terminal {
 
     /// Give the terminal back to the shell, without the answers that it still owes the agent.
     fn hand_back(&mut self) -> io::Result<()> {
-        if self.output_state.take_owed() {
-            // A terminal that does not answer keeps nobody waiting
-            let _ = answers::read_owed(self);
-        }
+        // A terminal that does not answer keeps nobody waiting for long
+        let _ = answers::read_owed(self);
         termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original)?;
         self.active = false;
         Ok(())
@@ -1172,9 +1167,9 @@ fn restore_screen(output: &mut impl Write, alternate: Option<u16>) -> io::Result
     }
     write!(
         output,
-        "\x1b[!p\x1b7\x1b[?6l\x1b[r\x1b8\
+        "\x1b[!p\x1b7\x1b[?6l\x1b[?69l\x1b[r\x1b8\
              \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
-             \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[=0u\
+             \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l\x1b[=0u\x1b[>4m\
              \x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b(B\x1b[0m\x1b[0 q\x1b[?25h"
     )
 }
@@ -1446,6 +1441,7 @@ mod tests {
                 view_screen: false,
                 view_key: crate::key_bindings::KeyBindings::default().activity_view,
                 active: false,
+                answered: false,
                 color: false,
                 output_state: native::OutputState::default(),
             };
@@ -1585,6 +1581,7 @@ mod tests {
             view_screen: false,
             view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             color: false,
         };
         terminal.start().unwrap();
@@ -1788,22 +1785,26 @@ mod tests {
     }
 
     /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
-    /// user types after it, also when the answers keep coming for longer than the wait for one, and when a
-    /// terminal that answered before is slow.
+    /// user types after it, also when the answers keep coming for longer than the wait for one, when a
+    /// terminal that answered before is slow, and when the questions are old.
     #[test]
     fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
-        late_answer(b"", Duration::ZERO);
-        late_answer(b"", answers::WAIT * 2 / 3);
-        late_answer(b"\x1b[?62c", answers::WAIT + Duration::from_millis(300));
+        let long = answers::WAIT + Duration::from_millis(300);
+        late_answer(b"", Duration::ZERO, Duration::ZERO);
+        late_answer(b"", Duration::ZERO, answers::WAIT * 2 / 3);
+        late_answer(b"\x1b[?62c", Duration::ZERO, long);
+        late_answer(b"", long, Duration::ZERO);
     }
 
-    /// End a run whose terminal sent `before` earlier and sends the two last answers `late` after each other.
-    fn late_answer(before: &[u8], late: Duration) {
+    /// End a run whose terminal sent `before` earlier, `after` the agent's last questions, and answers each
+    /// of them `late`.
+    fn late_answer(before: &[u8], after: Duration, late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
         assert_eq!(session.agent_input(before.len()), before);
         session.child.write_all(b"\x1b]11;?\x07 \x1b[6n").unwrap();
         session.wait(|screen| screen.cursor_position() == (0, 6));
+        std::thread::sleep(after);
         let mut shell = session._host_lifetime.try_clone().unwrap();
         session.child = tempfile::tempfile().unwrap();
         session._core = tempfile::tempfile().unwrap();
@@ -1831,27 +1832,6 @@ mod tests {
         let mut bytes = [0; 64];
         let count = shell.read(&mut bytes).unwrap();
         assert_eq!(String::from_utf8_lossy(&bytes[..count]), "typed");
-    }
-
-    /// **The end of a run asks the terminal only when an answer can still come**, so the shell gets what the
-    /// user typed ahead after an old question. One that the open view held is not old.
-    #[test]
-    fn the_end_of_a_run_asks_the_terminal_only_after_a_new_question_of_the_agent() {
-        for held in [false, true] {
-            let mut session = Session::start(drawing("ACTIVITY VIEW"));
-            if held {
-                session.type_keys(b"\x1d");
-                session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
-            }
-            session.child.write_all(b"\x1b[c").unwrap();
-            std::thread::sleep(answers::WAIT + Duration::from_millis(200));
-            if held {
-                session.type_keys(b"q");
-                session.wait(|screen| !screen.alternate_screen());
-            }
-            let (_, output) = session.finish();
-            assert_eq!(position(&output, b"\x1b[6n").is_some(), held);
-        }
     }
 
     fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2176,30 +2156,6 @@ mod tests {
         assert_eq!(pending.bytes, b"a key");
     }
 
-    /// **The open view gives the agent only an answer that it asked for**, and not keys that look like one. The
-    /// last question ends where the view opens.
-    #[test]
-    fn a_string_reaches_the_agent_through_the_open_view_only_after_a_question() {
-        for (before, after, asked) in [
-            (b".".as_slice(), b"".as_slice(), false),
-            (b"\x1b]11;?\x07.", b"", true),
-            (b".\x1b]11;", b"?\x07", true),
-        ] {
-            let mut session = Session::start(drawing("ACTIVITY VIEW"));
-            session.child.write_all(before).unwrap();
-            session.wait_for(before);
-            session.type_keys(b"\x1d");
-            std::thread::sleep(Duration::from_millis(50));
-            session.child.write_all(after).unwrap();
-            session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
-            session.type_keys(b"\x1bPjq\x1b\\\x1dx");
-            let expected = [b"\x1bPjq\x1b\\".as_slice(), b"x"];
-            let expected = expected[usize::from(!asked)..].concat();
-            assert_eq!(session.agent_input(expected.len()), expected);
-            session.finish();
-        }
-    }
-
     #[test]
     fn the_configured_view_key_opens_the_view_and_ctrl_bracket_reaches_the_agent() {
         let key = crate::key_bindings::Key::parse("ctrl+g").unwrap();
@@ -2428,6 +2384,7 @@ mod tests {
             view_screen: false,
             view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             color: false,
         };
         terminal.start().unwrap();
@@ -2450,7 +2407,8 @@ mod tests {
         nonblocking(&host);
         let mut bytes = Vec::new();
         let _ = host.read_to_end(&mut bytes);
-        assert!(bytes.ends_with(b"\x1b[?25h"));
+        // The last question follows the reset
+        assert!(position(&bytes, b"\x1b[?25h\x1b7").is_some());
         assert!(bytes.windows(8).any(|bytes| bytes == b"\x1b[?2004l"));
     }
 }

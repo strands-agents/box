@@ -1,17 +1,15 @@
-use std::time::{Duration, Instant};
-
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
-use super::answers;
-
-/// The mouse modes an agent can turn on, which the activity view replaces while it is open.
-const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
+/// The modes an agent can turn on that `box` replaces while the activity view is open: of the mouse, and the
+/// left and right margins.
+const VIEW_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016, 69];
 
 /// How much `box` keeps of a sequence, and the longest control sequence that the host gets.
 const LONGEST: usize = 256;
 
-/// Makes a terminal drop the sequence it is in.
+/// Makes a terminal drop the control sequence it is in.
 const CAN: char = '\x18';
+const ESC: char = '\x1b';
 
 /// The agent's output state that `box` needs before it writes its own bytes between the agent's.
 #[derive(Default)]
@@ -23,15 +21,9 @@ pub(super) struct OutputState {
     alternate: Option<u16>,
     cursor_hidden: bool,
     synchronized: bool,
-    mouse: [bool; MOUSE_MODES.len()],
+    modes: [bool; VIEW_MODES.len()],
     /// Whether `box` ended the agent's unfinished sequence on the host, which must not get the rest.
     cut: bool,
-    /// Whether the agent wrote what a terminal may answer and the host doesn't have it yet.
-    asked: bool,
-    /// When the host got the last question, or when `box` last could not read the answer.
-    owed: Option<Instant>,
-    /// Whether the host has answered in this run.
-    pub(super) answered: bool,
 }
 
 #[derive(Default, PartialEq)]
@@ -42,6 +34,8 @@ enum Sequence {
     EscapeIntermediate,
     Csi,
     String,
+    /// After a string, which `box` has ended on the host.
+    StringEnd,
 }
 
 impl OutputState {
@@ -49,45 +43,71 @@ impl OutputState {
     /// every terminal reads as `box` does, because a question that `box` misses is one that it can't stop.
     pub(super) fn process(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut bytes = [std::mem::take(&mut self.character).as_slice(), bytes].concat();
-        let mut host = String::with_capacity(bytes.len());
+        let mut host = Vec::with_capacity(bytes.len());
         if let Some(start) = unfinished_character(&bytes) {
             self.character = bytes.split_off(start);
         }
-        for character in String::from_utf8_lossy(&bytes).chars() {
-            let Some(character) = self.passed(character) else {
-                continue;
-            };
-            self.cut &= character != '\x1b';
+        for mut character in String::from_utf8_lossy(&bytes).chars() {
+            let string = self.sequence == Sequence::String && !self.cut;
+            let ended = self.sequence == Sequence::StringEnd;
+            if !self.cut {
+                match self.passed(character) {
+                    None => continue,
+                    // The rest of a string would show as text
+                    Some(CAN) if string && character != CAN => self.cut(&mut host),
+                    Some(passed) => character = passed,
+                }
+            }
+            self.cut &= character != ESC;
             self.follow(character);
-            if self.cut {
-                self.cut = self.sequence != Sequence::Ground;
-            } else {
-                host.push(character);
+            match character {
+                _ if self.cut => self.cut = self.sequence != Sequence::Ground,
+                // Kitty reads a string up to here, past a CAN and any other escape
+                CAN | '\x1a' if string => host.extend(b"\x18\x1b\\"),
+                ESC if string => {
+                    self.sequence = Sequence::StringEnd;
+                    host.extend(b"\x1b\\");
+                }
+                '\\' if ended => {}
+                _ => {
+                    if ended {
+                        host.push(b'\x1b');
+                    }
+                    host.extend(character.encode_utf8(&mut [0; 4]).bytes());
+                }
             }
         }
-        host.into_bytes()
+        host
     }
 
     /// What the host gets for `character`: CAN for one that would complete a sequence that `box` stops.
     fn passed(&self, character: char) -> Option<char> {
         let command = self.parameters.first() == Some(&b']');
         let stop = match (&self.sequence, character) {
-            (_, CAN | '\x1a' | '\x1b') => false,
+            (_, CAN | '\x1a' | ESC) => false,
             // Controls of 8 bits, which some terminals take for the start of a sequence
             (Sequence::Ground | Sequence::String, '\u{80}'..='\u{9f}') => return Some('\u{a0}'),
-            (Sequence::Ground, _) | (Sequence::String, '\x07') => false,
+            (Sequence::Ground, _) => false,
+            (Sequence::String, _) if self.parameters.starts_with(b"P") => {
+                return self.device(character);
+            }
+            (Sequence::String, '\x07') => false,
             (Sequence::String, '\0'..='\x1f' | '\x7f') if command => return None,
-            // xterm's font
-            (Sequence::String, '?') if command => self.number().is_none_or(|number| number == 50),
-            // Text for the user's function keys
-            (Sequence::String, '|') => {
-                matches!(self.parameters.as_slice(), [b'P', keys @ ..] if plain(keys))
+            // Kitty's colors and xterm's font
+            (Sequence::String, '?') if command => {
+                self.number().is_none_or(|number| matches!(number, 21 | 50))
+            }
+            // An image in a file, because WezTerm repeats the name of one that it can't open
+            (Sequence::String, ';') if self.parameters.starts_with(b"_G") => {
+                let mut keys = self.parameters[2..].split(|byte| matches!(byte, b',' | b';'));
+                self.parameters.len() == LONGEST && !self.parameters.contains(&b';')
+                    || keys.any(|key| key.starts_with(b"t=") && key != b"t=d")
             }
             (Sequence::String, _) => false,
             // Some terminals drop a control inside a sequence, and others the sequence
             (_, '\0'..='\x1f' | '\x7f') => return None,
             (_, '\u{80}'..) => true,
-            (Sequence::Escape, _) => false,
+            (Sequence::Escape | Sequence::StringEnd, _) => false,
             // Only character sets, line sizes, UTF-8 and controls of 7 bits
             (Sequence::EscapeIntermediate, _) => !matches!(
                 (self.parameters.as_slice(), character),
@@ -98,9 +118,7 @@ impl OutputState {
                     | ([b' '], 'F')
             ),
             // The title of the window or its icon
-            (Sequence::Csi, 't') => self
-                .window_operations()
-                .is_none_or(|operations| operations.iter().any(|number| matches!(number, 20 | 21))),
+            (Sequence::Csi, 't') => self.number().is_none_or(|number| matches!(number, 20 | 21)),
             // Controls of 8 bits
             (Sequence::Csi, 'p') => self.parameters.ends_with(b"\""),
             (Sequence::Csi, _) => self.parameters.len() == LONGEST,
@@ -108,28 +126,35 @@ impl OutputState {
         Some(if stop { CAN } else { character })
     }
 
+    /// The same inside a device control string: only images, and questions for a setting or a capability,
+    /// whose answer some terminals make of the question.
+    fn device(&self, character: char) -> Option<char> {
+        let string = &self.parameters[1..];
+        let kind = string.iter().position(|byte| *byte >= b'@');
+        let fits = match kind.map(|end| string.split_at(end + 1)) {
+            None if character.is_ascii_control() => return None,
+            None => match character {
+                ' '..='?' => true,
+                'q' => plain(string) || matches!(string, b"$" | b"+"),
+                _ => false,
+            },
+            Some((b"$q", setting)) => matches!(character, ' '..='~') && setting.len() < 2,
+            Some((b"+q", _)) => character.is_ascii_hexdigit() || character == ';',
+            Some(_) => true,
+        };
+        Some(if fits { character } else { CAN })
+    }
+
     /// The number that a sequence starts with, or `None` for one that a terminal can take for another.
     fn number(&self) -> Option<u16> {
         let parameters = self.parameters.strip_prefix(b"]");
         let parameters = parameters.unwrap_or(&self.parameters);
-        number(parameters.split(|byte| *byte == b';').next()?)
-    }
-
-    /// The operations of a `t` sequence without their arguments, because tmux does each of them.
-    fn window_operations(&self) -> Option<Vec<u16>> {
-        let numbers = self.parameters.split(|byte| *byte == b';').map(number);
-        let mut numbers = numbers.collect::<Option<Vec<_>>>()?.into_iter();
-        let mut operations = Vec::new();
-        while let Some(operation) = numbers.next() {
-            operations.push(operation);
-            let arguments = match operation {
-                3 | 4 | 8 => 2,
-                9 | 10 | 22 | 23 => 1,
-                _ => 0,
-            };
-            numbers.by_ref().take(arguments).for_each(drop);
+        let digits = parameters.split(|byte| *byte == b';').next()?;
+        // Digits up to the limit could go on
+        if digits.is_empty() || digits.len() + 1 >= LONGEST {
+            return digits.is_empty().then_some(0);
         }
-        Some(operations)
+        std::str::from_utf8(digits).ok()?.parse().ok()
     }
 
     /// Whether `box` can write here without splitting an escape sequence.
@@ -150,19 +175,19 @@ impl OutputState {
 
     /// Whether the agent asked for SGR mouse reports, the only form the host sends after the view.
     pub(super) fn sgr_mouse(&self) -> bool {
-        self.mouse[..4].iter().any(|on| *on) && self.mouse[5]
+        self.modes[..4].iter().any(|on| *on) && self.modes[5]
     }
 
     pub(super) fn alternate(&self) -> Option<u16> {
         self.alternate
     }
 
-    /// The bytes that put the agent's cursor visibility and mouse modes back on the host.
+    /// The bytes that put the agent's cursor visibility and modes back on the host.
     pub(super) fn restore_modes(&self, output: &mut Vec<u8>) {
-        for mode in MOUSE_MODES {
+        for mode in VIEW_MODES {
             output.extend_from_slice(format!("\x1b[?{mode}l").as_bytes());
         }
-        for (mode, on) in MOUSE_MODES.iter().zip(self.mouse) {
+        for (mode, on) in VIEW_MODES.iter().zip(self.modes) {
             if on {
                 output.extend_from_slice(format!("\x1b[?{mode}h").as_bytes());
             }
@@ -177,14 +202,10 @@ impl OutputState {
     fn follow(&mut self, character: char) {
         // Only ASCII is part of a sequence
         let byte = u8::try_from(character).unwrap_or(0xff);
-        // ENQ
-        if byte == 0x05 {
-            self.ask();
-        }
         self.sequence = match std::mem::take(&mut self.sequence) {
             Sequence::Ground if byte == 0x1b => Sequence::Escape,
             Sequence::Ground => Sequence::Ground,
-            Sequence::Escape => match byte {
+            Sequence::Escape | Sequence::StringEnd => match byte {
                 b'[' => {
                     self.parameters.clear();
                     Sequence::Csi
@@ -192,10 +213,6 @@ impl OutputState {
                 b']' | b'P' | b'X' | b'^' | b'_' => {
                     self.parameters = vec![byte];
                     Sequence::String
-                }
-                b'Z' => {
-                    self.ask();
-                    Sequence::Ground
                 }
                 b'c' => {
                     self.reset();
@@ -221,9 +238,6 @@ impl OutputState {
                     if !self.cut {
                         self.csi(byte);
                     }
-                    if !self.only_draws(byte) {
-                        self.ask();
-                    }
                     Sequence::Ground
                 }
                 0x1b => Sequence::Escape,
@@ -235,16 +249,8 @@ impl OutputState {
             },
             Sequence::String => match byte {
                 0x07 if self.parameters.first() != Some(&b']') => Sequence::String,
-                0x07 | 0x18 | 0x1a | 0x1b => {
-                    if !self.only_sets() {
-                        self.ask();
-                    }
-                    if byte == 0x1b {
-                        Sequence::Escape
-                    } else {
-                        Sequence::Ground
-                    }
-                }
+                0x07 | 0x18 | 0x1a => Sequence::Ground,
+                0x1b => Sequence::Escape,
                 _ => {
                     self.parameter(byte);
                     Sequence::String
@@ -254,80 +260,10 @@ impl OutputState {
     }
 
     fn parameter(&mut self, byte: u8) {
-        if !(0x20..0x7f).contains(&byte) {
-            // A terminal skips these
-        } else if self.parameters.len() < LONGEST {
+        // A terminal skips the others
+        if (0x20..0x7f).contains(&byte) && self.parameters.len() < LONGEST {
             self.parameters.push(byte);
-        } else if byte == b'?' {
-            // The mark of a question, however long the sequence is
-            self.parameters[LONGEST - 1] = byte;
         }
-    }
-
-    fn ask(&mut self) {
-        self.asked |= !self.cut;
-    }
-
-    /// Follow how long the host has had for an answer, given whether all output is `written` to it and
-    /// `box` is `reading` it.
-    pub(super) fn wait_for_answer(&mut self, written: bool, reading: bool) {
-        if written && std::mem::take(&mut self.asked) || !reading && self.owes(answers::WAIT) {
-            self.owed = Some(Instant::now());
-        }
-    }
-
-    /// Whether the host got the agent's last question less than `wait` ago.
-    pub(super) fn owes(&self, wait: Duration) -> bool {
-        self.owed.is_some_and(|at| at.elapsed() < wait)
-    }
-
-    /// Whether the host can still answer the agent soon, which the caller then reads.
-    pub(super) fn take_owed(&mut self) -> bool {
-        let owes = self.owes(answers::WAIT);
-        self.owed = None;
-        std::mem::take(&mut self.asked) || owes
-    }
-
-    /// Whether no terminal answers the control sequence that ends with `action`.
-    fn only_draws(&self, action: u8) -> bool {
-        match self.parameters.as_slice() {
-            // A terminal reports the state of a few modes when they turn on
-            [b'?', modes @ ..] => match action {
-                b'l' => true,
-                b'h' => !modes
-                    .split(|byte| *byte == b';')
-                    .any(|mode| matches!(mode, b"1004" | b"2031" | b"2048")),
-                _ => false,
-            },
-            // The keyboard protocols
-            [b'<' | b'=' | b'>', ..] => matches!(action, b'm' | b'u'),
-            // The cursor's style
-            [.., b' '] => action == b'q',
-            parameters => {
-                plain(parameters)
-                    && match action {
-                        // The reports among the window operations, which also save and restore the title
-                        b't' => self
-                            .window_operations()
-                            .is_some_and(|all| !all.iter().any(|number| (11..20).contains(number))),
-                        _ => !matches!(action, b'c' | b'n' | b'x'),
-                    }
-            }
-        }
-    }
-
-    /// Whether no terminal answers the string that ends here: an operating system command without a
-    /// question mark, or a title, a link or a notification, whose text can have one.
-    fn only_sets(&self) -> bool {
-        let Some(command) = self.parameters.strip_prefix(b"]") else {
-            return false;
-        };
-        matches!(command, [b'0' | b'1' | b'2' | b'8' | b'9', b';', ..])
-            || !command.contains(&b'?')
-                // iTerm2's reports, xterm's allowed commands, and kitty's clipboard
-                && ![b"1337;Re".as_slice(), b"1337;Cap", b"60", b"61", b"5522"]
-                    .iter()
-                    .any(|question| command.starts_with(question))
     }
 
     fn csi(&mut self, action: u8) {
@@ -350,8 +286,8 @@ impl OutputState {
                 25 => self.cursor_hidden = !on,
                 2026 => self.synchronized = on,
                 _ => {
-                    if let Some(index) = MOUSE_MODES.iter().position(|&known| known == mode) {
-                        self.mouse[index] = on;
+                    if let Some(index) = VIEW_MODES.iter().position(|&known| known == mode) {
+                        self.modes[index] = on;
                     }
                 }
             }
@@ -362,17 +298,8 @@ impl OutputState {
         self.alternate = None;
         self.cursor_hidden = false;
         self.synchronized = false;
-        self.mouse = Default::default();
+        self.modes = Default::default();
     }
-}
-
-/// The number that `digits` hold, or `None` for one that a terminal can take for another.
-fn number(digits: &[u8]) -> Option<u16> {
-    // Digits up to the limit could go on
-    if digits.is_empty() || digits.len() + 1 >= LONGEST {
-        return digits.is_empty().then_some(0);
-    }
-    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Whether `parameters` are only numbers.
@@ -521,7 +448,7 @@ mod tests {
             (b"\x1b]2;t\x07", true),
             // The host gets a character only as a whole
             (&"é".as_bytes()[..1], true),
-            (b"\x1bP1$r", false),
+            (b"\x1bP$q", false),
             (b"\x18", true),
             (b"\x1b(", false),
             (b"B", true),
@@ -556,42 +483,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn output_state_knows_what_a_terminal_may_answer() {
-        let draws = "text é\r\n\x1b[31m\x1b[5;7H\x1b[2J\x1b[?25l\x1b[?2026h\x1b[?1049;2004h\x1b[?1004l\x1b[>1u\
-                     \x1b[22;0;0t\x1b[23;0;0t\x1b[8;14;80t\x1b]7;file:///p\x07\x1b]133;A\x07\x1b]52;c;YQ==\x07\
-                     \x1b]104\x07\x1b]112\x07\x1b]777;notify;a;b\x07\x1b]1337;SetMark\x07\
-                     \x1b[<u\x1b[>4;2m\x1b[0 q\x1b7\x1b(B\x1b]0;a title?\x07\x1b]8;;https://a.test/?\x1b\\";
-        let mut state = OutputState::default();
-        state.process(draws.as_bytes());
-        assert!(!state.asked);
-        for question in [
-            "\x05",
-            "\x1bZ",
-            "\x1b[c",
-            "\x1b[>c",
-            "\x1b[6n",
-            "\x1b[014;2t",
-            "\x1b[24;14t",
-            "\x1b[x",
-            "\x1b[?u",
-            "\x1b[>q",
-            "\x1b[?4m",
-            "\x1b[?2026$p",
-            "\x1b[?25;2048h",
-            "\x1b]11;?\x07",
-            "\x1b]1337;ReportCellSize\x07",
-            "\x1b]1337;Capabilities\x07",
-            &format!("\x1b]4;1;{};?\x07", "x".repeat(70)),
-            "\x1bP$qm\x1b\\",
-            "\x1b_Gi=1,a=q;\x1b\\",
-        ] {
-            let mut state = OutputState::default();
-            state.process(question.as_bytes());
-            assert!(state.asked, "{question:?}");
-        }
-    }
-
     /// **No question reaches the host that text of the agent is the answer to**, in no form that a terminal
     /// reads, and the bytes around it do.
     #[test]
@@ -601,20 +492,42 @@ mod tests {
             ("a\x1b[21tb", "a\x1b[21\x18b"),
             ("\x1b[20;1t", "\x1b[20;1\x18"),
             ("\x1b[>21t\x1b[2 1t", "\x1b[>21\x18\x1b[2 1\x18"),
-            ("\x1b[8;24;80;21t", "\x1b[8;24;80;21\x18"),
             ("\x1b\0[\n0\x7f21t", "\x1b[021\x18"),
             ("\x1b[é21t", "\x1b[\x1821t"),
             ("\x1b[65557t", "\x1b[65557\x18"),
             ("\u{9b}21t", "\u{a0}21t"),
-            ("\x1b]\r50;#?\x1b\\", "\x1b]50;#\x18\x1b\\"),
-            ("\x1b]65586;?\x07", "\x1b]65586;\x18\x07"),
-            ("\x1bP1;1|17/YQ==\x1b\\", "\x1bP1;1\x1817/YQ==\x1b\\"),
-            ("\x1bP\x07|17/YQ==\x1b\\", "\x1bP\x07\x1817/YQ==\x1b\\"),
+            ("\x1b]\r50;#?\x07", "\x1b]50;#\x18\x1b\\"),
+            ("\x1b]65586;?\x07", "\x1b]65586;\x18\x1b\\"),
+            ("\x1b]21;ls=?\x07", "\x1b]21;ls=\x18\x1b\\"),
+            ("\x1bP1;1|17/YQ==", "\x1bP1;1\x18\x1b\\"),
+            ("\x1bP\x07|17/YQ==", "\x1bP\x18\x1b\\"),
+            // A setting that some terminals repeat, and the modes in which iTerm2 types for the agent
+            ("\x1bP$q\r", "\x1bP$q\x18\x1b\\"),
+            ("\x1bP$q;ls", "\x1bP$q;l\x18\x1b\\"),
+            ("\x1bP+q6c;l", "\x1bP+q6c;\x18\x1b\\"),
+            ("\x1bP1000p", "\x1bP1000\x18\x1b\\"),
+            // Vim asks where the cursor is after this one, which must not show
+            ("\x1bPzz\x1b\\", "\x1bP\x18\x1b\\\x1b\\"),
+            // tmux reads what is inside in its own way
+            (
+                "\x1bPtmux;\x1b\x1b[2\x1b1t",
+                "\x1bP\x18\x1b\\\x1b\x1b[2\x1b1t",
+            ),
+            // The name of a file, which WezTerm repeats
+            ("\x1b_Ga=q,t=s;bHM=", "\x1b_Ga=q,t=s\x18\x1b\\"),
+            ("\x1b_Gt=f;bHM=", "\x1b_Gt=f\x18\x1b\\"),
+            (
+                &format!("\x1b_Gi={zeros},t=s;bHM="),
+                &format!("\x1b_Gi={zeros},t=s\x18\x1b\\"),
+            ),
+            // Kitty reads the string on where others end it
+            ("\x1b]21;ls\x1b[m=?", "\x1b]21;ls\x1b\\\x1b[m=?"),
+            ("\x1b]21;ls\x18=?", "\x1b]21;ls\x18\x1b\\=?"),
             // The controls of 8 bits, which the terminal would read and write from then on
             ("\x1b%@\x1b G\x1b[62\"p", "\x1b%\x18\x1b \x18\x1b[62\"\x18"),
             (
                 &format!("\x1b]{zeros}50;?\x07"),
-                &format!("\x1b]{zeros}50;\x18\x07"),
+                &format!("\x1b]{zeros}50;\x18\x1b\\"),
             ),
             (
                 &format!("\x1b[{zeros}21t"),
@@ -636,7 +549,8 @@ mod tests {
         for agent in [
             "\x1b[22;0;0t\x1b[18t\x1b[8;21;80t\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
             "\x1b]2;50;a title?\x07\x1b]50;font\x07\x1b]150;?\x07é",
-            "\x1bPtmux;\x07\n|\x1b\\",
+            "\x1bP$q q\x1b\\\x1bP$qm\x1b\\\x1bP+q4d73;524742\x1b\\\x1b_Gt=d,f=100;aQ==;t=s\x1b\\",
+            "\x1bP0;1;0q\"1;1;6;6#0;2;0;0;0\n#0!6~-\x1b\\\x1b_Gi=1,a=q;\x1b\\",
         ] {
             assert_eq!(
                 OutputState::default().process(agent.as_bytes()),
@@ -645,23 +559,20 @@ mod tests {
         }
     }
 
-    /// **A terminal finds no question in what the host gets that `box` does not know of**, for any bytes of
-    /// the agent. The terminal is Alacritty's parser.
+    /// **A terminal finds no question for the agent's own text in what the host gets**, for any bytes of the
+    /// agent: not Alacritty's parser, and not Kitty, which reads a string up to BEL or ST only.
     #[test]
-    fn output_state_knows_every_question_that_a_terminal_reads() {
+    fn output_state_leaves_no_question_for_the_agents_own_text() {
         #[derive(Default)]
-        struct Host {
+        struct Alacritty {
             asked: bool,
             stopped: bool,
         }
-        impl Perform for Host {
+        impl Perform for Alacritty {
             fn csi_dispatch(&mut self, params: &Params, marks: &[u8], ignore: bool, action: char) {
                 let first = params.iter().next().map_or(0, |number| number[0]);
-                if ignore || !marks.is_empty() {
-                    return;
-                }
-                self.asked |= matches!(action, 'c' | 'n');
-                self.stopped |= action == 't' && matches!(first, 20 | 21);
+                let plain = !ignore && marks.is_empty();
+                self.stopped |= plain && action == 't' && matches!(first, 20 | 21);
             }
             fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
                 let question = params.iter().skip(1).any(|text| text.starts_with(b"?"));
@@ -669,10 +580,56 @@ mod tests {
                 self.stopped |= question && params[0] == b"50";
             }
         }
+        fn kitty(host: &str) -> bool {
+            let mut rest = host;
+            while let Some(start) = rest.find(ESC) {
+                rest = &rest[start + 1..];
+                if !rest.starts_with([']', 'P', '_']) {
+                    continue;
+                }
+                let ends = [rest.find('\x07'), rest.find("\x1b\\")];
+                let Some(end) = ends.into_iter().flatten().min() else {
+                    break;
+                };
+                let text: String = rest[..end]
+                    .chars()
+                    .filter(|c| matches!(c, ' '..='~'))
+                    .collect();
+                if text.strip_prefix("P$q").is_some_and(|text| text.len() > 2)
+                    || text.starts_with("]21;") && text.split(';').any(|key| key.ends_with("=?"))
+                {
+                    return true;
+                }
+                rest = &rest[end..];
+            }
+            false
+        }
         let pieces = [
-            "\x1b", "\x1b", "[", "[", "]", "]", "2", "21", "50", "11", "0", ";", "?", "?", "t",
-            "t", "n", "n", "c", "P", "_", "\\", "\x07", "\0", "\n", "\x7f", "\x18", " ", "%",
-            "\u{9b}", "é", ">", ":",
+            "\x1b]21;a",
+            "\x1b]50;",
+            "\x1b]11;",
+            "\x1bP$q",
+            "\x1b[21",
+            "\x1b[",
+            "\x1b",
+            "\x1b\\",
+            "\x07",
+            "=?",
+            "?",
+            "t",
+            "c",
+            "1",
+            ";",
+            "\0",
+            "\n",
+            "\x7f",
+            "\x18",
+            " ",
+            "%",
+            "\u{9b}",
+            "é",
+            ">",
+            "_",
         ];
         let mut random = 1_u64;
         let mut asked = 0;
@@ -684,30 +641,15 @@ mod tests {
                     .wrapping_add(1);
                 agent += pieces[(random >> 33) as usize % pieces.len()];
             }
-            let mut state = OutputState::default();
-            let mut host = Host::default();
+            let host = OutputState::default().process(agent.as_bytes());
+            let mut alacritty = Alacritty::default();
             let mut parser: Parser = Parser::default();
-            parser.advance(&mut host, &state.process(agent.as_bytes()));
-            assert!(!host.stopped, "{agent:?}");
-            assert!(!host.asked || state.asked, "{agent:?}");
-            asked += u32::from(host.asked);
+            parser.advance(&mut alacritty, &host);
+            assert!(!alacritty.stopped, "{agent:?}");
+            assert!(!kitty(std::str::from_utf8(&host).unwrap()), "{agent:?}");
+            asked += u32::from(alacritty.asked);
         }
-        assert!(asked > 100, "{asked}");
-    }
-
-    /// **A question gets old while the agent writes on**, also where the host is slower than the agent.
-    #[test]
-    fn output_state_forgets_a_question_at_the_start_of_a_long_burst() {
-        for (reading, owed) in [(true, false), (false, true)] {
-            let mut state = OutputState::default();
-            state.process(b"\x1b[c");
-            state.wait_for_answer(true, true);
-            for _ in 0..2 {
-                state.owed = state.owed.map(|at| at - answers::WAIT / 2);
-                state.wait_for_answer(false, reading);
-            }
-            assert_eq!(state.take_owed(), owed);
-        }
+        assert!(asked > 100, "other questions pass: {asked}");
     }
 
     #[test]
@@ -715,14 +657,14 @@ mod tests {
         let mut state = OutputState::default();
         state.process(b"\x1b[?1006h");
         assert!(!state.sgr_mouse(), "an encoding alone asks for no reports");
-        state.process(b"\x1b[?1002;1006h\x1b[?25l\x1b[?1000h\x1b[?1000l");
+        state.process(b"\x1b[?1002;1006;69h\x1b[?25l\x1b[?1000h\x1b[?1000l");
         assert!(state.sgr_mouse());
         let mut output = Vec::new();
         state.restore_modes(&mut output);
         let text = String::from_utf8(output).unwrap();
         assert!(text.starts_with("\x1b[?9l"));
         assert!(
-            text.ends_with("\x1b[?1002h\x1b[?1006h\x1b[?25l"),
+            text.ends_with("\x1b[?1002h\x1b[?1006h\x1b[?69h\x1b[?25l"),
             "{text:?}"
         );
         state.process(b"\x1bc");
@@ -732,7 +674,7 @@ mod tests {
         assert!(
             String::from_utf8(output)
                 .unwrap()
-                .ends_with("\x1b[?1016l\x1b[?25h")
+                .ends_with("\x1b[?69l\x1b[?25h")
         );
     }
 

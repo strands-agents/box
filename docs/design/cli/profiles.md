@@ -282,10 +282,9 @@ the operator types. When policy goes off only after the view closed, the line co
 screen. A view that fails turns policy on again, because only the view can.
 
 Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
-`box`, up to its end or to a second in which no byte comes. The agent gets it, also while the view is open
-when the agent asked for anything in the last five seconds. The Escape key and a capital P typed fast send
-the start of a string too. Without a question of the agent, 50 ms without a byte end such a string, and
-the open view keeps it from the agent.
+`box`, up to its end or to a second in which no byte comes (`answers::WAIT`). The agent gets it, also while
+the view is open. The Escape key and a capital P typed fast send the start of a string too, and then the
+next keys go to the agent until a second without one.
 
 `box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
 left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
@@ -293,32 +292,46 @@ each new key, answer, and paste as a whole until the agent has read some, and sa
 bracketed paste is never cut: one that starts below the limit arrives whole, however large it is.
 
 At the end of a run, the terminal can still owe the agent an answer, such as where the cursor is, and the
-shell would take it for typed text. When the agent asked anything in the last second that `box` read the
-terminal, `box` asks where the cursor is too, in four random places, and reads up to that answer. A
-terminal answers in order, so each older answer has come by then, and the agent can't ask a question with
-the same answer. What the user typed before it goes as well. Without a question of the agent, `box` reads
-nothing more, and what the user typed is for the shell.
-
-`box` stops the questions whose answer is text that the agent chose, because at the prompt that text could
-be a command. It writes CAN, which makes a terminal drop the sequence, in place of the character that
-completes one: the reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), and of
-xterm's font (`OSC 50 ; ?`). It stops text for the user's function keys (DECUDK) in the same way.
-
-A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
-(`OutputState::process`). It gets only whole characters of UTF-8. It gets no control character inside a
-sequence, because some terminals skip one there and others end the sequence. A sequence that `box` can't
-read ends with CAN too: a number that is too large, more than 256 characters, a letter that is not ASCII.
-The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences that turn them on are stopped.
-The other answers are numbers, names that the terminal knows, or Base64, and pass. One of those
-can still spell a path: the clipboard, where the terminal lets a program read it
-([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
+shell would take it for typed text. So `box` asks where the cursor is at the end of each run, in four random
+places, and reads up to that answer (`answers::read_owed`). A terminal answers in order, so each older
+answer has come by then, and the agent can't ask a question with the same answer. What the user typed before
+it goes as well. `box` doesn't look for questions in the agent's output to skip this: each terminal answers
+some that the others don't.
 
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
 this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
 starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
-the prompt: from a terminal slower than that, from an agent that asked more than the terminal answers in
-that time, and an answer that takes more than a second when the run ends meanwhile, because the question no
-longer counts then.
+the prompt: from a terminal slower than that, and from an agent that asked more than the terminal answers in
+that time.
+
+So `box` also stops the questions whose answer is text that the agent chose, because at the prompt that text
+could be a command. It writes CAN in place of the character that completes one:
+
+- The reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), of xterm's font
+  (`OSC 50 ; ?`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
+- An image that the agent names by its file or its shared memory, because WezTerm repeats a name that it
+  can't open. An image that the agent sends itself passes.
+- A device control string that is not an image, or a question for a setting or a capability. This stops text
+  for the user's function keys, and the modes in which iTerm2 types for the program. Some terminals repeat a
+  setting that they don't know, so one longer than two characters is stopped too.
+
+tmux's passthrough is such a string. What is inside goes to the terminal around tmux, which `box` can't ask
+where the cursor is, and tmux reads it in its own way. Its own setting for it, `allow-passthrough`, is off
+unless the user turns it on.
+
+A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
+(`OutputState::process`). It gets only whole characters of UTF-8. A control character passes inside an
+image or another string that no terminal answers, and in no other sequence, because some terminals skip one
+there and others end the sequence. Where the number in a question is too large, or a control sequence is
+longer than 256 characters or has a letter that is not ASCII, `box` can't read it, and it ends with CAN too.
+Where the agent leaves a string without ending it, `box` ends it, because Kitty reads on past a CAN and past
+the start of another sequence. The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences
+that turn them on are stopped.
+
+The other answers are numbers, names that the terminal knows, Base64, or the letters and digits that name a
+notification of Kitty, and pass. One of those can still spell a path: the clipboard, where the terminal lets
+a program read it
+([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
 
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
