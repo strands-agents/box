@@ -289,7 +289,15 @@ mod tests {
     /// Every EBCDIC code page is known under each prefix, with and without zeros before it.
     #[test]
     fn every_ebcdic_code_page_is_known_under_each_prefix() {
-        for page in EBCDIC_PAGES {
+        let pages = [
+            37, 38, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423, 424,
+            500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026, 1047,
+            1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142,
+            1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160,
+            1164, 1166, 1364, 1371, 1388, 1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
+        ];
+        assert_eq!(EBCDIC_PAGES, pages);
+        for page in pages {
             for prefix in ["ibm", "IBM-", "cp", "CP-", "csIBM", "ccsid", ""] {
                 assert!(hides_ascii(&format!("{prefix}{page}")), "{prefix}{page}");
                 assert!(hides_ascii(&format!("{prefix}0{page}")), "{prefix}0{page}");

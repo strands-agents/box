@@ -1032,17 +1032,29 @@ mod tests {
     }
 
     /// A body of text and zero bytes is scrubbed alike whole and in every three chunks, for a
-    /// header credential and for a query one, whose forms are scanned together.
+    /// header credential, for a query one, whose forms are scanned together, and for a
+    /// `basic_auth` pair, whose forms are scanned one after another.
     #[test]
     fn every_partition_of_a_body_with_zero_bytes_matches_whole_body_redaction() {
         let query = InjectMode::query_param("key").unwrap();
-        for inject in [bearer(), query] {
-            for value in ["a", "ab", "ba", "aa", "aab", "aba"] {
+        let values = ["a", "ab", "ba", "aa", "aab", "aba"];
+        let pairs = ["a:b", "ab:a", ":ab"];
+        for (inject, values) in [
+            (bearer(), &values[..]),
+            (query, &values),
+            (InjectMode::basic_auth(), &pairs),
+        ] {
+            for value in values {
                 let secret = secret(value);
                 for body_len in 0..=6 {
                     for digits in 0..3_usize.pow(body_len) {
                         let body: Vec<u8> = (0..body_len)
                             .map(|index| [b'a', b'b', 0][digits / 3_usize.pow(index) % 3])
+                            // A pair's forms are found in text that holds its `:` too.
+                            .map(|byte| match (value.contains(':'), byte) {
+                                (true, b'b') if digits % 2 == 0 => b':',
+                                _ => byte,
+                            })
                             .collect();
                         let expected = whole_body(&secret, &inject, &body);
                         for first in 0..=body.len() {
@@ -1057,6 +1069,24 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A stretch that a form as written and a form between zero bytes both cover is replaced by
+    /// one marker, written as the form that starts first is.
+    #[test]
+    fn a_stretch_two_forms_cover_takes_the_marker_of_the_first() {
+        let secret = secret("aa");
+        let inject = InjectMode::query_param("key").unwrap();
+        for (body, expected) in [
+            (&b"aa\0a."[..], &b"[REDACTED]."[..]),
+            (b"a\0aa.", b"[\0R\0E\0D\0A\0C\0T\0E\0D\0]."),
+        ] {
+            assert_eq!(whole_body(&secret, &inject, body), expected);
+            for first in 0..=body.len() {
+                let redactor = ResponseRedactor::new(&secret, &inject);
+                assert_eq!(streamed(redactor, body, first, body.len()), expected);
             }
         }
     }
@@ -1151,12 +1181,25 @@ mod tests {
     }
 
     /// A form with a character at or above U+0100 is searched for as written only: its copy in
-    /// UTF-16 need not hold a zero byte, which is what starts the search.
+    /// UTF-16 need not hold a zero byte, which is what starts the search. So is a form of one
+    /// character, which is the same bytes with zero bytes between its characters.
     #[test]
     fn a_form_with_a_character_above_latin_1_is_searched_for_as_written_only() {
-        let body = in_wide("utf-16le", "echo fake-\u{4e2d}-key.");
+        let scrubbers = |value: &str| {
+            let redactor = ResponseRedactor::new(&secret(value), &bearer());
+            std::iter::successors(Some(&redactor), |form| form.next.as_deref()).count()
+        };
+        assert_eq!(scrubbers("fake-\u{4e2d}-key"), 1);
+        assert_eq!(scrubbers("f"), 1);
+        assert_eq!(scrubbers("fake-\u{e9}-key"), 3);
+        // Neither the form nor the text left when that character is taken out of it is replaced.
+        let body = in_wide("utf-16le", "echo fake-\u{4e2d}-key and fake--key.");
         let redactor = ResponseRedactor::new(&secret("fake-\u{4e2d}-key"), &bearer());
         assert_eq!(streamed(redactor, &body, 4, 9), body);
+        assert_eq!(
+            whole_body(&secret("fake-\u{4e2d}-key"), &bearer(), &body),
+            body
+        );
         let body = in_wide("utf-16le", "echo fake-\u{e9}-key.");
         let redactor = ResponseRedactor::new(&secret("fake-\u{e9}-key"), &bearer());
         assert_eq!(
