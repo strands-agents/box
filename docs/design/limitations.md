@@ -42,6 +42,15 @@ These file operations do not enter policy history:
 So a history rule can't account for a read that took one of those routes. The
 [policy page](policy.md#durable-history) explains why policy history isn't a complete audit record.
 
+A rule on an HTTP request reads the request the gateway forwards, and a server can read that
+request another way. The gateway closes the cases it knows: it puts the path in one form, and it
+refuses a request whose `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` header
+names a method other than the request line's
+([TLS and `http:request`](egress.md#tls-and-httprequest)). It does not
+read the body or the query for a method. A server that takes its method from a form field or a
+query parameter, such as `_method=DELETE`, acts on a method that no rule decided, and the record
+shows the method of the request line. Write rules for such a server on the host and the path.
+
 Strands Shell and Monty run outside every sandbox, so a broad
 filesystem permit lets them reach paths the agent's own grants never could, including credential
 stores. See [no credential floor sits beneath the interpreters](decisions.md#no-credential-floor-sits-beneath-the-interpreters).

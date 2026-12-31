@@ -179,6 +179,19 @@ async fn run_l7_legs(
         )
     };
 
+    // Policy decides the method of the request line, so a header that names another one is refused
+    // here, before a credential is attached, as an ambiguous path is.
+    if let Some(header) = header_naming_another_method(&method, &req.headers) {
+        let body = format!("a method named in {header} must match the request line");
+        return Ok(refuse(
+            &format!(
+                "{header} names a method other than the request line's; refused — a server can \
+                 act on the method a header names"
+            ),
+            WorkloadResponse::refusal(403, body.as_bytes()),
+        ));
+    }
+
     let handshake = match handshake {
         Handshake::None => None,
         Handshake::Malformed(why) => {
@@ -821,6 +834,33 @@ pub(crate) fn emit_decision(
     });
 }
 
+/// The request headers that some servers read the method from, in place of the request line.
+const METHOD_HEADERS: [&str; 3] = [
+    "X-HTTP-Method-Override",
+    "X-HTTP-Method",
+    "X-Method-Override",
+];
+
+/// The first of [`METHOD_HEADERS`] in `headers` whose value is not `method`, in any letter case.
+fn header_naming_another_method(method: &str, headers: &HeaderMap) -> Option<&'static str> {
+    headers.iter().find_map(|(name, value)| {
+        let header = METHOD_HEADERS
+            .into_iter()
+            .find(|header| is_spelling_of(name, header))?;
+        let named = value.trim_matches([' ', '\t']);
+        (!named.eq_ignore_ascii_case(method)).then_some(header)
+    })
+}
+
+/// Whether `name` is `header` in any letter case, counting `_` as the `-` that some servers read
+/// it as.
+fn is_spelling_of(name: &str, header: &str) -> bool {
+    name.len() == header.len()
+        && name.bytes().zip(header.bytes()).all(|(written, expected)| {
+            written.eq_ignore_ascii_case(&expected) || (written == b'_' && expected == b'-')
+        })
+}
+
 /// Record the denial of `request` on `connect`, and return `refusal`, the response that answers it.
 pub(crate) fn deny(
     state: &SharedState,
@@ -1038,6 +1078,111 @@ fn validate_request_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        HeaderMap::from_pairs(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        )
+    }
+
+    #[test]
+    fn a_header_that_names_another_method_is_found_in_each_spelling() {
+        for (name, header) in [
+            ("X-HTTP-Method-Override", "X-HTTP-Method-Override"),
+            ("x-http-method-override", "X-HTTP-Method-Override"),
+            ("X_HTTP_METHOD_OVERRIDE", "X-HTTP-Method-Override"),
+            ("X-Http_Method-override", "X-HTTP-Method-Override"),
+            ("X-HTTP-Method", "X-HTTP-Method"),
+            ("x_http_method", "X-HTTP-Method"),
+            ("X-Method-Override", "X-Method-Override"),
+            ("x-METHOD_override", "X-Method-Override"),
+        ] {
+            let sent = sent_headers(&[("Accept", "*/*"), (name, "DELETE")]);
+            assert_eq!(
+                header_naming_another_method("POST", &sent),
+                Some(header),
+                "{name}"
+            );
+            assert_eq!(
+                header_naming_another_method("DELETE", &sent),
+                None,
+                "{name}"
+            );
+            assert_eq!(
+                header_naming_another_method("delete", &sent),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_value_is_compared_whole_without_its_outer_blanks() {
+        let name = "X-HTTP-Method-Override";
+        for same in ["POST", "post", "Post", " POST", "POST\t", " \tpost \t"] {
+            let sent = sent_headers(&[(name, same)]);
+            assert_eq!(
+                header_naming_another_method("POST", &sent),
+                None,
+                "{same:?}"
+            );
+        }
+        for other in [
+            "",
+            " ",
+            "POS",
+            "POSTS",
+            "POST,POST",
+            "POST DELETE",
+            "P OST",
+            "POST\u{a0}",
+        ] {
+            let sent = sent_headers(&[(name, other)]);
+            assert_eq!(
+                header_naming_another_method("POST", &sent),
+                Some(name),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_header_that_names_another_method_is_the_one_reported() {
+        let sent = sent_headers(&[
+            ("X-Method-Override", "POST"),
+            ("X-HTTP-Method", "PUT"),
+            ("X-HTTP-Method-Override", "DELETE"),
+        ]);
+        assert_eq!(
+            header_naming_another_method("POST", &sent),
+            Some("X-HTTP-Method")
+        );
+        assert_eq!(
+            header_naming_another_method("POST", &sent_headers(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_that_only_resembles_one_of_the_headers_is_not_read() {
+        for name in [
+            "X-HTTP-Method-Overrid",
+            "X-HTTP-Method-Overrides",
+            "X-HTTP-Method-Overridf",
+            "XHTTP-Method-Override",
+            "X-HTTP-Method Override",
+            "X-HTTP-Method.Override",
+            "X-HTTP-Methods",
+            "X-Method",
+            "Method-Override",
+            "X--Method-Override",
+        ] {
+            let sent = sent_headers(&[(name, "DELETE")]);
+            assert_eq!(header_naming_another_method("POST", &sent), None, "{name}");
+        }
+    }
 
     #[test]
     fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {

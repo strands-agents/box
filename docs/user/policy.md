@@ -438,6 +438,27 @@ policy denied this operation on 'example.com:443' [default-deny]: No permit poli
 A `[egress.<name>]` table with no matching permit leaves the host unreachable. A permit with no
 binding sends the request with a placeholder in place of the secret, which the provider rejects.
 
+### A rule on a method and a method in a header
+
+`context.input.method` is the method of the request line. Some servers act on a method that a
+request header names instead: `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override`.
+A `POST` with `X-HTTP-Method-Override: DELETE` runs as a `DELETE` on such a server. So the
+gateway refuses a request whose header names a method other than the request line's. The agent
+receives a `403` response, and the request never leaves the box:
+
+```text
+a method named in X-HTTP-Method-Override must match the request line
+```
+
+The refusal does not depend on the policy, and [log-only mode](#log-only-mode) keeps it. A
+header that names the request line's own method, in any letter case, is sent on. A client that
+needs `PATCH` or `DELETE` must send it on the request line, where a rule can permit it.
+
+The gateway reads those three headers and nothing else. A server that takes the method from a
+form field or a query parameter, such as `_method=DELETE`, still acts on a method that no rule
+decided. For such a server, write rules on the host and the path.
+[Policy limitations](security.md#policy-limitations) lists this limit.
+
 ### Reach a service on your machine
 
 The agent reaches `http://host.box.internal:4259`, a service on your machine's loopback, and no other

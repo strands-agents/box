@@ -201,6 +201,18 @@ then records the usual decision. Host-wide access can preserve these forms. In l
 credential selection refuses such a path: Box lets the request through where policy depends on the
 path, and records the denial that an enforced policy makes.
 
+Policy decides the method of the request line, and some servers act on a method that the header
+`X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` names instead. The gateway
+returns HTTP 403 for a request whose header names a method other than the request line's, and
+records a denial. It matches the header name in any letter case and reads `_` as `-`, because
+some servers do. It compares the whole value with the method, without regard to letter case, so
+an empty value or a list is refused as well. The check runs before credential edits and before
+`http:request` is decided, on plain HTTP and inside a `CONNECT`, and for a WebSocket handshake.
+It is a refusal beneath policy: no rule turns it off, and log-only mode keeps it. A header that
+names the request line's method is forwarded as written. The gateway reads a method from no
+other place, so a server that takes one from the body or the query is outside this check;
+[the limits page](limitations.md#policy-sees-only-requests-that-reach-it) says so.
+
 The forwarded request retains its query, including an explicitly empty `?`. This applies to plain
 HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `/report` remains
 `/report`. Header or path edits preserve an empty query unless the replacement path supplies its

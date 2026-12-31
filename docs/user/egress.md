@@ -958,6 +958,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
+| `a method named in X-HTTP-Method-Override must match the request line` | The request carries `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` with a method other than its own, such as a `POST` with `X-HTTP-Method-Override: DELETE`. The body names the header. Some servers act on the header's method, and policy decides the method of the request line, so send the method on the request line. Nothing reaches the server. |
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
