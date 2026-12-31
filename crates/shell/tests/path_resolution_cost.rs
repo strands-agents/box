@@ -41,7 +41,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 /// Sixteen times the parts allocate 15 to 20 times the bytes, and a walk that copies the path so far
 /// at each part more than 100 times.
-// Blind to a walk that only reads the path again at each part, and to work on another thread.
+// Blind to a walk that only reads the path again at each part. The lower bound fails when the work
+// moves to another thread, which has a count of its own.
 fn assert_grows_linearly(
     kernel: &ShellKernel,
     root: &str,
@@ -61,7 +62,7 @@ fn assert_grows_linearly(
     let long_parts = GROWTH * short_parts;
     let long = bytes_to_check(long_parts);
     assert!(
-        long < 2 * GROWTH * short,
+        (GROWTH / 2 * short..2 * GROWTH * short).contains(&long),
         "{long_parts} parts under {root:?} allocated {long} bytes, {short_parts} allocated {short}"
     );
 }
