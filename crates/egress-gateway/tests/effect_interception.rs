@@ -1889,7 +1889,7 @@ const CONTENT_CODING_REASON: &str = "MCP frame refused: an MCP request that name
      server could decode it into another message, so the box cannot judge it";
 
 /// Each way a request can name a coding other than `identity`, alone or beside `identity`.
-const OTHER_CODINGS: [&[(&str, &str)]; 9] = [
+const OTHER_CODINGS: [&[(&str, &str)]; 10] = [
     &[("Content-Encoding", "gzip")],
     &[("content-encoding", "br")],
     &[("CONTENT-ENCODING", "GZIP")],
@@ -1898,6 +1898,7 @@ const OTHER_CODINGS: [&[(&str, &str)]; 9] = [
     &[("Content-Encoding", "deflate,identity")],
     &[("Content-Encoding", " , br")],
     &[("Content-Encoding", "identity"), ("Content-Encoding", "br")],
+    &[("Content-Encoding", "br"), ("Content-Encoding", "identity")],
     &[
         ("Content-Encoding", ""),
         ("content-encoding", "IDENTITY, zstd"),
@@ -1975,7 +1976,7 @@ fn an_mcp_request_with_no_coding_or_identity_is_forwarded_as_written() {
             .map(|(_, value)| value.trim())
             .collect();
         let written: Vec<&str> = headers.iter().map(|(_, value)| value.trim()).collect();
-        assert_eq!(forwarded, written);
+        assert_eq!(forwarded, written, "{headers:?}");
         assert!(seen.raw.ends_with(TOOL_CALL), "{headers:?}");
         let records = emitter.records();
         assert!(
