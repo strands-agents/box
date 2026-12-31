@@ -566,7 +566,11 @@ async fn run_l7_legs(
             settle(upstream.clone(), labelling, BodyContent::Encoded)?;
         }
         while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|error| ProxyError::Io(format!("upstream body: {error}")))?;
+            let frame = frame.map_err(|error| {
+                let kind = crate::transport::socket::error_kind(&error);
+                ProxyError::Io(format!("upstream body: {error}"))
+                    .classified(crate::FailureCategory::of_kind(kind).mid_body())
+            })?;
             if frame.data_ref().is_some_and(|data| !data.is_empty()) {
                 return Ok(WorkloadResponse::refusal(
                     403,
@@ -884,7 +888,8 @@ fn claim_effect(
 /// The response to an effect refusal or a static interceptor failure.
 pub(super) fn interceptor_error(error: &io::Error, mcp_request: Option<&[u8]>) -> WorkloadResponse {
     if error.kind() != io::ErrorKind::PermissionDenied {
-        return WorkloadResponse::failure(502, b"effect interceptor unavailable");
+        let word = crate::FailureCategory::CouldNotComplete.word();
+        return WorkloadResponse::failure(502, word.as_bytes());
     }
     let message = super::diagnostic::denial_message(error);
     if let Some(response) = mcp_request.and_then(|request| mcp_denial_response(request, &message)) {
@@ -1469,7 +1474,10 @@ mod tests {
             let bytes = crate::transport::socket::block_on(http1::collect(response.body, 16384))
                 .unwrap()
                 .unwrap();
-            assert_eq!(bytes, b"effect interceptor unavailable");
+            assert_eq!(
+                bytes,
+                crate::FailureCategory::CouldNotComplete.word().as_bytes()
+            );
         }
     }
 

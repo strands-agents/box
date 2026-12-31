@@ -678,7 +678,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   because no helper of this configuration looks there. After you make a missing folder yourself, start
   the box again.
 - No process of the box can write a file that the `credential_process` line names: the helper, and a
-  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for the interpreter in the
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for each path in the
   `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
   write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
   keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
@@ -693,7 +693,8 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   it or in it does the same, unless your whole home is in that folder. Box doesn't look for other hard
   links of the files in such a folder.
 - Box doesn't check a file that only the helper itself knows, such as
-  a module that it loads or a program that it starts through a link. A startup file of a shell, such as
+  a module that it loads, a program that it starts through a link, or a path with a variable in its `#!`
+  line, except for `${HOME}`, or a relative path after `env -C`. A startup file of a shell, such as
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
 - Box reads which helper a profile names when the box starts, and runs no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
@@ -827,6 +828,15 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 ``invalid Box configuration: `[gateway] upgrade_http` entry "<entry>" is not a host name: <reason>``.
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
+
+A tool that takes its server address from a reply can't be pointed at `http://`. hf-xet, which
+`huggingface_hub` uses to download model files, is one. In 1.3.0 and later it checks certificates
+against the macOS keychain and ignores `SSL_CERT_FILE`, so each storage request from a box on macOS
+fails with `OSStatus -26276` and is retried with backoff, and the download looks hung. Set
+`[agent] env.HF_HUB_DISABLE_XET = "1"`, and `huggingface_hub` downloads the same files over HTTPS
+through the gateway. The download then comes from `huggingface.co`, which redirects each Xet-backed
+file to a CDN host under `hf.co` that changes by region, so the [policy](./policy.md) must permit
+`huggingface.co` and `*.hf.co`. hf-xet 1.1.5 reads `SSL_CERT_FILE` and works in a box.
 
 ## Clients that ignore the proxy credentials
 
@@ -1187,25 +1197,34 @@ token separates.
 Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
-`x-strands-box-egress: failed`. The body says why, for example:
+`x-strands-box-egress: failed`. The body is one word naming the category of the failure, never the
+failure's own text, which can carry words the server chose:
 
 | Body | Cause |
 |---|---|
-| `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
-| `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
-| `effect interceptor unavailable` | The box's policy check failed. |
+| `did-not-resolve` | The host's name did not resolve. |
+| `connection-refused` | The host refused the connection. |
+| `unreachable` | The network or host was unreachable. |
+| `timed-out` | The connection, or the reply within the upstream deadline, took too long. A large upload shares the deadline with the reply. |
+| `certificate-expired` | The server's certificate has expired. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
+| `certificate-wrong-name` | The server's certificate is for a different name. |
+| `certificate-unknown-issuer` | The server's certificate chains to no root the gateway trusts. |
+| `certificate-refused` | The server's certificate was refused for another reason. |
+| `tls-handshake-failed` | The TLS handshake with the server failed. |
+| `closed-without-reply` | The server closed the connection before it replied. |
+| `dropped-mid-response` | The connection dropped part way through a reply the gateway had to read whole before relaying, such as an encoded reply on a credential route. When the reply is already on its way, Shell `curl` reports this itself. |
+| `response-too-large` | The reply broke one of the gateway's limits. |
+| `could-not-complete` | Any other failure, including the box's policy check failing. |
 
-Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
-the server. The box also prints the reason on stderr, naming the backend when the destination
-re-routes to one:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`.
+When several addresses of a host fail, the body names how the first one failed. Policy permitted
+the request, so it may have reached the server; `could-not-complete` may also mean the policy
+check itself failed. The box prints the full reason on stderr, naming the backend when the
+destination re-routes to one:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`. When the host
+doesn't resolve, the record is the permit, because policy permitted the host, and the reason is the
+resolver's error: `upstream connect failed: resolving <host>: <reason>`.
 
-A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
-the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
-When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
-box prints the resolver's error on stderr:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
+A 502 without the `x-strands-box-egress` header comes from the server.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and
