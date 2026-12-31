@@ -1523,11 +1523,14 @@ mod tests {
         }
         entry.command.push("--key=~/absent/key".into());
         record.enrichment.insert("threat".to_string(), entry);
-        let home = operator_home_directory().expect("a home");
-        let home = home.canonicalize().expect("a real path");
-        let loaded = ConfiguredCommands::load(&record).expect("the program loads");
-        let checked = ConfiguredCommands::of_enrichment_helpers(&record.enrichment)
-            .expect("the helper loads");
+        let home = directory.path().canonicalize().expect("a real path");
+        let (loaded, checked) = crate::test_support::with_operator_home(&home, || {
+            (
+                ConfiguredCommands::load(&record).expect("the program loads"),
+                ConfiguredCommands::of_enrichment_helpers(&record.enrichment)
+                    .expect("the helper loads"),
+            )
+        });
         for commands in [loaded, checked] {
             for file in [&script, &missing, &home.join("absent/key")] {
                 assert!(commands.on_demand_places().contains(file), "{file:?}");
