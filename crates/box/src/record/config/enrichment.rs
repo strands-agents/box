@@ -521,9 +521,9 @@ fn refuse_placement(entry: &EnrichmentEntry, root: &Path) -> Result<(), String> 
     }
 }
 
-/// The folder that `record`'s `[enrichment] root` names, resolved, after refusing one that is
-/// missing, is not a folder, is or holds the operator's home, or overlaps the box directory or
-/// Box's own state; `None` when the record declares no entry.
+/// The folder that `record`'s `[enrichment] root` names, after refusing one that is missing, is
+/// not a folder, does not resolve to itself, is or holds the operator's home, or overlaps the box
+/// directory or Box's own state; `None` when the record declares no entry.
 pub(crate) fn host_root(
     enrichment: &Enrichment,
     box_directory: &Path,
@@ -547,6 +547,14 @@ pub(crate) fn host_root(
     if resolved.parent().is_none() {
         return Err(refused(format!(
             "is {root}, which resolves to `/`; name the folder that holds the helpers"
+        )));
+    }
+    // A link on the way could be repointed during the run, moving the folder the floor keeps.
+    if resolved != Path::new(root) {
+        return Err(refused(format!(
+            "is {root}, which resolves to {}; write the folder as it resolves, with no link on \
+             the way to it",
+            resolved.display()
         )));
     }
     let home = canonical(&crate::record::layout::operator_home_directory()?);
@@ -1130,6 +1138,7 @@ pub(crate) mod tests {
         let helpers = home.join("helpers");
         std::fs::create_dir_all(&helpers).expect("the root");
         std::fs::create_dir_all(box_directory.join("inner")).expect("a folder in the box");
+        std::os::unix::fs::symlink(&helpers, home.join("link")).expect("a link to the root");
         std::fs::write(home.join("file"), "").expect("a file");
         let with_root = |root: &Path| super::Enrichment {
             root: Some(root.display().to_string()),
@@ -1151,6 +1160,11 @@ pub(crate) mod tests {
                 (box_directory.clone(), "overlaps Box's own state"),
                 (home.join("boxes"), "overlaps Box's own state"),
                 (box_directory.join("inner"), "overlaps Box's own state"),
+                (home.join("link"), "write the folder as it resolves"),
+                (
+                    home.join("link/../helpers"),
+                    "write the folder as it resolves",
+                ),
             ] {
                 let error = super::host_root(&with_root(&root), &box_directory)
                     .expect_err(&root.display().to_string())
@@ -1162,6 +1176,13 @@ pub(crate) mod tests {
                     .expect("no entry, no root"),
                 None
             );
+            // A later launch resolves the root again and refuses it once a link stands there.
+            std::fs::rename(&helpers, home.join("moved")).expect("the root moves");
+            std::os::unix::fs::symlink(home.join("moved"), &helpers).expect("a link in its place");
+            let error = super::host_root(&with_root(&helpers), &box_directory)
+                .expect_err("a root that a link replaced")
+                .to_string();
+            assert!(error.contains("write the folder as it resolves"), "{error}");
         });
     }
 

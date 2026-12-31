@@ -2038,9 +2038,11 @@ is written or as it resolves. The file refuses a program outside `root` when it 
 `` names the program "<program>", which is outside `[enrichment] root` <root>; install the helper in that folder, where no workload reaches it ``.
 A path in `reads` can lie inside `root` or outside it.
 
-When the run starts, Box resolves `root`. It refuses a `root` that it cannot resolve, that is not
-a folder, that is the operator's home or a folder that holds it, or that overlaps the box directory
-or Box's own state.
+When the run starts, and again for each process it starts, Box resolves `root`. It refuses a
+`root` that it cannot resolve, that is not a folder, that resolves to another path, because a link
+lies on the way to it, that is the operator's home or a folder that holds it, or that overlaps the
+box directory or Box's own state. Write `root` as it resolves: on macOS, a folder in `/var` or
+`/tmp` is written from `/private`.
 
 Box keeps the whole of `root` from every workload, as it keeps the box directory. Strands Shell,
 Monty, and the sandbox of each process refuse every read, write, and run of a path in it, whatever
