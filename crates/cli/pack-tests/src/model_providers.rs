@@ -114,19 +114,23 @@ fn each_shipped_model_provider_gets_its_own_key_at_its_own_host() {
     ] {
         assert!(!domains.contains_key(own_pack), "{own_pack}");
     }
-    domains.retain(|_, domains| domains.len() > 1);
+    let several = domains.iter().filter(|(_, domains)| domains.len() > 1);
+    let several = several.map(|(variable, domains)| {
+        let domains: Vec<&str> = domains.iter().map(String::as_str).collect();
+        format!("{variable}: {}", domains.join(", "))
+    });
     assert_eq!(
-        domains.into_keys().collect::<Vec<_>>(),
+        several.collect::<Vec<_>>(),
         // One company with two domains, most of them one for China and one for elsewhere
         [
-            "ALIBABA_TOKEN_PLAN_API_KEY",
-            "COHERE_API_KEY",
-            "KIMI_API_KEY",
-            "MINIMAX_API_KEY",
-            "MOONSHOT_API_KEY",
-            "STEPFUN_API_KEY",
-            "TENCENT_TOKEN_PLAN_API_KEY",
-            "ZHIPU_API_KEY",
+            "ALIBABA_TOKEN_PLAN_API_KEY: qianwenaiapi.com, qwencloudapi.com",
+            "COHERE_API_KEY: cohere.ai, cohere.com",
+            "KIMI_API_KEY: kimi.ai, kimi.com",
+            "MINIMAX_API_KEY: minimax.cn, minimax.io",
+            "MOONSHOT_API_KEY: moonshot.ai, moonshot.cn",
+            "STEPFUN_API_KEY: stepfun.ai, stepfun.com",
+            "TENCENT_TOKEN_PLAN_API_KEY: tencentcloudmaas.com, tencentmaas.com",
+            "ZHIPU_API_KEY: bigmodel.cn, z.ai",
         ]
     );
 }
