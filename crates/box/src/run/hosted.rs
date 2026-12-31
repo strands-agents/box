@@ -1236,13 +1236,13 @@ impl HostedBox {
                 discovery.close();
             }
             let stopped = broker.stop_within(limit);
-            let first = end_outlived(mark, limit, ended);
-            if stopped {
-                return first;
+            let mut programs = end_outlived(mark, limit, ended);
+            if !stopped {
+                drop(self.broker.take());
+                drop(self.discovery.take());
+                programs = with_shutdown(programs, end_outlived(mark, limit, || {}));
             }
-            drop(self.broker.take());
-            drop(self.discovery.take());
-            return with_shutdown(first, end_outlived(mark, limit, || {}));
+            return programs;
         }
         ended();
         Ok(())
@@ -1251,10 +1251,10 @@ impl HostedBox {
     /// End the run's programs, call `programs_ended`, before which a signal must not end the box, and stop
     /// every event producer before the final history flush.
     pub(crate) fn shutdown(&mut self, programs_ended: impl FnOnce()) -> Result<(), BoxError> {
-        let programs = self.end_programs(programs_ended);
         *RUNNING_POLICY
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        let programs = self.end_programs(programs_ended);
         if let Some(discovery) = &self.discovery {
             discovery.close();
         }
@@ -2808,6 +2808,22 @@ when temporal {
         shutdown.expect("the run ends");
         let late = late.expect("the programs ended");
         assert!(late.is_err(), "a tool started after the run ended");
+    }
+
+    /// **A second signal can end the box again also when a program stays**, because the rest of the shutdown
+    /// can wait for long.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_look_for_programs_still_gives_the_signals_back() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        hosted.end_limit = std::time::Duration::ZERO;
+        let mut left = program_of_the_run(hosted.attachment.run_mark);
+        let mut given_back = false;
+        let shutdown = hosted.shutdown(|| given_back = true);
+        let _ = left.kill();
+        left.wait().expect("the program is collected");
+        shutdown.expect_err("the look has no time to see it gone");
+        assert!(given_back);
     }
 
     /// **A run that cannot end each program it started fails, although its agent succeeded**: with no

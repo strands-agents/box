@@ -164,10 +164,10 @@ A PID can also pass to another program. So Box sends the signal with `proc_signa
 which names a process by its PID and its version, and the kernel sends nothing when either one is out
 of date. Box then asks again at its next look. A program can fork while Box looks, so Box looks again
 until eight looks in a row find nothing. A look passes over each PID that an earlier one found to be
-another program's, and Box forgets those once, at the first look that finds nothing. So it can still
-miss a program that forks without a pause and gets such a PID after that. When Box had to end a program
-this way, it names the program in `B1009`. When processes remain after about two seconds, the run ends
-with `B1010`, which names them and their PIDs.
+another program's. Box forgets those PIDs at the first look in a row that finds nothing, and not again
+in that row. So it can still miss a program that forks without a pause and gets such a PID after that.
+When Box had to end a program this way, it names the program in `B1009`. When processes remain after
+about two seconds, the run ends with `B1010`, which names them and their PIDs.
 
 `policy generate-schema` draws a mark for the sandboxes of its MCP servers, and ends what they left
 behind in the same way, after the last server stops.

@@ -105,8 +105,8 @@ Box does not provide the following protections:
   handle, such as `SIGKILL`, ends `strands-box run` itself. A `SIGINT`, `SIGTERM`, `SIGHUP`, or
   `SIGQUIT` can leave one only when the start of a tool or an MCP server was under way as Box began to
   end the run's programs, and takes more than two seconds. Unless the agent has a terminal of its own, as
-  when the `box` CLI runs at a terminal, a second such signal can also end Box before it has named a
-  program that it could not end (`B1010`). Any signal that ends `policy generate-schema` can leave one that
+  when the `box` CLI runs at a terminal, such a signal can also end Box after it failed to end a program and
+  before it has named that program (`B1010`). Any signal that ends `policy generate-schema` can leave one that
   an MCP server started. The program keeps its sandbox and the sandbox's grants until it exits.
   See [how a run ends every program it
   started](macos-enforcement.md#how-a-run-ends-every-program-it-started).
