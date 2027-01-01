@@ -528,7 +528,7 @@ pub(super) async fn open(
             "this file is still being read; write to another file, then rename it over this one",
         ));
     }
-    let mut file = open_file(host_path, flags, expected)?;
+    let file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
         // The first `HOST_READ_AT_OPEN` bytes are read here, so a read that fails within them,
         // such as of a directory, fails the open. Beyond them a reader holds at most
