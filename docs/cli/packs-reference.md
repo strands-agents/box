@@ -18,6 +18,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
+| `[saved-logins]` | Agent packs that ship with `box`. | Where the agent saves the provider keys that you give it. See [The keys saved in the agent](#the-keys-saved-in-the-agent). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
@@ -67,6 +68,36 @@ A pack can select [incoming storage mounts](profiles-reference.md#incoming-stora
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### The keys saved in the agent
+
+`[saved-logins]` names the SQLite database where the agent saves the keys that you give it, and what to
+ask it. `login` on a route names the provider there:
+
+```toml
+[saved-logins]
+database = "~/.my-agent/logins.db"
+providers = "select json_group_object(provider, key is not null) from login"
+key = "select key from login where provider = '{ref}'"
+
+[egress.openrouter]
+destinations = ["openrouter.ai"]
+secret.ref = "env://OPENROUTER_API_KEY"
+login = "openrouter"
+optional = true
+```
+
+| Key | What it does |
+| --- | --- |
+| `database` | The file, under your home. A file that isn't there means no saved keys. |
+| `providers` | The SQL whose answer is a JSON object with each provider: `1` for a login with a key, and `0` for any other login. It never answers with a key. |
+| `key` | The SQL whose answer is the key of one provider, whose name `box` writes in place of `{ref}`. |
+
+When the database has a key for the provider, a run uses it in place of the variable, and the agent gets
+the placeholder in that same variable. Only the packs that ship with `box` can hold `[saved-logins]` or
+`login`, and such a route has no placeholder in its hosts: otherwise a profile or a pack could send your
+saved keys to a host of its own.
+[A key saved in the agent](credentials.md#a-key-saved-in-the-agent) says which logins stay out.
 
 ## `[pack]`
 
@@ -189,7 +220,10 @@ A provider pack is a support pack with the `[egress.<name>]` route to a model ho
 `secret.ref` for its key, such as `@box/bedrock`. It declares nothing else to say that it is one.
 [Write a provider pack](packs.md#write-a-provider-pack) shows one.
 
-A profile names one provider beside its agent pack. `box` adds no check that the two work
+A profile names one provider beside its agent pack. For an agent that finds its providers by key,
+such as OpenCode, it can name several: each route sets
+[`optional`](profiles-reference.md#routes-and-other-hosts), and a run leaves out the ones whose key
+isn't set. `box` adds no check that the packs work
 together, and `box profile create` never picks a provider. A profile still fails to resolve when a
 pack reads an input that no pack declares, when two packs declare one route, or when two packs'
 routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends

@@ -1327,6 +1327,88 @@ fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present
     }
 }
 
+/// An optional route comes in when the host or the profile names its key, and in the box it is as any
+/// other route, so a key that fails stops the box.
+#[test]
+fn an_optional_route_comes_in_when_the_host_or_the_profile_names_its_key() {
+    let resolved = Scene::new()
+        .resolve(&profile(
+            r#"
+            [agent]
+            command = ["/bin/x"]
+            [egress]
+            a = { destinations = ["1.example.com"], optional = true, secret.ref = "env://SET" }
+            b = { destinations = ["2.example.com"], optional = true, secret.ref = "env://EMPTY" }
+            c = { destinations = ["3.example.com"], optional = true, secret.ref = "aws://" }
+            d = { destinations = ["4.example.com"], optional = true, secret.ref = "aws://work" }
+            e = { destinations = ["5.example.com"], optional = "linux", secret.ref = "env://UNSET" }
+            f = { destinations = ["6.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
+            "#,
+        ))
+        .expect("a resolve");
+    let egress = &resolved.egress;
+    assert_eq!(egress.keys().collect::<Vec<_>>(), ["a", "d", "e"]);
+    assert!(!egress.to_string().contains("optional"), "{egress}");
+    assert_eq!(
+        resolved.optional_routes.lines(),
+        ["a (SET), d (aws://work); 3 more without a key here"]
+    );
+}
+
+/// An optional route gives way to another entry that Box Core refuses beside it, and a run says so
+/// while its key does not already go to the same place.
+#[test]
+fn an_optional_route_gives_way_to_another_entry_for_its_host() {
+    let scene = Scene::new();
+    let resolved = |other: &str| {
+        scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = [\"/bin/x\"]\n[egress.maybe]\noptional = true\n\
+                 destinations = [\"api.example.com/v1\"]\nsecret.ref = \"env://SET\"\n{other}"
+            )))
+            .expect("a resolve")
+    };
+    let own = |destination: &str, more: &str| {
+        format!("[egress.own]\ndestinations = [\"{destination}\"]\n{more}\n")
+    };
+    const OTHER_KEY: &str = "secret.ref = \"env://OTHER\"";
+    const SAME_KEY: &str = "secret.ref = \"env://SET\"";
+    let optional = |key: &str| format!("optional = true\n{key}");
+    for (other, stays, is_said) in [
+        (own("API.example.com.:443/v2", OTHER_KEY), false, true),
+        (own("*.example.com", OTHER_KEY), false, true),
+        (own("other.example.com", OTHER_KEY), true, false),
+        // it becomes a policy rule
+        (own("api.example.com", ""), true, false),
+        (own("api.example.com", SAME_KEY), false, false),
+        (own("api.example.com/v1", SAME_KEY), false, false),
+        (own("api.example.com/v1/files", SAME_KEY), false, true),
+        (
+            "[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n".into(),
+            false,
+            true,
+        ),
+        // `maybe` comes first
+        (own("api.example.com/v2", &optional(SAME_KEY)), true, false),
+        (own("api.example.com/v1", &optional(SAME_KEY)), true, false),
+    ] {
+        let resolved = resolved(&other);
+        assert_eq!(resolved.egress.contains_key("maybe"), stays, "{other}");
+        let said = "not in the box: maybe (SET), because another route or an MCP server has its host or its variable";
+        let lines = resolved.optional_routes.lines();
+        assert_eq!(
+            lines.iter().any(|line| line == said),
+            is_said,
+            "{other}: {lines:?}"
+        );
+    }
+    let both = resolved(&own("api.example.com/v1", &optional(SAME_KEY)));
+    assert!(
+        !both.egress.contains_key("own"),
+        "the second one for a destination"
+    );
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();
@@ -7872,6 +7954,20 @@ mod on_the_host {
             "{keyed}"
         );
         assert!(!keyed.contains("The signed route"), "{keyed}");
+        let steps = |optional: &str| {
+            host.profile()
+                .name("optional")
+                .with("mine")
+                .with("anthropic")
+                .option("anthropic.optional", optional)
+                .create()
+                .expect("an agent missing is a note")
+                .next_steps(false)
+        };
+        let required = steps("false");
+        assert!(required.contains("in ANTHROPIC_API_KEY."), "{required}");
+        let optional = steps("true");
+        assert!(!optional.contains("ANTHROPIC_API_KEY"), "{optional}");
         operator_pack(
             &host,
             "corp",
@@ -7947,17 +8043,18 @@ mod on_the_host {
         let signed = route("\"${{ inputs.gate.signed }}\"");
         let keyed = route("{ variable = \"inputs.gate.signed\", equals = \"false\" }");
         assert!(crate::create::input_condition_fails(
-            &signed, &options, &none
+            &signed, "when", &options, &none
         ));
         assert!(!crate::create::input_condition_fails(
-            &keyed, &options, &none
+            &keyed, "when", &options, &none
         ));
         assert!(
-            !crate::create::input_condition_fails(&signed, &toml::Table::new(), &none),
+            !crate::create::input_condition_fails(&signed, "when", &toml::Table::new(), &none),
             "a value that nothing sets keeps the route"
         );
         assert!(!crate::create::input_condition_fails(
             &route("\"macos\""),
+            "when",
             &options,
             &none
         ));

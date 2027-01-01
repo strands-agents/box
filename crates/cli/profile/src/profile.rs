@@ -93,6 +93,11 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    /// The folder where the agent saves its logins, as written and with each link followed.
+    #[serde(skip)]
+    pub login_folders: Vec<String>,
+    #[serde(skip)]
+    pub optional_routes: crate::optional_routes::OptionalRoutes,
 }
 
 /// The experimental features a profile can select.

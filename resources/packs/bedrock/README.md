@@ -27,6 +27,16 @@ To sign with one named AWS profile, whatever `AWS_PROFILE` says, keep `aws` and 
 ref = "aws://your-profile"
 ```
 
+`bedrock.optional = true` under `[options]` starts the box without Bedrock when its key isn't set in your
+terminal, instead of stopping. With `api-key`, the key is `AWS_BEARER_TOKEN_BEDROCK`. With `aws`, it is
+`AWS_PROFILE` or another
+[variable for AWS credentials](../../../docs/cli/profiles-reference.md#routes-and-other-hosts). A profile
+in your AWS files alone doesn't count, but a `ref` that names one, as above, always brings Bedrock in.
+
+If a key is set but gives no credentials, such as an `AWS_PROFILE` whose session ended, the run stops
+and names the variable, so the agent doesn't move to another provider without telling you. Sign in
+again, or unset the variable. `@box/bedrock-mantle` doesn't take this option.
+
 ### Sign in with a Bedrock API key
 
 Pick `api-key` when `box profile create` asks how the box signs in, or set it in the `[options]`

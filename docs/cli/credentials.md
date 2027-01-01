@@ -38,6 +38,35 @@ Inside the box, `GH_TOKEN` holds a placeholder. The box swaps in the real token 
 `api.github.com` that carries the placeholder. [Hosts and credentials](profiles.md#hosts-and-credentials)
 shows more routes, such as one for `git push`.
 
+### A key saved in the agent
+
+Some agents save the keys that you give them. When the agent's pack says where, `box run` brings in
+each provider that has a key there and a route in the profile, and you export nothing:
+
+```text
+box: optional routes: groq (GROQ_API_KEY), openrouter (saved login); 328 more without a key here
+```
+
+The agent in the box gets a placeholder, as for a variable. A saved key wins over a variable for the
+same provider, also for a provider that the profile always needs. A key that you save while a box runs comes in with the next run.
+
+`box` only reads the agent's database, with `/usr/bin/sqlite3`, version 3.31 or later. macOS has that
+program. On Linux, install its package: `sqlite3` on Debian and Ubuntu, `sqlite` on Amazon Linux, Fedora,
+and Red Hat. In each run of that agent, the box's shell and Python can't read or change the database's
+folder, also while policy is off. Only a project of yours in that folder stays open. When a saved key
+comes in, nothing else in the box can read the database either.
+
+Some logins stay out, and the run says which ones and why:
+
+- **A login from a browser**, such as a ChatGPT or GitHub Copilot account. It isn't a key.
+- **A provider with no route in the profile, or whose route your profile changes.** A saved key goes only
+  to the hosts that ship with `box`. For a host of your own, name the key in the route's `secret.ref`.
+- **One of two providers that use one variable**, such as `ZHIPU_API_KEY` for both of Z.AI's plans. The
+  agent finds one placeholder in a variable, so the box takes one key for it: a saved key before a
+  variable, then the first one by name.
+- **All of them, when the box can reach the folder of the database**, through a grant or because the
+  folder is in your project. A box that can change that file could choose the keys.
+
 ## AWS credentials
 
 An `aws://` route signs each request to an AWS host with SigV4, outside the box. Every program in the

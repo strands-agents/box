@@ -9,6 +9,7 @@ use notify::{Event, RecursiveMode, Watcher};
 use super::banner::PolicyStatus;
 use super::{CompiledRun, Launcher, Loaded, RunSettings, compile_run, process_env};
 use crate::compile::Instance;
+use strands_box_cli_profile::saved_logins::SavedLogins;
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 pub(super) const OFF: &str =
@@ -30,6 +31,7 @@ pub(super) struct ProfilePolicy {
     instance: Instance,
     protected: Vec<PathBuf>,
     config: String,
+    saved_logins: SavedLogins,
     text: String,
     /// The forbids in `text` that `box` writes for every box, which stay while policy is off.
     generated: String,
@@ -69,6 +71,7 @@ impl ProfilePolicy {
             instance,
             protected,
             config: run.compiled.box_toml.clone(),
+            saved_logins: run.saved_logins.clone(),
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
         }
@@ -114,6 +117,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                saved_logins: Some(self.saved_logins.clone()),
                 shared: None,
             },
         )
@@ -499,6 +503,70 @@ pub(super) mod tests {
             received(&reloads).contains("latest"),
             "the reload reads the file"
         );
+    }
+
+    /// **A policy edit needs no restart when the agent saves a login during the run**: the run keeps
+    /// the logins that it started with.
+    #[test]
+    fn a_policy_edit_needs_no_restart_when_the_agent_saves_a_login() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        let folder = home.join(".strands/box/profiles/saved");
+        let (workspace, resources) = (home.join("project"), home.join("resources"));
+        let pack = resources.join("packs/saved");
+        std::fs::create_dir_all(&home).unwrap();
+        let copied = std::process::Command::new("/bin/cp")
+            .arg("-R")
+            .args([&crate::resources::source_tree(), &resources])
+            .status()
+            .unwrap();
+        assert!(copied.success(), "a copy of the resources");
+        for folder in [&folder, &workspace, &pack, &home.join("data")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(
+            pack.join("pack.toml"),
+            "[pack]\nname = \"@box/saved\"\nversion = 1\nkind = \"agent\"\n\
+             [run]\ncommand = [\"/usr/bin/true\"]\n[saved-logins]\ndatabase = \"~/data/logins.db\"\n\
+             providers = \"select json_group_object(provider, 1) from login\"\n\
+             key = \"select key from login where provider = '{ref}'\"\n\
+             [egress.acme]\ndestinations = [\"api.acme.example\"]\noptional = true\n\
+             login = \"acme\"\nsecret.ref = \"env://ACME_KEY\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("profile.toml"),
+            "packs = [\"@box/saved\"]\npolicies = [\"policy.dw\"]\n",
+        )
+        .unwrap();
+        std::fs::write(folder.join("policy.dw"), "").unwrap();
+        let launch = Launcher::from_host()
+            .home(&home)
+            .environment(&[("BOX_RESOURCES", &resources.display().to_string())])
+            .search_path("/usr/bin:/bin")
+            .prepare("saved", &workspace, None)
+            .unwrap();
+        assert_eq!(
+            launch.optional_routes.lines(),
+            ["none in the box; 1 without a key here"]
+        );
+        let saved = std::process::Command::new("/usr/bin/sqlite3")
+            .args(["-init", "."])
+            .arg(home.join("data/logins.db"))
+            .arg("create table login (provider, key); insert into login values ('acme', 'made-up')")
+            .status();
+        let Ok(saved) = saved else {
+            eprintln!("skipping: /usr/bin/sqlite3 is not here");
+            return;
+        };
+        assert!(saved.success(), "a login");
+        std::fs::write(
+            folder.join("policy.dw"),
+            "@id(\"latest\") forbid (principal, action, resource);",
+        )
+        .unwrap();
+        let pending = launch.policy.compile().unwrap().expect("the edit is new");
+        assert!(pending.text.contains("latest"), "{}", pending.text);
     }
 
     /// **A profile file's folder that is removed and made again still reloads**, as a `git checkout`

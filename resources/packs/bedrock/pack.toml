@@ -19,18 +19,26 @@ default = "aws"
 warning = """Choosing aws signs each Bedrock request with your default AWS identity, outside the box. On a cloud machine that can be the machine's own role.
 It also runs any credential_process in your AWS configuration. Keep a file that AWS_CONFIG_FILE or AWS_SHARED_CREDENTIALS_FILE names out of the project."""
 
+# For an agent that finds its providers by key, as OpenCode does.
+[inputs.bedrock.optional]
+description = "Start the box without this provider when its key isn't set, instead of stopping."
+type = "bool"
+default = false
+
 [agent.env]
 AWS_REGION = "${{ inputs.bedrock.region }}"
 
 # The box signs each request with your default AWS identity, outside the box. A route's secret
 # takes no `when`, so each sign-in is its own route.
 [egress.bedrock]
+optional = "${{ inputs.bedrock.optional }}"
 destinations = ["bedrock-runtime.${{ inputs.bedrock.region }}.amazonaws.com"]
 secret.ref = "aws://"
 when = { variable = "inputs.bedrock.sign-in", equals = "aws" }
 
 # The box adds your Bedrock API key to each request. The agent gets a stand-in value.
 [egress.bedrock-api-key]
+optional = "${{ inputs.bedrock.optional }}"
 destinations = ["bedrock-runtime.${{ inputs.bedrock.region }}.amazonaws.com"]
 secret.ref = "env://AWS_BEARER_TOKEN_BEDROCK"
 when = { variable = "inputs.bedrock.sign-in", equals = "api-key" }

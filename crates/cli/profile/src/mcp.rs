@@ -928,7 +928,7 @@ pub(crate) fn stand_ins(egress: &toml::Table, mcp: &toml::Table) -> BTreeMap<Str
 
 /// Each credential of a route or a remote server in `entry`, with the key that names it:
 /// `secret`, then `credential.<id>` for each entry of its credential table.
-fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
+pub(crate) fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
     entry
         .get("secret")
         .map(|secret| ("secret".to_string(), secret))

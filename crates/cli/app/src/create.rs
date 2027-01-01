@@ -12,6 +12,7 @@ use crate::reference::Sources;
 use crate::shared::Used;
 use crate::starter;
 use crate::tool::{Found, Tools};
+use strands_box_cli_profile::optional_routes::OPTIONAL;
 
 /// What `box profile create` writes into a new profile.
 #[derive(Debug, Clone)]
@@ -462,8 +463,12 @@ impl Settings {
                 _ => None,
             })
             .unwrap_or_default();
-        egress
-            .retain(|_, route| !input_condition_fails(route, &profile.table, &merged.declarations));
+        egress.retain(|_, route| {
+            let fails =
+                |key| input_condition_fails(route, key, &profile.table, &merged.declarations);
+            // a run starts without the key of an optional route, so no step asks for it
+            !fails("when") && (route.get(OPTIONAL).is_none() || fails(OPTIONAL))
+        });
         Ok(Draft {
             profile,
             text,
@@ -494,16 +499,17 @@ fn editing_starter(profile: &Profile, lookup: &Lookup) -> Result<String, Error> 
     ))
 }
 
-/// Whether `route` has a `when` on an input that the profile's `[options]`, or else the literal
-/// `default` of an input that reads nothing from the host, does not meet:
+/// Whether `route` has a `key`, its `when` or `optional`, on an input that the profile's `[options]`,
+/// or else the literal `default` of an input that reads nothing from the host, does not meet:
 /// `{ variable = "inputs.<name>", equals = ... }`, or `"${{ inputs.<name> }}"` for a `bool`. Any
-/// other `when` is kept.
+/// other condition holds.
 pub(crate) fn input_condition_fails(
     route: &toml::Value,
+    key: &str,
     profile: &toml::Table,
     declarations: &std::collections::BTreeMap<String, lang::Declaration>,
 ) -> bool {
-    let (variable, equals) = match route.get("when") {
+    let (variable, equals) = match route.get(key) {
         Some(toml::Value::Table(condition)) => match (
             condition.get("variable").and_then(toml::Value::as_str),
             condition.get("equals").and_then(toml::Value::as_str),
@@ -583,7 +589,7 @@ pub(crate) struct Draft {
     /// The policy starter the profile starts from, and the `policy.dw` copied from it.
     pub(crate) policy: Option<(PolicyStarter, String)>,
     pub(crate) agent: String,
-    /// The merged `[egress]` table, with its placeholders as written.
+    /// The merged `[egress]` table without its optional routes, with its placeholders as written.
     pub(crate) egress: toml::Table,
 }
 

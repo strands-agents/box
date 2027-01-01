@@ -669,6 +669,10 @@ fn generated_policy(
         }
     }
     protected_root_rules(&mut rules, run);
+    for (index, folder) in profile.login_folders.iter().enumerate() {
+        let prefix = format!("saved_logins_{index}");
+        directory_rules(&mut rules, run, &prefix, Path::new(folder), true);
+    }
     trusted_file_rules(&mut rules, home, "profile", run.trusted);
     trusted_file_rules(&mut rules, home, "settings", &profile.servers.settings);
     Ok((rules, unstarted))
@@ -681,7 +685,7 @@ fn generated_policy(
 /// own, and a root that resolves into a box home keeps only the rules on the links to it.
 fn protected_root_rules(rules: &mut Rules, run: &Run<'_>) {
     if let Some(resources) = run.resources {
-        directory_rules(rules, run, "resources", resources);
+        directory_rules(rules, run, "resources", resources, false);
     }
     let mut index = 0;
     for root in run.protected {
@@ -691,16 +695,23 @@ fn protected_root_rules(rules: &mut Rules, run: &Run<'_>) {
         {
             continue;
         }
-        if directory_rules(rules, run, &format!("protected_{index}"), root) {
+        if directory_rules(rules, run, &format!("protected_{index}"), root, false) {
             index += 1;
         }
     }
 }
 
-/// A `forbid` on writing, deleting, and moving `directory` and everything in it, and on moving or
-/// deleting each folder above it and each link on its written path. The rules name each path as a
+/// A `forbid` on writing, deleting, and moving `directory` and everything in it, and on moving or deleting
+/// each folder above it and each link on its written path. When it is `closed`, they forbid reading it and
+/// making a missing folder above it too, and leave a project in it open. The rules name each path as a
 /// decision reports it, and leave out what a box home's forbids already cover. Whether it wrote any.
-fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &Path) -> bool {
+fn directory_rules(
+    rules: &mut Rules,
+    run: &Run<'_>,
+    prefix: &str,
+    directory: &Path,
+    closed: bool,
+) -> bool {
     let home = (run.resolve)(run.home);
     let box_homes: Vec<PathBuf> = run
         .box_homes
@@ -745,22 +756,38 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
         return false;
     }
     rules.gap();
+    let named =
+        |folder: &PathBuf| format!("context.input.path == {}", literal(&tilde(&home, folder)));
     if protected {
-        let named = tilde(&home, &real);
-        let below = format!(
-            "context.input.path == {} || context.input.path like {}",
-            literal(&named),
-            pattern_below(&named),
-        );
-        for (action, verb) in [
-            ("fs:write", "write"),
-            ("fs:delete", "delete"),
-            ("fs:move", "move"),
-        ] {
+        let inside = |folder: &Path| {
+            let folder = tilde(&home, folder);
+            format!(
+                "context.input.path == {} || context.input.path like {}",
+                literal(&folder),
+                pattern_below(&folder),
+            )
+        };
+        let workspace = (run.resolve)(run.workspace);
+        let below = match closed && within(&workspace, &real) {
+            true => format!("({}) && !({})", inside(&real), inside(&workspace)),
+            false => inside(&real),
+        };
+        // a missing folder could be made as a link to another one
+        let missing = folders.iter().filter(|folder| closed && !folder.exists());
+        let missing: String = missing
+            .map(|folder| format!(" || {}", named(folder)))
+            .collect();
+        let made = format!("{below}{missing}");
+        let read = closed.then_some(("fs:read", "read", &below));
+        for (action, verb, paths) in read.into_iter().chain([
+            ("fs:write", "write", &made),
+            ("fs:delete", "delete", &below),
+            ("fs:move", "move", &below),
+        ]) {
             rules.forbid(
                 &format!("{prefix}_{verb}"),
                 &format!(
-                    "(principal, action == Box::Action::{action:?}, resource) when {{ {below} }};"
+                    "(principal, action == Box::Action::{action:?}, resource) when {{ {paths} }};"
                 ),
             );
         }
@@ -768,11 +795,7 @@ fn directory_rules(rules: &mut Rules, run: &Run<'_>, prefix: &str, directory: &P
     if folders.is_empty() {
         return true;
     }
-    let folders = folders
-        .iter()
-        .map(|folder| format!("context.input.path == {}", literal(&tilde(&home, folder))))
-        .collect::<Vec<_>>()
-        .join(" || ");
+    let folders = folders.iter().map(named).collect::<Vec<_>>().join(" || ");
     for (action, verb) in [("fs:move", "move"), ("fs:delete", "delete")] {
         rules.forbid(
             &format!("{prefix}_folder_{verb}"),
@@ -843,7 +866,7 @@ fn trusted_file_rules(rules: &mut Rules, home: &Path, prefix: &str, trusted: &[P
 }
 
 /// The strings of the list `value`, if it is one.
-fn strings_in(value: Option<&toml::Value>) -> Vec<&str> {
+pub(crate) fn strings_in(value: Option<&toml::Value>) -> Vec<&str> {
     value
         .and_then(toml::Value::as_array)
         .map(|items| items.iter().filter_map(toml::Value::as_str).collect())

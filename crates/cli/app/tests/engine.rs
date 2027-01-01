@@ -493,21 +493,31 @@ done"#;
 /// plant rules that the next run loads.
 #[test]
 fn policy_off_still_refuses_a_write_to_the_profiles_policy() {
+    let scene = Scene::new();
+    let target = scene.home().join(".strands/box/profiles/probe/policy.dw");
+    scene.profile("probe", PROBE, "permit (principal, action, resource);");
+    let write = format!(r#"printf "\n// planted\n" >> {}"#, target.display());
+    refused_with_policy_on_and_off(&write, |script| {
+        scene.command(&scene.workspace(), "probe", &["-c", script])
+    });
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(!text.contains("planted"), "{text}");
+}
+
+/// Check that the box's shell cannot do `task` with policy on, and then with policy off, in the run at
+/// a terminal that `run` gives for the agent's script.
+fn refused_with_policy_on_and_off(task: &str, run: impl FnOnce(&str) -> Command) {
     use std::io::{Read as _, Write as _};
     use std::os::unix::process::CommandExt as _;
     use std::sync::mpsc;
 
-    let scene = Scene::new();
-    let target = scene.home().join(".strands/box/profiles/probe/policy.dw");
-    scene.profile("probe", PROBE, "permit (principal, action, resource);");
     let script = format!(
         r#"printf 'READY\n'
 while IFS= read -r request; do
   [ "$request" = quit ] && break
-  if bash -c 'printf "\n// planted\n" >> {}' >/dev/null 2>&1; then result=WROTE; else result=REFUSED; fi
+  if bash -c '{task}' >/dev/null 2>&1; then result=DONE; else result=REFUSED; fi
   printf '%s %s\n' "$result" "$request"
-done"#,
-        target.display()
+done"#
     );
     let size = nix::pty::Winsize {
         ws_row: 40,
@@ -519,7 +529,7 @@ done"#,
     let mut input = std::fs::File::from(pair.master);
     let mut output = input.try_clone().unwrap();
     let slave = std::fs::File::from(pair.slave);
-    let mut command = scene.command(&scene.workspace(), "probe", &["-c", &script]);
+    let mut command = run(&script);
     command
         .env("TERM", "xterm-256color")
         .stdin(slave.try_clone().unwrap())
@@ -574,8 +584,6 @@ done"#,
         std::panic::resume_unwind(error);
     }
     succeeded(&output);
-    let text = std::fs::read_to_string(&target).unwrap();
-    assert!(!text.contains("planted"), "{text}");
 }
 
 fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
@@ -1927,6 +1935,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "dropped",
         "limits_ignored",
         "open_routes",
+        "optional_routes",
         "copies",
         "links",
         "parts",
@@ -2345,6 +2354,538 @@ env.STATE = "${{ storage.state }}"
         "box creates nothing in the workspace but the Linux .box"
     );
     assert_only_the_linux_project_configuration(&configuration);
+}
+
+/// A made-up key in the database of [`SavedLogins`].
+const SAVED_KEY: &str = "made-up-saved-key";
+
+/// A scene whose `box` ships the agent pack `@box/saved`: its agent is bash, and its one route takes
+/// the key that the agent saved for `acme` in `~/data/logins.db`.
+struct SavedLogins {
+    scene: Scene,
+    resources: PathBuf,
+}
+
+impl SavedLogins {
+    /// The scene with a key for `acme` and a browser login, or `None` on a host with no `sqlite3`.
+    fn new(key: &str) -> Option<Self> {
+        if !Path::new("/usr/bin/sqlite3").is_file() {
+            eprintln!("skipping: /usr/bin/sqlite3 is not here");
+            return None;
+        }
+        let scene = Scene::new();
+        let resources = scene.outside().join("resources");
+        let copied = Command::new("/bin/cp")
+            .arg("-R")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources"))
+            .arg(&resources)
+            .status()
+            .expect("cp runs");
+        assert!(copied.success(), "a copy of the resources");
+        let pack = resources.join("packs/saved");
+        std::fs::create_dir(&pack).expect("a pack folder");
+        std::fs::write(
+            pack.join("pack.toml"),
+            r#"
+[pack]
+name = "@box/saved"
+version = 1
+kind = "agent"
+
+[run]
+command = ["/bin/bash", "--noprofile", "--norc"]
+
+[env]
+PATH = "/usr/bin:/bin"
+
+[saved-logins]
+database = "~/data/logins.db"
+providers = "select json_group_object(provider, key is not null) from login"
+key = "select key from login where provider = '{ref}'"
+
+[egress.acme]
+destinations = ["api.acme.example"]
+optional = true
+login = "acme"
+secret.ref = "env://ACME_KEY"
+"#,
+        )
+        .expect("a pack");
+        std::fs::create_dir(scene.home().join("data")).expect("the agent's folder");
+        let sql = format!(
+            "create table login (provider text, key text); \
+             insert into login values ('acme', '{key}'), ('browser', null)"
+        );
+        let saved = Self { scene, resources };
+        assert!(saved.sqlite(&sql).success(), "a database");
+        Some(saved)
+    }
+
+    fn sqlite(&self, sql: &str) -> std::process::ExitStatus {
+        Command::new("/usr/bin/sqlite3")
+            .args(["-init", "."])
+            .arg(self.scene.home().join("data/logins.db"))
+            .arg(sql)
+            .status()
+            .expect("sqlite3 runs")
+    }
+
+    /// What `box run` gives for `profile` and `script`.
+    fn run(&self, profile: &str, script: &str) -> Output {
+        self.scene
+            .command(&self.scene.workspace(), profile, &["-c", script])
+            .env("BOX_RESOURCES", &self.resources)
+            .env("ACME_KEY", "made-up-variable-key")
+            .output()
+            .expect("box runs")
+    }
+
+    /// What `box profile show --full` prints for `profile` in `workspace`, each run of white space as
+    /// one space, and whether it succeeds.
+    fn show(&self, profile: &str, workspace: &Path) -> (bool, String) {
+        let output = self
+            .scene
+            .process(Path::new(env!("CARGO_BIN_EXE_box")))
+            .args(["profile", "show", profile, "--full"])
+            .current_dir(workspace)
+            .env("BOX_RESOURCES", &self.resources)
+            .env("ZHIPU_API_KEY", "made-up-variable-key")
+            .output()
+            .expect("box runs");
+        let printed = stdout(&output) + &stderr(&output);
+        assert!(!printed.contains(SAVED_KEY), "{printed}");
+        let words: Vec<&str> = printed.split_whitespace().collect();
+        (output.status.success(), words.join(" "))
+    }
+}
+
+/// **A key saved in the agent reaches it only as a stand-in**: no output and no file of the run holds
+/// it, and the Shell cannot read or change the database, whatever the policy permits. The key wins over
+/// the variable, as in the agent, and the run names the login that is no key.
+#[test]
+fn a_key_saved_in_the_agent_reaches_it_only_as_a_stand_in() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let policy = format!("{PROBE_POLICY}\n@id(\"all\") permit (principal, action, resource);");
+    scene.profile("saved", "packs = [\"@box/saved\"]\n", &policy);
+    let data = scene.home().join("data").display().to_string();
+    let script = format!(
+        "echo \"$ACME_KEY\"\nbash -c 'cat {data}/logins.db' || echo unread\n\
+         bash -c 'echo x > {data}/new' || echo unwritten\n"
+    );
+    let output = saved.run("saved", &script);
+    succeeded(&output);
+    let agent = stdout(&output);
+    let lines: Vec<&str> = agent.lines().collect();
+    assert!(lines[0].starts_with("strands_box_"), "{agent}");
+    assert_eq!(lines[1..], ["unread", "unwritten"]);
+    let said = stderr(&output);
+    for line in [
+        "box: optional routes: acme (saved login)\n",
+        "box: optional routes: not in the box: browser, which saved signed in to without an API key.",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    assert!(!said.contains(SAVED_KEY), "{said}");
+    let (shown, preview) = saved.show("saved", &scene.workspace());
+    assert!(shown && preview.contains("saved-login://acme"), "{preview}");
+    let holding = Command::new("/usr/bin/grep")
+        .args(["-rl", SAVED_KEY])
+        .args([&scene.root, &scene.outside])
+        .output()
+        .expect("grep runs");
+    assert_eq!(
+        stdout(&holding),
+        format!("{}\n", scene.home().join("data/logins.db").display())
+    );
+}
+
+/// **Policy off keeps the box's shell from the saved logins**: it cannot read them, or move their
+/// folder to a place where it can.
+#[test]
+fn policy_off_still_keeps_the_shell_from_the_saved_logins() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let policy = "permit (principal, action, resource);";
+    scene.profile("saved", "packs = [\"@box/saved\"]\n", policy);
+    let (data, project) = (scene.home().join("data"), scene.workspace());
+    let (data, project) = (data.display(), project.display());
+    let task = format!("cat {data}/logins.db || mv {data} {project}/moved || ls {data}/logins.db");
+    refused_with_policy_on_and_off(&task, |script| {
+        let mut command = scene.command(&scene.workspace(), "saved", &["-c", script]);
+        command.env("BOX_RESOURCES", &saved.resources);
+        command
+    });
+}
+
+/// **The box's shell stays out of the folder of the saved logins in a run that takes no saved key too**,
+/// because the next run reads it: with no key there, with a grant on the folder, and before the folder or
+/// one above it exists. A project in the folder stays open.
+#[test]
+fn the_shell_stays_out_of_the_saved_logins_in_each_run() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let (home, policy) = (scene.home(), "permit (principal, action, resource);");
+    let run = |profile: &str, workspace: &Path, script: &str| {
+        scene.profile(
+            "saved",
+            &format!("packs = [\"@box/saved\"]\n{profile}"),
+            policy,
+        );
+        let script = script.replace("HOME", &home.display().to_string());
+        let mut command = scene.command(workspace, "saved", &["-c", &script]);
+        let output = command.env("BOX_RESOURCES", &saved.resources).output();
+        let output = output.expect("box runs");
+        succeeded(&output);
+        assert!(!stderr(&output).contains("(saved login)"), "{output:?}");
+        stdout(&output)
+    };
+    let change = "bash -c 'cat HOME/data/logins.db' >/dev/null || echo unread\n\
+                  bash -c 'echo > HOME/data/logins.db-wal' || echo unwritten\n\
+                  bash -c 'mv HOME/data HOME/moved' || echo unmoved\n";
+    let grant = "[agent.filesystem]\nread = [\"~/data\"]\n";
+    let refused = "unread\nunwritten\nunmoved\n";
+    assert_eq!(run(grant, &scene.workspace(), change), refused);
+    let inside = home.join("data/project");
+    std::fs::create_dir(&inside).expect("a project");
+    let own = format!(
+        "{change}bash -c 'echo mine > file; cat file; rm file; mv . ../other' || echo kept"
+    );
+    assert_eq!(run("", &inside, &own), format!("{refused}mine\nkept\n"));
+    assert!(saved.sqlite("delete from login").success(), "no key");
+    assert_eq!(run("", &scene.workspace(), change), refused);
+    std::fs::rename(home.join("data"), home.join("kept")).expect("no folder of the agent");
+    let make =
+        "bash -c 'mkdir HOME/data' || echo unmade\nbash -c 'ln -s kept HOME/data' || echo unlinked";
+    assert_eq!(run("", &scene.workspace(), make), "unmade\nunlinked\n");
+    let pack = saved.resources.join("packs/saved/pack.toml");
+    let text = std::fs::read_to_string(&pack).expect("the pack");
+    std::fs::write(&pack, text.replace("~/data/", "~/above/data/")).expect("the pack");
+    let make = make.replace("/data", "/above");
+    assert_eq!(run("", &scene.workspace(), &make), "unmade\nunlinked\n");
+}
+
+/// **A saved key that Box Core cannot read stops the run**, because the agent would go on with
+/// another provider.
+#[test]
+fn a_saved_key_that_box_core_cannot_read_stops_the_run() {
+    let Some(saved) = SavedLogins::new("") else {
+        return;
+    };
+    saved
+        .scene
+        .profile("saved", "packs = [\"@box/saved\"]\n", PROBE_POLICY);
+    let output = saved.run("saved", "echo started");
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "", "the agent started");
+    assert!(stderr(&output).contains("B0104"), "{}", stderr(&output));
+}
+
+/// **Only a pack that `box` ships sends a saved key to a host**: a profile, a profile file that runs
+/// by its path, and an operator's pack are refused when they name one, and a route that a profile
+/// changes takes none.
+#[test]
+fn only_a_shipped_pack_sends_a_saved_key_to_a_host() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let workspace = scene.workspace();
+    let file = scene.home().join("mine.toml");
+    let packs = "packs = [\"@box/saved\"]\n";
+    let write = |table: &str| {
+        scene.profile("saved", &format!("{packs}{table}"), PROBE_POLICY);
+        let by_path = format!("{packs}[profile]\nname = \"filed\"\n{table}");
+        std::fs::write(&file, by_path).expect("a profile file");
+        scene.pack(
+            "mine",
+            &format!("[pack]\nname = \"mine\"\nversion = 1\nkind = \"support\"\n{table}"),
+        );
+    };
+    let packed = "packs = [\"@box/saved\", \"mine\"]\n";
+    scene.profile("packed", packed, PROBE_POLICY);
+    let by_path = file.display().to_string();
+    let mine = "destinations = [\"mine.example\"]\n";
+    let named = "ref = \"saved-login://acme\", env = \"MINE\"";
+    let login = "login = \"acme\"\nsecret.ref = \"env://MINE\"\n";
+    for (table, said) in [
+        (
+            format!("[egress.mine]\n{mine}secret = {{ {named} }}\n"),
+            "`[egress.mine]` names a key saved in the agent",
+        ),
+        (
+            format!("[egress.mine]\n{mine}credential.one = {{ {named}, header = \"x\" }}\n"),
+            "`[egress.mine]` names a key saved in the agent",
+        ),
+        (
+            "[telemetry.mine]\nkind = \"otlp\"\ndestination = \"https://mine.example\"\n\
+             secret = { ref = \"saved-login://acme\", header = \"x\" }\n"
+                .to_string(),
+            "`[telemetry.mine]` names a key saved in the agent",
+        ),
+        (
+            format!("[egress.mine]\n{mine}{login}"),
+            "only a pack that box ships holds `[egress.mine] login`",
+        ),
+        (
+            "[saved-logins]\ndatabase = \"~/data/logins.db\"\n".to_string(),
+            "only a pack that box ships holds `[saved-logins]`",
+        ),
+    ] {
+        write(&table);
+        for profile in ["saved", &by_path, "packed"] {
+            let (shown, printed) = saved.show(profile, &workspace);
+            assert!(
+                !shown && printed.contains(said),
+                "{profile}: {said}: {printed}"
+            );
+        }
+    }
+    // a pack holds no such table
+    write(&format!(
+        "[mcp.mine]\ntype = \"http\"\n{mine}secret = {{ {named} }}\n"
+    ));
+    for profile in ["saved", &by_path] {
+        let (shown, printed) = saved.show(profile, &workspace);
+        let said = "`[mcp.mine]` names a key saved in the agent";
+        assert!(!shown && printed.contains(said), "{profile}: {printed}");
+    }
+    let changed = "the key saved in saved for acme, because this profile has no route for it or \
+                   changes the one that box ships";
+    for (table, profiles, said) in [
+        (
+            format!("[egress.acme]\n{mine}"),
+            &["saved", &by_path] as &[&str],
+            changed,
+        ),
+        (
+            "[secret-source.saved-login]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [\"/usr/bin/true\", \"{ref}\"]\n"
+                .to_string(),
+            &["saved"],
+            "the keys saved in saved, because the scheme `saved-login` has two secret sources",
+        ),
+    ] {
+        write(&table);
+        for profile in profiles {
+            let (shown, printed) = saved.show(profile, &workspace);
+            let said = format!("not in the box: {said}");
+            assert!(
+                shown && printed.contains(&said),
+                "{profile}: {said}: {printed}"
+            );
+            assert!(
+                !printed.contains("saved-login://acme"),
+                "{profile}: {printed}"
+            );
+        }
+    }
+}
+
+/// **A database that an earlier box could write asks first**, as each file that a run reads, and so does
+/// its log: a box could put a key of its own there, and the agent would send your prompts with it.
+#[test]
+fn saved_keys_that_an_earlier_box_could_write_wait_for_a_yes() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    scene.profile("saved", "packs = [\"@box/saved\"]\n", PROBE_POLICY);
+    let command = || {
+        let mut command = scene.command(&scene.workspace(), "saved", &["-c", "echo started"]);
+        command.env("BOX_RESOURCES", &saved.resources);
+        command
+    };
+    let run = || command().output().expect("box runs");
+    let taken = "box: optional routes: acme (saved login)";
+    assert!(stderr(&run()).contains(taken), "no box could write it");
+    let writes =
+        format!("{PROBE}filesystem.read = [\"~/data\"]\nfilesystem.write = [\"~/data\"]\n");
+    scene.profile("writer", &writes, PROBE_POLICY);
+    succeeded(&saved.run("writer", "true"));
+    let question =
+        |file: &str| format!("a box of `writer` could write \"~/data/{file}\", which `saved` uses");
+    stopped_to_ask(&run(), &question("logins.db"));
+    let screen = answered(command(), "saved", "2\r", 0);
+    assert!(screen.contains("started"), "{screen}");
+    assert!(
+        stderr(&run()).contains(taken),
+        "a yes counts for the next run"
+    );
+    let kept = Command::new("/usr/bin/sqlite3")
+        .args(["-init", ".", "-cmd", ".dbconfig no_ckpt_on_close on"])
+        .arg(scene.home().join("data/logins.db"))
+        .arg("pragma journal_mode = wal; update login set key = 'planted' where key is not null")
+        .status();
+    assert!(kept.expect("sqlite3 runs").success());
+    stopped_to_ask(&run(), &question("logins.db-wal"));
+}
+
+/// **Two keys for one variable stop no run**: a saved key comes before a variable of the terminal, and
+/// a route that must be there keeps its own key when another route holds its variable.
+#[test]
+fn a_saved_key_stops_no_run_over_a_variable_that_two_routes_share() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let save = |provider: &str| {
+        let sql = format!("update login set provider = '{provider}' where key is not null");
+        assert!(saved.sqlite(&sql).success(), "{sql}");
+    };
+    save("zai-coding-plan");
+    let packs = "packs = [\"@box/saved\", \"@box/model-providers\"]\n";
+    scene.profile("saved", packs, PROBE_POLICY);
+    let (shown, printed) = saved.show("saved", &scene.workspace());
+    assert!(shown, "{printed}");
+    for said in [
+        "optional zai-coding-plan (saved login);",
+        "not in the box: zai (ZHIPU_API_KEY), ",
+        "because another route or an MCP server has its host or its variable",
+    ] {
+        assert!(printed.contains(said), "{said}: {printed}");
+    }
+    save("openai");
+    let packs = "packs = [\"@box/saved\", \"@box/openai\"]\n";
+    scene.profile("saved", packs, PROBE_POLICY);
+    let (_, printed) = saved.show("saved", &scene.workspace());
+    let said = "optional openai (saved login);";
+    assert!(
+        printed.contains(said),
+        "a route that is not optional: {printed}"
+    );
+    scene.profile(
+        "saved",
+        &format!(
+            "{packs}[egress.mine]\n\
+         destinations = [\"mine.example\"]\n\
+         secret = {{ ref = \"env://OPENAI_API_KEY\", phantom_prefix = \"sk-\" }}\n"
+        ),
+        PROBE_POLICY,
+    );
+    let (shown, printed) = saved.show("saved", &scene.workspace());
+    let said = "not in the box: the keys saved in saved, because another route or MCP server has \
+                another key in the variable of `[egress.openai]`";
+    assert!(shown && printed.contains(said), "{printed}");
+}
+
+/// **A box that can reach the folder of the database gets no saved key, and a line that says why**,
+/// through each list of each process, a link, or the project. The run goes on.
+#[test]
+fn a_box_that_reaches_the_saved_logins_gets_no_key() {
+    let Some(saved) = SavedLogins::new(SAVED_KEY) else {
+        return;
+    };
+    let scene = &saved.scene;
+    let home = scene.home();
+    let packs = "packs = [\"@box/saved\"]\n";
+    let refused = |table: &str, workspace: &Path, reason: &str| {
+        scene.profile("saved", &format!("{packs}{table}"), PROBE_POLICY);
+        let (shown, printed) = saved.show("saved", workspace);
+        let said = format!("not in the box: the keys saved in saved, because {reason}");
+        let why = printed.split(&said).nth(1).unwrap_or_default();
+        assert!(
+            shown && why.contains(" reaches ~/data,"),
+            "{said}: {printed}"
+        );
+        assert!(!printed.contains("saved-login://"), "{printed}");
+    };
+    scene.profile("saved", packs, PROBE_POLICY);
+    let (_, printed) = saved.show("saved", &scene.workspace());
+    assert!(printed.contains("saved-login://acme"), "{printed}");
+    let copy = "[storage]\ndirectories = [\"state\"]\n[[storage.files]]\nmode = \"copy\"\n\
+                source = \"~/data/logins.db\"\ntarget = \"state/logins.db\"\n";
+    scene.profile("saved", &format!("{packs}{copy}"), PROBE_POLICY);
+    let (shown, printed) = saved.show("saved", &scene.workspace());
+    let said = "a path that the plugin @box/saved-logins lists in `reads`";
+    assert!(shown && printed.contains(said), "{printed}");
+    assert!(!printed.contains("saved-login://"), "{printed}");
+    let inside = home.join("data/project");
+    std::fs::create_dir(&inside).expect("a project");
+    refused("", &inside, "~/data/project, where a box can write,");
+    std::fs::rename(home.join("data"), home.join("real")).expect("a moved folder");
+    std::os::unix::fs::symlink("real", home.join("data")).expect("a link");
+    let entry = |path: &str| home.join(path).display().to_string();
+    for (table, key, path) in [
+        ("agent", "write", "real"),
+        ("agent", "write_file", "real/logins.db-wal"),
+        ("agent", "read", "data"),
+        ("tool.probe", "write", "real/project"),
+        ("mcp.probe", "read_file", "data/logins.db"),
+    ] {
+        let start = match table {
+            "agent" => String::new(),
+            "mcp.probe" => "[mcp.probe]\ntype = \"stdio\"\ncommand = [\"/bin/cat\"]\n".to_string(),
+            _ => format!("[{table}]\ncommand = [\"/bin/cat\"]\n"),
+        };
+        let path = entry(path);
+        refused(
+            &format!("{start}[{table}.filesystem]\n{key} = [{path:?}]\n"),
+            &scene.workspace(),
+            &format!("`[{table}.filesystem] {key} = ["),
+        );
+    }
+    let data = scene.workspace().join("data");
+    std::fs::rename(home.join("real"), &data).expect("a moved folder");
+    std::fs::remove_file(home.join("data")).expect("the old link");
+    std::os::unix::fs::symlink(&data, home.join("data")).expect("a link into the project");
+    refused("", &scene.workspace(), "~/project, where a box can write,");
+    let output = saved.run("saved", "echo started");
+    succeeded(&output);
+    assert_eq!(stdout(&output), "started\n");
+}
+
+/// **A key that the host names and that does not work stops the run, with the reason**, because the
+/// agent would go on with another provider. A host that names no key starts without the provider.
+#[test]
+fn a_key_that_the_host_names_and_that_fails_stops_the_run() {
+    let scene = Scene::new();
+    let aws = scene.home().join(".aws");
+    std::fs::create_dir_all(&aws).expect("a folder");
+    std::fs::write(
+        aws.join("config"),
+        "[profile work]\ncredential_process = /usr/bin/false\n",
+    )
+    .expect("the AWS configuration");
+    scene.profile(
+        "bedrock",
+        &format!("packs = [\"@box/bedrock\"]\n{PROBE}[options]\nbedrock.optional = true\n"),
+        PROBE_POLICY,
+    );
+    let run = |variables: &[(&str, &str)]| {
+        scene
+            .command(&scene.workspace(), "bedrock", &["-c", "echo started"])
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .envs(variables.iter().copied())
+            .output()
+            .expect("box runs")
+    };
+    // Box Core takes a value of only spaces as unset
+    let without = run(&[("AWS_PROFILE", " ")]);
+    succeeded(&without);
+    assert_eq!(stdout(&without), "started\n");
+    assert!(
+        stderr(&without).contains("optional routes: none in the box; 1 without a key here"),
+        "{}",
+        stderr(&without)
+    );
+    let stopped = run(&[("AWS_PROFILE", "work")]);
+    assert!(!stopped.status.success(), "{}", stderr(&stopped));
+    assert_eq!(stdout(&stopped), "", "the agent started");
+    let way_out = "box: bedrock is in the box because AWS_PROFILE is set here. ";
+    for part in ["B0104", way_out, "credential_process"] {
+        assert!(
+            stderr(&stopped).contains(part),
+            "{part}: {}",
+            stderr(&stopped)
+        );
+    }
 }
 
 /// **A `deny` on a placeholder that the profile copies into the agent's storage keeps the path

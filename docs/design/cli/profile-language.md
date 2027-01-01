@@ -1029,10 +1029,11 @@ A model provider is a pack beside the agent's. It holds the route to a model hos
 `secret.ref` for its key. It is a `support` pack, and declares no marker that it is a provider.
 
 An agent pack is a pack of kind `agent`. A profile names one provider pack beside its
-agent pack, but `box` adds no provider check of its own. The merge still refuses two packs that declare
+agent pack, or several whose routes are [optional](#optional-routes) for an agent that finds each
+provider by its key, but `box` adds no provider check of its own. The merge still refuses two packs that declare
 one route or read one `env://` variable, and resolution refuses a placeholder that reads an input no pack declares. A combination
 that passes both and does not work fails when the agent runs. `box profile create` adds no
-provider: `--with` names it. The profile sets a key other than the pack's own with `secret.ref`
+provider of its own: `--with` or the starter names it. The profile sets a key other than the pack's own with `secret.ref`
 under the route.
 
 An agent pack that works with more than one provider, and needs a setting for one of them,
@@ -1046,13 +1047,94 @@ each request, so the agent finds its provider's usual variable. The agent's own 
 the model. When those settings name a provider that the profile does not route, the gateway refuses
 the requests with a `403` and the `x-strands-box-egress: refused` header.
 
+## Optional routes
+
+A route that sets `optional` to `true`, or to a placeholder for a `bool` input, stays out of the
+box when nobody names its key. An agent that finds each provider by its key, such as OpenCode, then
+gets the providers in the box that it offers on the host. A key that the host or the profile names
+must work: Box Core stops the run (B0104), because the agent would otherwise go on with another
+provider, which can cost money or send the work elsewhere. When the AWS SDK finds no credentials, its
+reason names no variable, so the run names the one that brought the route in.
+
+`box` decides, in `optional_routes::named_by`, and Box Core gets no `optional`:
+
+- `env://<NAME>`: the variable holds more than whitespace. Box Core takes one of only whitespace as
+  unset.
+- `aws://`: the host sets one of the five variables that name AWS credentials (`AWS_VARIABLES`). A
+  profile in the AWS files alone does not count, and OpenCode does not offer Bedrock for one.
+- Any other `secret.ref`, such as `op://...` or `aws://<profile>`, names the key itself, so the route
+  stays, as a route with `credential.<id>` does.
+
+A route that stays out brings no permit, so a pack with hundreds of providers adds only the routes
+with a key to `box.toml` and to the policy. `box` reads only whether a value is set
+([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)). `reference::Credentials`
+comes from the merged profile, so no input or `env` entry can copy the variable of a route that a run
+leaves out.
+
+Box Core refuses two routes for one destination, and an agent can take the key of one host from two
+variables. So `OptionalRoutes::keep_apart` takes an optional route out when a declared MCP server or a
+route that is not optional has its host, or when an optional route before it in name order has its
+destination. The run says so, unless the same key goes to the same place by the other route. Where it
+takes out less than Box Core refuses, the box does not start.
+
+`scripts/model_providers.py` writes the routes of `@box/model-providers` from the list of providers in
+OpenCode's repository. They change only with a reviewed diff, and `box` never reads a host from the
+list that OpenCode downloads, because that list's owner could then send a key to any host.
+
+## Saved logins
+
+An agent such as OpenCode saves the keys of its providers in an SQLite database, and takes a saved key
+before a variable. `[saved-logins]` in the agent's pack names the file and the SQL that reads it, so the
+form of one agent's database stays out of `box`. `login` on a route names the provider in it.
+`saved_logins` turns the two into what an operator would write for a password manager, in a layer after
+the profile: a secret source for the scheme `saved-login`, and the route's `secret.ref`. So the merge,
+the [optional routes](#optional-routes), and Box Core treat it as any other secret.
+
+1. `SavedLogins::read` asks the database for each provider and whether its login is a key. It takes only a
+   number for each provider, so the answer can hold no key.
+2. `SavedLogins::routed` gives each route whose provider has a key
+   `secret.ref = "saved-login://<provider>"`, and `secret.env` with the variable of its own `env://`
+   reference, so the agent finds its stand-in where it looks.
+3. Box Core runs the source's command once for each of these providers and reads the key from the pipe. A
+   key that it cannot read stops the run (B0104), because the database named it.
+
+`box` reads the file itself, because it starts no program of the agent's outside the box.
+`/usr/bin/sqlite3` belongs to the system. It runs in `/` with `-readonly`, no variable of the operator
+(`/usr/bin/env -i`), and `-init .`, which takes the place of `~/.sqliterc`; `sqlite3` finds that file
+through the user ID, not through `HOME`. The path of the database starts with `/`, or with `file:` and
+is then escaped, so `sqlite3` reads no option and no URI parameter from it. A database in WAL mode opens
+read-only only beside its log, and the agent's last process can remove the log, so `box` then opens the
+file with `immutable=1`.
+
+The database makes `sqlite3` run nothing. The SQL starts with `pragma trusted_schema = 0`, so a view or
+a virtual table in it calls none of the functions that `sqlite3` adds to SQL, such as `edit()`, which
+runs a command. A read fires no trigger. A version older than 3.31 has no such pragma, and stops before
+it reads a login.
+
+What keeps a saved key where the operator put it:
+
+| Threat | What stops it |
+| --- | --- |
+| A profile, a profile file that runs by its path, or a pack sends a saved key to a host of its own. | `saved_logins::check` refuses `[saved-logins]` and `login` outside `box`'s own packs. A route that another file changes takes no saved key. `SavedLogins::guard` reads the resolved tables, which are what Box Core gets: it refuses a `saved-login://` that `box` did not write, and each route that takes a saved key must be the shipped one, field by field. So a shipped route whose host an input names takes none. |
+| A box writes the database and picks the key, or reads it. | `SavedLogins::guard` finds each grant of each process, the project, the run's storage, and the box home that reach the folder, through a link too. Then the source's `reads` keeps the folder from every sandbox. The `saved_logins_*` forbids keep the Shell and Monty from it, also while [policy is off](decisions.md#policy-off-keeps-the-forbids-box-writes). They are in each run of a pack that names the folder (`Resolved::login_folders`), because a run that takes no key can still change what the next one reads. They leave only a project inside the folder open. |
+| The key shows up in a file, an argument, or a message. | The source's command and `box.toml` hold the provider's name only. |
+
+Neither a database that `box` cannot read nor a grant that reaches it stops the run: `compile_run`
+compiles once more without the saved logins and says why. So does any other refusal that only the saved
+logins cause, such as a saved key and another route's key for one variable. In `keep_apart`, an optional
+route with a saved key comes before one with a variable, and takes out one that puts another key in its
+variable. A compile during the run keeps the logins that
+the run started with, because a new login on the host would otherwise turn a policy edit into a change
+that needs a restart.
+
 ## Routes with only `destinations`
 
 An `[egress.<name>]` route whose one key is `destinations`, a non-empty list of strings, in a pack
 or in the profile, names hosts that the agent reaches with no credential from the box, such as a
 login service. Box Core refuses an entry with no secret ("an entry with no secret declares only a
 destination, which policy already decides"), so `compile::is_open_route` keeps such a route out of
-`box.toml`. Each other route goes to `box.toml`, so Box Core still reads it: a misspelled
+`box.toml`. Each other route goes to `box.toml`, except an [optional route](#optional-routes)
+whose key is missing, so Box Core still reads it: a misspelled
 `secrets.ref`, a `header` outside `secret`, or `protocol = "mcp"` stops the run as before.
 `lang::check_secrets` refuses a `when` on a route's `secret` at load, because a `when` that drops
 it would leave a route with only `destinations`
@@ -1815,14 +1897,14 @@ records nothing. A file that an earlier box could write still stops the run, wit
 | --- | --- |
 | A value breaks out of its quotes | Each destination encodes the value. No placeholder in `policy.dw`, in a key, or in an `[options]` value, and no shell text. |
 | A value changes what a program parses, or a route's host | The input needs `pattern` or `values` ([Bounds](#bounds)). |
-| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
+| A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Only a route of `box`'s own packs takes a [saved login](#saved-logins). Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
 | A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
 | A pack widens the policy | A pack holds no `policies`, even an empty list. |
 | A pack opens a host | A route with only `destinations` permits only lowercase host names with an optional port, and only `net:connect` and `http:request` ([routes with only `destinations`](#routes-with-only-destinations)). |
 | A pack opens a service on the operator's loopback | `box` refuses no host name. `@box/open` forbids `net:connect` to a loopback address after DNS, whatever name resolves to it. `@box/scoped` and `@box/locked` reach a loopback host only when a profile or pack names it, and `box profile show` lists such a route as "no credential" ([decisions.md](decisions.md#a-pack-adds-no-policy)). |
 | A pack lets a tool bypass the gateway | Only a profile writes `[tool.<name>.network]`, which holds only `contain_egress`, and `box` passes it to Box Core as written. The load refuses `[network]` and `[tool.<name>.network]` in every pack ([decisions.md](decisions.md#only-a-profile-turns-off-a-tools-network-containment)). Box Core records `egress:native` each time the tool runs. |
 | Two packs disagree on an input | The value must satisfy each declaration, and a different default or source stops the run. |
-| A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
+| A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The host programs that `box` runs for a pack are the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder), and `/usr/bin/sqlite3`, for the [saved logins](#saved-logins) of a shipped agent pack. A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
 | A box plants a tool for a later run | A tool is skipped when its program, a helper, or a full path in a `#!` line of them lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
 | A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
