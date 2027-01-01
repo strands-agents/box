@@ -391,7 +391,7 @@ dependencies = [
  "hmac",
  "http",
  "percent-encoding",
- "sha2 0.11.0",
+ "sha2",
  "time",
  "tracing",
 ]
@@ -3018,7 +3018,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "sha1",
- "sha2 0.11.0",
+ "sha2",
  "smallvec",
  "speedate",
  "strum",
@@ -4871,17 +4871,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
@@ -5060,7 +5049,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2",
  "strands-box-containment",
  "strands-box-credentials",
  "strands-box-diagnostics",
@@ -5095,7 +5084,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "signal-hook",
  "strands-box",
  "strands-box-cli-profile",
@@ -5146,7 +5135,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "sysinfo",
  "tempfile",
  "toml",
@@ -5162,7 +5151,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2",
  "strands-box-diagnostics",
  "strands-box-egress-gateway",
  "strands-box-ingress",
@@ -5185,7 +5174,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2",
  "socket2",
  "strands-box-diagnostics",
  "thiserror 2.0.21",
@@ -5323,7 +5312,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2",
  "similar",
  "strands-shell-macros",
  "tokio",
