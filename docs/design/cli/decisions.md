@@ -957,8 +957,9 @@ from one variable gets `secret.ref = "env://<VAR>"`, so the agent holds a placeh
 header, a typed-in key other than that value included, is the agent's to send from its own configuration. A stdio
 server declared from host settings gets its credential values as written, typed-in keys included, in its own sandbox
 ([a local server's key is in `box.toml`](#a-local-servers-key-is-in-box-toml)). A server is
-left out of generated declarations when it cannot work in the box or when Box Core would refuse
-the config. Its settings remain in the [import](#mcp-import-does-not-require-generated-policy). Launcher packs
+left out of generated declarations when it cannot work in the box, when Box Core would refuse
+the config, or when its key variable is one that the profile already reads for a route, a
+backend, a telemetry target, or another remote server ([MCP servers](profiles.md#mcp-servers)). Its settings remain in the [import](#mcp-import-does-not-require-generated-policy). Launcher packs
 set the runtime and cache environment values needed to run inside the box.
 
 **Rejected.** A skip for a plain header whose name looks like a key, tried first: it refused

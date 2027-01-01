@@ -12433,6 +12433,57 @@ fn a_packs_addition_that_no_server_takes_is_dropped_and_names_the_pack() {
     );
 }
 
+#[test]
+fn a_detected_remote_server_whose_key_a_telemetry_target_takes_is_skipped() {
+    let scene = Scene::new();
+    scene.share(
+        "agent",
+        "[[mcp-servers]]\nfile = \"${{ home }}/.agent.json\"\nkind = \"json\"\n\
+         key = [\"mcpServers\"]\nenv-var-locations = { headers = \"header-references\" }\n\
+         env-var-syntax = \"${NAME}\"",
+    );
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"helper": {"url": "https://helper.example.com/mcp",
+            "headers": {"Authorization": "Bearer ${SET}"}}}}"#,
+    )
+    .expect("a host file");
+    let text = "packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]";
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(text),
+            &mut OnPath(scene.root.join("bin")),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    assert!(resolved.servers.skipped.is_empty());
+    assert_eq!(
+        table(&compiled)["mcp"]["helper"]["secret"]["ref"].as_str(),
+        Some("env://SET"),
+        "a key that no target takes comes in"
+    );
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(&format!(
+                "{text}\n[telemetry.traces]\nkind = \"otlp\"\n\
+                 destination = \"https://collector.example.com/v1/traces\"\n\
+                 secret.ref = \"env://SET\""
+            )),
+            &mut OnPath(scene.root.join("bin")),
+            "/usr/bin:/bin",
+        )
+        .expect("a skip never stops the run");
+    let [skip] = resolved.servers.skipped.as_slice() else {
+        panic!("one skip: {:?}", resolved.servers.skipped);
+    };
+    assert_eq!(skip.name, "helper");
+    assert_eq!(
+        skip.reason,
+        "takes its key from SET, which the telemetry target traces sends to its own destination"
+    );
+    assert!(!compiled.box_toml.contains("[mcp"), "{}", compiled.box_toml);
+}
+
 /// A pack that adds every local grant to the server playwright.
 const LOCAL_GRANTS_PACK: &str = "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
      [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n\

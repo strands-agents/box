@@ -880,6 +880,8 @@ pub(crate) struct Context<'a> {
     pub(crate) refusals: &'a Refusals,
     /// The profile's routes, whose hosts a remote server cannot share.
     pub(crate) egress: &'a toml::Table,
+    /// The profile's telemetry targets, whose key no remote server takes.
+    pub(crate) telemetry: &'a toml::Table,
     /// The agent's and each tool's program, as `(label, command[0])`.
     pub(crate) programs: &'a [(String, String)],
     /// The variables the profile sets in `[agent.env]`.
@@ -1191,15 +1193,23 @@ pub(crate) fn detect(
             .map(|destination| authority(destination).0.to_string())
             .collect()
     };
-    let mut keyed: BTreeMap<String, String> = mcp
-        .iter()
-        .filter(|(_, entry)| entry.get("type").and_then(toml::Value::as_str) == Some("http"))
-        .flat_map(|(name, entry)| {
-            key_variables(entry)
-                .into_iter()
-                .map(|variable| (variable.to_string(), name.clone()))
-        })
-        .collect();
+    // Each variable with every table or server that holds it. A table with no `type` gives the
+    // detected server of its name no key of its own, but it can add a backend, whose key goes to
+    // no other server.
+    let mut keyed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, entry) in mcp.iter() {
+        let variables = match entry.get("type").map(toml::Value::as_str) {
+            Some(Some("http")) => key_variables(entry),
+            Some(_) => Vec::new(),
+            None => backend_variables(entry).collect(),
+        };
+        for variable in variables {
+            keyed
+                .entry(variable.to_string())
+                .or_default()
+                .push(name.clone());
+        }
+    }
     let mut hosts: Vec<(String, String)> = Vec::new();
     for (name, route) in context.egress {
         if crate::compile::is_open_route(route) {
@@ -1361,14 +1371,22 @@ pub(crate) fn detect(
         if let (Transport::Http, Some(variable)) =
             (&candidate.transport, candidate.variables.first())
         {
-            if let Some(other) = keyed.get(variable) {
+            // Box Core sends a server with a backend to that backend, and its own key nowhere,
+            // so a server can name the variable that the backend of its own table reads.
+            if let Some(other) = keyed
+                .get(variable)
+                .and_then(|holders| holders.iter().find(|other| **other != name))
+            {
                 servers.skipped.push(skip(format!(
                     "takes its key from {variable}, which the server {other} takes too; the box \
                      gives each key to one remote server"
                 )));
                 continue;
             }
-            keyed.insert(variable.clone(), name.clone());
+            keyed
+                .entry(variable.clone())
+                .or_default()
+                .push(name.clone());
         }
         if let Some(host) = host {
             hosts.push((format!("the server {name}"), host.to_string()));
@@ -2020,6 +2038,17 @@ fn convert(
                 key.variable
             ));
         }
+        if let Some((name, _)) = context
+            .telemetry
+            .iter()
+            .find(|(_, target)| telemetry_variables(target).contains(&key.variable))
+        {
+            return Err(format!(
+                "takes its key from {}, which the telemetry target {name} sends to its own \
+                 destination",
+                key.variable
+            ));
+        }
         let mut secret =
             toml::Table::from_iter([("ref".to_string(), toml::Value::from(reference))]);
         match &key.placement {
@@ -2502,20 +2531,48 @@ fn ca_file(name: &str, value: String, sources: &impl Sources, context: &Context<
     }
 }
 
+/// The variable that the `ref = "env://NAME"` of `credential` reads.
+fn read_variable(credential: &toml::Value) -> Option<&str> {
+    credential
+        .get("ref")
+        .and_then(toml::Value::as_str)
+        .and_then(|reference| reference.strip_prefix("env://"))
+}
+
+/// Each variable that holds the key of a backend of the route or the server `entry`: the one that
+/// the `ref = "env://NAME"` of its `auth` reads.
+fn backend_variables(entry: &toml::Value) -> impl Iterator<Item = &str> {
+    entry
+        .get("backends")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|backend| read_variable(backend.get("auth")?))
+}
+
 /// Each variable that holds a key of a route or a remote server in `entry`: for each of its
-/// credentials, the one that its `ref = "env://NAME"` reads and each one that its `env` names.
+/// credentials, the one that its `ref = "env://NAME"` reads and each one that its `env` names, and
+/// each one of `backend_variables`.
 fn key_variables(entry: &toml::Value) -> Vec<&str> {
     credentials(entry)
         .into_iter()
         .flat_map(|(_, credential)| {
-            credential
-                .get("ref")
-                .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
+            read_variable(credential)
                 .into_iter()
                 .chain(crate::reference::env_names(credential))
         })
+        .chain(backend_variables(entry))
         .collect()
+}
+
+/// Each variable that the `secret.ref` of the telemetry target `entry` reads, as
+/// `reference::credential_variables` reads a reference.
+fn telemetry_variables(entry: &toml::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(reference) = entry.get("secret").and_then(|secret| secret.get("ref")) {
+        crate::reference::credential_variables(reference, &mut found);
+    }
+    found
 }
 
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source
@@ -3565,6 +3622,7 @@ mod tests {
         root: PathBuf,
         path: Vec<PathBuf>,
         egress: toml::Table,
+        telemetry: toml::Table,
         others: Vec<(String, String)>,
         set: Vec<(&'static str, &'static str)>,
         agent_env: BTreeMap<String, String>,
@@ -3583,6 +3641,7 @@ mod tests {
                 _root: directory,
                 path: vec![root.join("bin")],
                 egress: toml::Table::new(),
+                telemetry: toml::Table::new(),
                 others: Vec::new(),
                 set: Vec::new(),
                 agent_env: BTreeMap::new(),
@@ -3702,6 +3761,7 @@ mod tests {
                     grant_sources: &BTreeMap::new(),
                     refusals: &refusals,
                     egress: &self.egress,
+                    telemetry: &self.telemetry,
                     programs: &self.others,
                     agent_env: &self.agent_env,
                     credentials: &self.credentials,
@@ -6641,6 +6701,340 @@ mod tests {
             "no profile key reaches a detected server, and one that restates its own key merges"
         );
         assert_eq!(mcp["same"]["secret"]["ref"].as_str(), Some("env://OWN"));
+    }
+
+    #[test]
+    fn a_remote_key_that_a_backend_of_a_route_or_a_server_takes_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("BACKEND_KEY", "a-key"),
+            ("GATEWAY_KEY", "a-key"),
+            ("OWN_KEY", "a-key"),
+        ];
+        host.egress = toml::from_str(
+            "[model]\ndestinations = [\"api.model.example.com\"]\n\
+             [[model.backends]]\nurl = \"https://open.example.com\"\n\
+             [[model.backends]]\nurl = \"https://backend.example.com\"\n\
+             auth = { ref = \"env://BACKEND_KEY\" }",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "helper": {"url": "https://helper.example.com", "headers": {"Authorization": "Bearer ${BACKEND_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"X-Key": "${GATEWAY_KEY}"}},
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}}
+            }}"#,
+        );
+        let mut mcp: toml::Table = toml::from_str(
+            "[docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+             [[docs.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth = { ref = \"env://GATEWAY_KEY\" }\n\
+             [local]\ntype = \"stdio\"\ncommand = [\"local-tool\"]\n\
+             [[local.backends]]\nurl = \"https://local.example.com\"\n\
+             auth = { ref = \"env://OWN_KEY\" }",
+        )
+        .expect("TOML");
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "helper",
+                    "takes its key from BACKEND_KEY, which the route model sends to its own hosts"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server docs takes too; the box \
+                     gives each key to one remote server"
+                ),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["docs", "local", "own"],
+            "a server with a key of its own comes in, and a table that is not a remote server \
+             takes no key from it"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
+    }
+
+    #[test]
+    fn a_remote_key_that_a_backend_of_an_addition_takes_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("ABSENT_KEY", "a-key"),
+            ("BROKEN_KEY", "a-key"),
+            ("FIRST_KEY", "a-key"),
+            ("GATEWAY_KEY", "a-key"),
+            ("OTHER_KEY", "a-key"),
+            ("OWN_KEY", "a-key"),
+            ("SHARED_KEY", "a-key"),
+            ("TWICE_KEY", "a-key"),
+        ];
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "broken": {"url": "https://broken.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}", "X-Key": "${OTHER_KEY}"}},
+                "first": {"url": "https://first.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}"}},
+                "fourth": {"url": "https://fourth.example.com", "headers": {"Authorization": "Bearer ${BROKEN_KEY}"}},
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}},
+                "mid": {"url": "https://mid.example.com", "headers": {"Authorization": "Bearer ${TWICE_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}},
+                "shared": {"url": "https://shared.example.com", "headers": {"Authorization": "Bearer ${SHARED_KEY}"}},
+                "third": {"url": "https://third.example.com", "headers": {"Authorization": "Bearer ${ABSENT_KEY}"}}
+            }}"#,
+        );
+        let mut mcp: toml::Table = toml::from_str(
+            "[[first.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth = { ref = \"env://GATEWAY_KEY\" }\n\
+             [[own.backends]]\nurl = \"https://own-gateway.example.com\"\n\
+             auth = { ref = \"env://OWN_KEY\" }\n\
+             [[absent.backends]]\nurl = \"https://absent-gateway.example.com\"\n\
+             auth = { ref = \"env://ABSENT_KEY\" }\n\
+             [[broken.backends]]\nurl = \"https://broken-gateway.example.com\"\n\
+             auth = { ref = \"env://BROKEN_KEY\" }\n\
+             [[early.backends]]\nurl = \"https://early-gateway.example.com\"\n\
+             auth = { ref = \"env://SHARED_KEY\" }\n\
+             [[shared.backends]]\nurl = \"https://shared-gateway.example.com\"\n\
+             auth = { ref = \"env://SHARED_KEY\" }\n\
+             [[mid.backends]]\nurl = \"https://mid-gateway.example.com\"\n\
+             auth = { ref = \"env://TWICE_KEY\" }\n\
+             [[zed.backends]]\nurl = \"https://zed-gateway.example.com\"\n\
+             auth = { ref = \"env://TWICE_KEY\" }",
+        )
+        .expect("TOML");
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "absent",
+                    "`[mcp.absent]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named absent"
+                ),
+                (
+                    "broken",
+                    "takes keys from FIRST_KEY and OTHER_KEY, and the box attaches one key to a \
+                     remote server"
+                ),
+                (
+                    "early",
+                    "`[mcp.early]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named early"
+                ),
+                (
+                    "fourth",
+                    "takes its key from BROKEN_KEY, which the server broken takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "mid",
+                    "takes its key from TWICE_KEY, which the server zed takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server first takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "shared",
+                    "takes its key from SHARED_KEY, which the server early takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "third",
+                    "takes its key from ABSENT_KEY, which the server absent takes too; the box \
+                     gives each key to one remote server"
+                ),
+                (
+                    "zed",
+                    "`[mcp.zed]` has no `type`, so it adds to a server this run finds, and \
+                     this run finds no server named zed"
+                ),
+            ],
+            "a table counts whether its server comes in, cannot come in, or is not found, and \
+             a variable that two tables read goes to the server of neither"
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["first", "own"],
+            "the server that a table adds to comes in, with a key of its own or with the one \
+             that its own backend reads"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
+        assert_eq!(
+            mcp["own"]["backends"][0]["auth"]["ref"].as_str(),
+            Some("env://OWN_KEY")
+        );
+        assert_eq!(
+            mcp["first"]["secret"]["ref"].as_str(),
+            Some("env://FIRST_KEY")
+        );
+        assert_eq!(
+            mcp["first"]["backends"][0]["auth"]["ref"].as_str(),
+            Some("env://GATEWAY_KEY")
+        );
+    }
+
+    #[test]
+    fn a_backend_of_an_addition_takes_no_key_from_a_server_the_profile_declares() {
+        for declared in ["docs", "zeta"] {
+            let mut host = Host::new();
+            host.set = vec![("SHARED_KEY", "a-key")];
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {
+                    "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${SHARED_KEY}"}}
+                }}"#,
+            );
+            let mut mcp: toml::Table = toml::from_str(&format!(
+                "[{declared}]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                 secret.ref = \"env://SHARED_KEY\"\n\
+                 [[own.backends]]\nurl = \"https://gateway.example.com\"\n\
+                 auth = {{ ref = \"env://SHARED_KEY\" }}",
+            ))
+            .expect("TOML");
+            let servers = host.detect(
+                &[with_roles(
+                    row(&file, &["s"]),
+                    &[("headers", "header-references")],
+                )],
+                &mut mcp,
+            );
+            assert_eq!(
+                reasons(&servers),
+                vec![(
+                    "own",
+                    format!(
+                        "takes its key from SHARED_KEY, which the server {declared} takes too; \
+                         the box gives each key to one remote server"
+                    )
+                    .as_str()
+                )],
+                "a declared server holds its key, whether its name sorts before `own` or after"
+            );
+            assert_eq!(
+                mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+                [declared]
+            );
+        }
+    }
+
+    #[test]
+    fn a_backend_of_an_addition_counts_when_its_own_server_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![("FIRST_KEY", "a-key"), ("GATEWAY_KEY", "a-key")];
+        host.egress = toml::from_str(
+            "[held]\ndestinations = [\"first.example.com\"]\nsecret.ref = \"env://HELD_KEY\"",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "first": {"url": "https://first.example.com", "headers": {"Authorization": "Bearer ${FIRST_KEY}"}},
+                "second": {"url": "https://second.example.com", "headers": {"Authorization": "Bearer ${GATEWAY_KEY}"}}
+            }}"#,
+        );
+        let mut mcp: toml::Table = toml::from_str(
+            "[[first.backends]]\nurl = \"https://gateway.example.com\"\n\
+             auth = { ref = \"env://GATEWAY_KEY\" }",
+        )
+        .expect("TOML");
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "first",
+                    "reaches first.example.com, which the route held reaches too; the box routes \
+                     a remote server by its host alone"
+                ),
+                (
+                    "second",
+                    "takes its key from GATEWAY_KEY, which the server first takes too; the box \
+                     gives each key to one remote server"
+                ),
+            ],
+            "the table counts before the run knows that its server stays out"
+        );
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
+    #[test]
+    fn a_remote_key_that_a_telemetry_target_takes_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OTEL_TOKEN", "a-key"),
+            ("LOGS_TOKEN", "a-key"),
+            ("OWN_KEY", "a-key"),
+        ];
+        host.telemetry = toml::from_str(
+            "[traces]\nkind = \"otlp\"\ndestination = \"https://collector.example.com\"\n\
+             secret.ref = \"env://OTEL_TOKEN\"\n\
+             [logs]\nkind = \"otlp\"\ndestination = \"https://logs.example.com\"\n\
+             secret = { ref = \" secret://LOGS_TOKEN \", header = \"x-api-key\" }\n\
+             [signed]\nkind = \"otlp\"\ndestination = \"https://signed.example.com\"\n\
+             secret = { ref = \"aws://OWN_KEY\", prefix = \"env://OWN_KEY\" }",
+        )
+        .expect("TOML");
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "helper": {"url": "https://helper.example.com", "headers": {"Authorization": "Bearer ${OTEL_TOKEN}"}},
+                "alias": {"url": "https://alias.example.com", "headers": {"X-Key": "${LOGS_TOKEN}"}},
+                "own": {"url": "https://own.example.com", "headers": {"Authorization": "Bearer ${OWN_KEY}"}}
+            }}"#,
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(
+            &[with_roles(
+                row(&file, &["s"]),
+                &[("headers", "header-references")],
+            )],
+            &mut mcp,
+        );
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                (
+                    "alias",
+                    "takes its key from LOGS_TOKEN, which the telemetry target logs sends to its \
+                     own destination"
+                ),
+                (
+                    "helper",
+                    "takes its key from OTEL_TOKEN, which the telemetry target traces sends to \
+                     its own destination"
+                ),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["own"],
+            "a server whose key no target reads from the environment comes in, and only the \
+             `ref` of a target names its key"
+        );
+        assert_eq!(mcp["own"]["secret"]["ref"].as_str(), Some("env://OWN_KEY"));
     }
 
     /// The credentials of a profile that lists `@box/1password`, and declares a source of its own

@@ -119,6 +119,7 @@ pub(crate) fn resolve(
             grant_sources: &grant_sources,
             refusals: &resolved.storage.refusals,
             egress: &resolved.egress,
+            telemetry: &resolved.telemetry,
             programs: &programs,
             agent_env: &resolved.agent.env,
             credentials: &credentials,

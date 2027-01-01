@@ -2682,6 +2682,105 @@ if box-fixture-args --fixed "$BOX_ARG" prefix-fallback </dev/null; then exit 1; 
 }
 
 #[test]
+fn a_remote_server_whose_key_the_profile_already_reads_is_reported_and_can_be_declared() {
+    let scene = Scene::new();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"helper": {"url": "https://helper.example.com/mcp", "headers": {"Authorization": "Bearer ${BOX_BACKEND_KEY}"}},
+            "tracer": {"url": "https://tracer.example.com/mcp", "headers": {"Authorization": "Bearer ${BOX_TRACE_KEY}"}},
+            "second": {"url": "https://second.example.com/mcp", "headers": {"Authorization": "Bearer ${BOX_GATEWAY_KEY}"}}}}"#,
+    )
+    .expect("a host MCP configuration");
+    scene.pack(
+        "servers",
+        r#"
+[pack]
+name = "servers"
+version = 1
+kind = "support"
+
+[[mcp-servers]]
+file = "${{ home }}/.agent.json"
+kind = "json"
+key = ["mcpServers"]
+env-var-locations = { headers = "header-references" }
+env-var-syntax = "${NAME}"
+"#,
+    );
+    let reads = "[egress.model]\ndestinations = [\"api.model.example.com\"]\n\
+                 [[egress.model.backends]]\nurl = \"https://gateway.example.com\"\n\
+                 auth = { ref = \"env://BOX_BACKEND_KEY\" }\n\
+                 [telemetry.traces]\nkind = \"otlp\"\n\
+                 destination = \"https://collector.example.com:4318/v1/traces\"\n\
+                 secret.ref = \"env://BOX_TRACE_KEY\"\n\
+                 [[mcp.first.backends]]\nurl = \"https://first.example.com\"\n\
+                 auth = { ref = \"env://BOX_GATEWAY_KEY\" }\n";
+    scene.profile(
+        "keyed",
+        &format!("packs = [\"servers\"]\n{PROBE}\n{reads}"),
+        PROBE_POLICY,
+    );
+    scene.profile(
+        "declared",
+        &format!(
+            "packs = [\"servers\"]\n{PROBE}\n{reads}\
+             [mcp.helper]\ntype = \"http\"\ndestinations = [\"helper.example.com\"]\n\
+             secret.ref = \"env://BOX_BACKEND_KEY\"\n"
+        ),
+        PROBE_POLICY,
+    );
+    let show = |profile: &str| {
+        let shown = scene
+            .process(Path::new(env!("CARGO_BIN_EXE_box")))
+            .args(["profile", "show", "--full", profile])
+            .current_dir(scene.workspace())
+            .env("BOX_BACKEND_KEY", "a-backend-key")
+            .env("BOX_TRACE_KEY", "a-trace-key")
+            .env("BOX_GATEWAY_KEY", "a-gateway-key")
+            .output()
+            .expect("box shows the profile");
+        succeeded(&shown);
+        stdout(&shown)
+    };
+    let full = show("keyed");
+    for line in [
+        "  ! no automatic MCP declaration for helper (from ~/.agent.json): takes its key from \
+         BOX_BACKEND_KEY, which the route model sends to its own hosts\n",
+        "  ! no automatic MCP declaration for tracer (from ~/.agent.json): takes its key from \
+         BOX_TRACE_KEY, which the telemetry target traces sends to its own destination\n",
+        "  ! no automatic MCP declaration for second (from ~/.agent.json): takes its key from \
+         BOX_GATEWAY_KEY, which the server first takes too; the box gives each key to one remote \
+         server\n",
+    ] {
+        assert!(full.contains(line), "{line}\nin\n{full}");
+    }
+    let config = full
+        .split_once("\n# box.toml\n")
+        .expect("the full configuration")
+        .1;
+    assert!(!config.contains("[mcp"), "{config}");
+
+    let full = show("declared");
+    let (config, _) = full
+        .split_once("\n# box.toml\n")
+        .expect("the full configuration")
+        .1
+        .split_once("\n# policy.dw\n")
+        .expect("the full policy");
+    let config: toml::Table = toml::from_str(config).expect("TOML");
+    assert_eq!(
+        config["mcp"]["helper"]["destinations"][0].as_str(),
+        Some("helper.example.com"),
+        "a server that the profile declares keeps the variable, for the hosts the profile names"
+    );
+    assert_eq!(
+        config["mcp"]["helper"]["secret"]["ref"].as_str(),
+        Some("env://BOX_BACKEND_KEY")
+    );
+    assert!(config["mcp"].get("tracer").is_none(), "{config:?}");
+}
+
+#[test]
 fn box_core_accepts_a_remote_server_with_a_key() {
     let scene = Scene::new();
     std::fs::write(
