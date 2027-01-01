@@ -882,6 +882,29 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
     }
 }
 
+/// **A command of the agent loses no output in a long pause**, also when the agent was not reading it.
+#[test]
+fn a_command_loses_no_output_in_a_pause() {
+    let agent = r#"
+exec 3<&0
+bash -c 'for i in $(seq 1 20); do seq 100000 105000; done' | {
+  while read -r line; do
+    lines=$((lines + 1))
+    if [ $lines = 1000 ]; then echo READY; read -r -t 2 -u 3; fi
+  done
+  echo "GOT $lines"
+}
+echo "STATUS ${PIPESTATUS[0]}"
+"#;
+    let mut run = RunInAShell::start("", agent, false);
+    run.pause();
+    // Box Core waits five seconds for a program to take its output
+    std::thread::sleep(Duration::from_secs(6));
+    run.step("clear; fg\n", "STATUS", false);
+    let text = run.screen.screen().contents();
+    assert!(text.contains("GOT 100020\nSTATUS 0"), "{text}");
+}
+
 /// **What the user types after a pause is for the shell**, also when the agent left an escape sequence
 /// unfinished, which it ends only after `fg` here. What it adds to the sequence then is no text.
 #[test]
