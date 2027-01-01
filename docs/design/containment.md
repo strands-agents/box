@@ -193,6 +193,18 @@ name, so a grant, loader bind, or refusal of `/bin/bash` sits at `/usr/bin/bash`
 then finds a granted `/usr/bin/sh` under `/bin/sh`. A link resolves only to paths the view binds,
 so it adds no reach (`a_bin_sh_script_runs_through_the_hosts_bin_link`).
 
+The Linux view also links `/dev/fd`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` into the
+view's own `/proc/self/fd`, as a host `/dev` does. Bash process substitution and tools that open a
+stream by name need them. A refusal of `/dev` takes the place of all four links, and the workload
+still starts. Each link names only the opening process's own descriptors, which `/proc/self/fd`
+already reaches, so the links add no reach. Reopening a descriptor through a link gets what the file's permissions and mount allow, not
+the descriptor's mode, so it cannot add write access to a read-only grant. A regular file the
+launcher passed as standard input, output, or error is not behind a grant, so the workload can
+reopen it for reading or writing: opening `/dev/stdout` truncates a file that output was redirected
+to, and `/dev/stdin` can append to an input file, as `/proc/self/fd/0` to `2` already allow. Under
+[native filesystem policy](../user/native-filesystem-policy.md), the broker resolves each forwarded
+path without following magic links, so an open forwarded through one of these links still fails.
+
 Box discovers shared-library dependencies from executable-file grants that existed before it
 inspected the script. Preserving an interpreter's spelling adds no new source for dependency
 discovery. A declared tool's readable interpreter can therefore need separate read grants for
