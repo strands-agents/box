@@ -38,7 +38,8 @@ const DIAGNOSTIC_SOURCE: ::diagnostics::Source = ::diagnostics::Source::StrandsB
 /// Optional terminal attachment and host initialization for one run.
 #[derive(Default)]
 pub struct RunOptions<'a> {
-    /// The workload's controlling terminal; `None` inherits the process's standard streams.
+    /// The workload's controlling terminal; `None` inherits the process's standard streams,
+    /// with a pipe in place of each one that is a regular file.
     pub terminal: Option<std::fs::File>,
     /// Called after hardening and signal registration, before workload setup; an error aborts the run,
     /// and Linux native builds refuse a callback that enables native policy in a configuration that

@@ -18,6 +18,7 @@ use strands_box_cli_profile::lang;
 use strands_box_cli_profile::locate;
 use strands_box_cli_profile::mcp;
 use strands_box_cli_profile::mcp_config;
+use strands_box_cli_profile::npx;
 mod output;
 use strands_box_cli_profile::plugin;
 mod policy_starter;
@@ -27,6 +28,7 @@ mod prompt;
 mod records;
 use strands_box_cli_profile::reference;
 use strands_box_cli_profile::render;
+use strands_box_cli_profile::shared;
 mod report;
 mod resources;
 mod run;
@@ -55,6 +57,7 @@ pub use report::Report;
 pub use run::{
     HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm, is_profile_path,
 };
+pub use shared::SharedFiles;
 pub use starter::Terminal;
 pub use telemetry::{InstallationId, RunContext};
 #[cfg(any(test, feature = "test-support"))]

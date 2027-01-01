@@ -281,9 +281,15 @@ mod tests {
         assert!(root.join("packs").is_dir(), "{}", root.display());
     }
 
+    /// The page that lists every pack and plugin `box` ships.
+    fn shipped_list() -> String {
+        std::fs::read_to_string(source_tree().join("../docs/cli/README.md")).expect("the CLI guide")
+    }
+
     #[test]
     fn every_shipped_pack_names_itself_after_its_folder() {
         let shared = source_tree().join("packs");
+        let list = shipped_list();
         let mut seen = 0;
         for entry in std::fs::read_dir(&shared).expect("the shipped packs") {
             let folder = entry.expect("an entry").path();
@@ -303,6 +309,13 @@ mod tests {
                 "{}",
                 path.display()
             );
+            let name = format!("`{}{short}`", crate::lang::VENDORED);
+            assert!(
+                [format!("\n- {name}"), format!("\n- [{name}]")]
+                    .iter()
+                    .any(|row| list.contains(row)),
+                "docs/cli/README.md has no row for {short}"
+            );
             seen += 1;
         }
         assert!(seen > 0, "no pack under {}", shared.display());
@@ -311,6 +324,7 @@ mod tests {
     #[test]
     fn every_shipped_plugin_names_itself_after_its_folder() {
         let shipped = source_tree().join(crate::plugin::PLUGINS);
+        let list = shipped_list();
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&shipped).expect("the shipped plugins") {
             let folder = entry.expect("an entry").path();
@@ -329,6 +343,10 @@ mod tests {
                 Some(format!("{}{short}", crate::lang::VENDORED).as_str()),
                 "{}",
                 path.display()
+            );
+            assert!(
+                list.contains(&format!("plugins/{short}/README.md")),
+                "docs/cli/README.md lists no {short}"
             );
             names.push(short.to_string());
         }

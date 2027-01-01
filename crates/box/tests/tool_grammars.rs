@@ -459,13 +459,12 @@ fn a_command_through_sh_is_decided_as_the_grammar_action_a_direct_command_raises
     }
     let home = support::fixture::short_temporary_home();
     let box_ = grammar_box(home.path(), GIT_WITHOUT_PUSH);
-    let git = git_program(home.path()).display().to_string();
 
     let output = box_.bash(r#"sh -c 'git push origin; printf "|status=%s" "$?"'"#);
 
     assert!(stdout(&output).contains("|status=126"), "{output:?}");
     assert!(
-        stderr(&output).contains(&format!("policy denied this operation on '{git}'"))
+        stderr(&output).contains("policy denied this operation on 'git'")
             && stderr(&output).contains("[policy: no_push]: Pushes are not allowed."),
         "the same forbid denies the push through `sh -c`: {output:?}"
     );
@@ -778,7 +777,7 @@ fn a_bare_name_runs_the_tool_that_declares_it_when_another_file_is_first_on_path
     assert!(stdout(&status).contains("|status=0"), "{status:?}");
     assert!(stdout(&push).contains("|status=126"), "{push:?}");
     assert!(
-        stderr(&push).contains(&format!("policy denied this operation on '{git}'"))
+        stderr(&push).contains("policy denied this operation on 'git'")
             && stderr(&push).contains("[policy: no_push]: Pushes are not allowed."),
         "the grammar decides the tool's file, not the decoy: {push:?}"
     );
@@ -844,7 +843,9 @@ fn a_tool_with_fixed_arguments_claims_its_bare_name_and_refuses_other_arguments(
     assert!(stdout(&fmt).contains("|status=0"), "{fmt:?}");
     assert!(stdout(&build).contains("|status=126"), "{build:?}");
     assert!(
-        stderr(&build).contains("no `[tool.<name>] command` matches this program"),
+        stderr(&build).contains(
+            "strands-shell: cargo: no tool runs cargo: no `[tool.<name>] command` matches this program"
+        ),
         "the tool's file is selected, and its fixed arguments do not match: {build:?}"
     );
 }

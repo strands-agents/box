@@ -313,8 +313,9 @@ interpreters are part of the code the operator must trust.
    and metrics. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.
    The gateway reads the host's trusted roots once, and Box prints how many it added on stderr.
-   It refuses a write grant that covers the program of a configured tool, a secret source, or a
-   stdio MCP server, unless `deny_write` keeps the server's program.
+   It refuses a write grant that covers the program of a configured tool or a secret source, a file
+   of an AWS `credential_process` helper, or the program of a stdio MCP server, unless `deny_write`
+   keeps the server's program.
    It checks each process specification's filesystem grants, then binds the broker socket.
    A grant it cannot check stops startup, and so does a writable grant over the host trust that
    `SSL_CERT_FILE` or `SSL_CERT_DIR` names.
@@ -341,7 +342,8 @@ interpreters are part of the code the operator must trust.
    before the runtime-minimum section. Each line maps a spelling to a file the process's existing
    grants authorize. These mappings add no executable or library access. The
    [configuration reference](../user/config.md#agentfilesystem-and-toolnamefilesystem) shows the output.
-   Each disclosure line starts with `strands-box: note[<code>]:`, and
+   Each disclosure message starts with `strands-box: note[<code>]:` or
+   `strands-box: warning[<code>]:`, and
    [Message codes](../user/message-codes.md) explains each code.
 7. It starts the trampoline, which becomes the agent, and waits for the workload to end. When a cap
    ended the workload or refused its starts, Box says which one, then removes the cgroup.

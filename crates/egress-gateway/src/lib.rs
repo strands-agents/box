@@ -10,6 +10,8 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 mod audit;
 mod boundary;
 mod capability;
+#[cfg(any(test, feature = "tls-intercept"))]
+mod charset;
 #[cfg(feature = "tls-intercept")]
 mod client;
 mod effect;
@@ -32,7 +34,7 @@ pub use effect::{
     McpListReply, McpSource, ReplyObserver,
 };
 pub(crate) use error::PROXY_FAILURE_VALUE;
-pub use error::{PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
+pub use error::{FailureCategory, PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
 pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
     mcp_denial_response, refuse_duplicate_mcp_keys,

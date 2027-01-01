@@ -12,7 +12,7 @@ use crate::mcp;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
-use crate::storage_files::{Refusals, StorageFile};
+use crate::storage_files::{LINK_STRAIGHT, Refusals, StorageFile};
 
 /// The opening of a placeholder.
 pub(crate) const OPEN: &str = "${{";
@@ -252,6 +252,9 @@ pub const PASSED_OVER: &str = "; passed over ";
 
 /// The words of a refusal of a filesystem entry with `missing` whose path is not on this host.
 pub const NOT_THERE: &str = ", which is not there. ";
+
+/// The words of a refusal of a value that names the folder of a tool that box skips.
+pub const SKIPPED: &str = ", and box skips that tool: ";
 
 /// Where a `program` input finds its program: the file name, and the folders it lies in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -971,6 +974,38 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuse a `when` or a `value` on a pack's whole `[egress]` or `[telemetry]`, because the checks of
+/// who owns a route or a key read one pack at a time, and it applies after the merge.
+fn check_pack_conditions(table: &toml::Table) -> Result<(), Refusal> {
+    for section in ["egress", "telemetry"] {
+        let Some(entries) = table.get(section) else {
+            continue;
+        };
+        for (key, reason) in [
+            (
+                "when",
+                format!(
+                    "a pack's `[{section}]` takes no `when`, because it would apply to what the \
+                     profile and other packs declare there too; put `when` on one \
+                     `[{section}.<name>]`"
+                ),
+            ),
+            (
+                "value",
+                format!(
+                    "a pack declares no `[{section}.value]`, because beside a `when` on \
+                     `[{section}]` that name is the value of the whole table; use another name"
+                ),
+            ),
+        ] {
+            if entries.get(key).is_some() {
+                return Err(Refusal::at(reason, &[section, key]));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
@@ -1328,6 +1363,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
+        check_pack_conditions(&layer.table)?;
     }
     if let Some(key) = refused.iter().find(|key| layer.table.contains_key(**key)) {
         let reason = if layer.shared {
@@ -1926,18 +1962,25 @@ fn lift_tool_pack(layer: &mut Layer) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `value` is exactly `{ value, when }`, which `Resolver::walk` unwraps.
+fn is_conditional(value: &toml::Value) -> bool {
+    value.as_table().is_some_and(|table| {
+        table.len() == 2 && table.contains_key("when") && table.contains_key("value")
+    })
+}
+
 /// `value`, or its `value` when it is written as `{ value, when }`.
 pub(crate) fn unwrapped(value: &toml::Value) -> &toml::Value {
-    match value.get("when").and(value.get("value")) {
-        Some(inner) => inner,
-        None => value,
+    if is_conditional(value) {
+        return &value["value"];
     }
+    value
 }
 
 /// `value`, or its `value` when it is written as `{ value, when }`.
 fn unwrapped_mut(value: &mut toml::Value) -> &mut toml::Value {
-    if value.get("when").is_some() && value.get("value").is_some() {
-        return value.get_mut("value").expect("a value");
+    if is_conditional(value) {
+        return &mut value["value"];
     }
     value
 }
@@ -3000,15 +3043,10 @@ fn check_native_policy_in_pack(table: &toml::Table) -> Result<(), Refusal> {
     // Follow the one-level `{ when, value }` shape that `Resolver::walk` unwraps at each
     // collection or process boundary. Keep `value` in the source path for the refusal.
     fn conditional<'a>(value: &'a toml::Value, path: &mut Vec<&str>) -> &'a toml::Value {
-        if let Some(table) = value.as_table()
-            && table.len() == 2
-            && table.contains_key("when")
-            && let Some(inner) = table.get("value")
-        {
+        if is_conditional(value) {
             path.push("value");
-            return inner;
         }
-        value
+        unwrapped(value)
     }
     let process_refusal = |process: &toml::Value, mut path: Vec<&str>| {
         conditional(process, &mut path)
@@ -3471,48 +3509,34 @@ fn refuse_route_merge(
     pack: &str,
     table: &toml::Table,
 ) -> Result<(), String> {
-    let Some(toml::Value::Table(egress)) = table.get("egress").map(unwrapped) else {
-        return Ok(());
-    };
-    for (name, route) in egress {
-        if let Some(first) = owners.routes.get(name) {
+    let routes = table.get("egress").and_then(toml::Value::as_table);
+    for name in routes.into_iter().flat_map(toml::Table::keys) {
+        if let Some(first) = owners.routes.insert(name.clone(), pack.to_string()) {
             return Err(format!(
                 "`[egress.{name}]` is declared by both {first} and {pack}, and two packs cannot \
                  declare one route"
             ));
         }
-        owners.routes.insert(name.clone(), pack.to_string());
-        let route_table = unwrapped(route);
-        let credentials = route_table.get("secret").into_iter().chain(
-            route_table
-                .get("credential")
-                .map(unwrapped)
-                .and_then(toml::Value::as_table)
-                .into_iter()
-                .flat_map(toml::Table::values),
-        );
-        let variables = credentials.filter_map(|credential| {
-            unwrapped(credential)
-                .get("ref")
-                .map(unwrapped)
-                .and_then(toml::Value::as_str)
-                .and_then(|reference| reference.strip_prefix("env://"))
-        });
-        for variable in variables {
-            match owners.variables.get(variable) {
-                Some((first, route)) if first != pack => {
-                    return Err(format!(
-                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
-                     in {first} reads, and two packs cannot read one key"
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    owners
-                        .variables
-                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
-                }
-            }
+    }
+    for (at, _, reference) in plugin::references(table) {
+        let Some(variable) = reference.strip_prefix("env://") else {
+            continue;
+        };
+        let [section, name, ..] = at.as_slice() else {
+            continue;
+        };
+        if section != "egress" {
+            continue;
+        }
+        let (first, route) = owners
+            .variables
+            .entry(variable.to_string())
+            .or_insert_with(|| (pack.to_string(), name.clone()));
+        if first != pack {
+            return Err(format!(
+                "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+                 in {first} reads, and two packs cannot read one key"
+            ));
         }
     }
     Ok(())
@@ -4105,7 +4129,8 @@ pub struct Storage {
     pub launcher_caches: Vec<PathBuf>,
     /// Each copy row of `[[storage.files]]`: the agent's, then each tool's.
     pub files: Vec<StorageFile>,
-    /// Each host import omitted because its environment-derived root is unsafe.
+    /// Each host import omitted because its environment-derived root is unsafe, and each optional
+    /// source that a copy reads as absent.
     pub skipped: Vec<(PathBuf, String)>,
     /// Each `sync = true` row of the agent's `[[storage.files]]` that its `when` turns off and
     /// whose target no other row copies to.
@@ -4283,7 +4308,7 @@ struct Resolver<'a, S> {
     header_reach: Option<&'static str>,
     commanding: bool,
     command_head: bool,
-    roots: BTreeMap<String, PathBuf>,
+    roots: crate::tool::Roots,
     dropped: Vec<(String, String)>,
     globbing: bool,
     tool: Option<String>,
@@ -4302,6 +4327,8 @@ struct Resolver<'a, S> {
     /// The folder of the agent's program, once a `root` in `[agent]` asks for it.
     agent_root: Option<PathBuf>,
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// Each optional copy source that a copy reads as absent, with the reason.
+    left_out: Vec<(PathBuf, String)>,
     /// Each turned-off row that [`Storage::turned_off`] holds.
     turned_off: Vec<TurnedOff>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
@@ -4326,7 +4353,7 @@ pub(crate) fn expand(
     sources: &mut impl Sources,
     inputs: &Inputs<'_>,
     credentials: Credentials,
-    roots: BTreeMap<String, PathBuf>,
+    roots: crate::tool::Roots,
 ) -> Result<Expanded, Unresolved> {
     let refused = |reason: String| Unresolved {
         reason,
@@ -4434,6 +4461,7 @@ pub(crate) fn expand(
             .map(str::to_string),
         agent_root: None,
         skipped: BTreeMap::new(),
+        left_out: Vec::new(),
         turned_off: Vec::new(),
         entries: Vec::new(),
         list: None,
@@ -4508,7 +4536,11 @@ pub(crate) fn expand(
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
-        skipped: resolver.skipped.into_values().collect(),
+        skipped: resolver
+            .skipped
+            .into_values()
+            .chain(resolver.left_out)
+            .collect(),
         turned_off: resolver.turned_off,
         links,
         hooks,
@@ -4595,6 +4627,15 @@ fn tool_storage_directories(
 /// Every `write` and `write_file` entry of the agent, each tool, each stdio MCP server, and each
 /// `[mcp.<name>]` table with no `type`, which adds to a detected server.
 pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
+    process_paths(table, home, ["write", "write_file"]).concat()
+}
+
+/// Each full path in the two `lists` of each process that [`write_grants`] reads.
+pub(crate) fn process_paths(
+    table: &toml::Table,
+    home: &Path,
+    lists: [&str; 2],
+) -> Vec<Vec<PathBuf>> {
     let mut filesystems: Vec<&toml::Value> = Vec::new();
     filesystems.extend(table.get("agent").and_then(|agent| agent.get("filesystem")));
     for section in ["tool", "mcp"] {
@@ -4616,21 +4657,22 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
     }
     filesystems
         .into_iter()
-        .flat_map(|filesystem| {
-            ["write", "write_file"]
-                .into_iter()
+        .map(|filesystem| {
+            lists
+                .iter()
                 .filter_map(|list| filesystem.get(list).and_then(toml::Value::as_array))
                 .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(|entry| crate::host::expand_home(home, Path::new(entry)))
+                .filter(|path| path.is_absolute())
+                .collect()
         })
-        .filter_map(toml::Value::as_str)
-        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
-        .filter(|grant| grant.is_absolute())
         .collect()
 }
 
-/// Each link that the resolution of `path` goes through, as the real folder that holds it and the
-/// path it leads to. A part of `path` that does not exist ends the list.
-fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+/// Each link that the resolution of `path` goes through, as its name in the real folder that holds it
+/// and the path it leads to. A part of `path` that does not exist ends the list.
+pub(crate) fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut found = Vec::new();
     let mut remaining = path.to_path_buf();
     let mut current = PathBuf::new();
@@ -4650,9 +4692,9 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
                 let next = current.join(name);
                 match std::fs::read_link(&next) {
                     Ok(target) => {
-                        remaining = target.join(rest);
                         let holder = canonical(&current).unwrap_or_else(|| current.clone());
-                        found.push((holder, current.join(target)));
+                        found.push((holder.join(name), current.join(&target)));
+                        remaining = target.join(rest);
                         continue;
                     }
                     Err(_) if std::fs::symlink_metadata(&next).is_err() => break,
@@ -4665,13 +4707,15 @@ fn links(path: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Whether `path`, as written or through its links, lies in `root` or in the real `root`.
+/// Whether `path`, as written or real, or a link on the way to it, lies in `root` or in the real
+/// `root`.
 pub(crate) fn lies_under(path: &Path, root: &Path) -> bool {
-    let real = resolved(path);
     let real_root = resolved(root);
-    [root, real_root.as_path()]
+    let links = links(path).into_iter().map(|(link, _)| link);
+    [path.to_path_buf(), resolved(path)]
         .into_iter()
-        .any(|root| within(path, root) || within(&real, root))
+        .chain(links)
+        .any(|path| within(&path, root) || within(&path, &real_root))
 }
 
 fn is_one_name(name: &str) -> bool {
@@ -4786,6 +4830,17 @@ const FILESYSTEM_LISTS: &[&str] = &[
     "deny_write",
 ];
 
+/// The outermost folder below the home folder that holds a profile file outside the box home, whose
+/// files and links can have come with that file.
+pub fn cloned_folder(inputs: &Inputs<'_>) -> Option<PathBuf> {
+    let [home, box_home, profile] = [inputs.home, inputs.box_home, inputs.profile].map(resolved);
+    profile
+        .ancestors()
+        .take_while(|folder| !within(&home, folder) && !within(&profile, &box_home))
+        .last()
+        .map(Path::to_path_buf)
+}
+
 impl<S: Sources> Resolver<'_, S> {
     /// `table` with every placeholder filled in, then each program checked.
     fn fill(&mut self, table: toml::Table) -> Result<toml::Table, String> {
@@ -4850,18 +4905,19 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(())
     }
 
-    /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
-    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`.
+    /// Refuse a filesystem entry that resolves through a link inside a place a box can write (the
+    /// workspace, the run's storage, `~/.strands/box`, or a write grant of `table`), or through a link
+    /// that can have come with the profile file.
     fn refuse_planted_links(&self, table: &toml::Table) -> Result<(), String> {
-        let roots: Vec<PathBuf> = self
-            .refusals(table)
+        let refusals = self.refusals(table);
+        let roots: Vec<PathBuf> = refusals
             .roots
             .iter()
             .map(|(root, _)| resolved(root))
             .collect();
         for (at, written, path) in &self.entries {
-            for (holder, target) in links(path) {
-                if let Some(root) = roots.iter().find(|root| holder.starts_with(root)) {
+            for (link, target) in links(path) {
+                if let Some(root) = roots.iter().find(|root| link.starts_with(root)) {
                     return Err(format!(
                         "`{at}` = {written:?} resolves through a link to {}, inside {}, which \
                          the box can write; name a path with no link in it",
@@ -4869,6 +4925,11 @@ impl<S: Sources> Resolver<'_, S> {
                         root.display()
                     ));
                 }
+            }
+            if let Some(reason) = refusals.through_cloned_link(path) {
+                return Err(format!(
+                    "`{at}` = {written:?}: {reason}; name the path that it leads to"
+                ));
             }
         }
         Ok(())
@@ -4978,6 +5039,7 @@ impl<S: Sources> Resolver<'_, S> {
                 .collect(),
             shipped: None,
             protected: Vec::new(),
+            cloned: None,
         };
         let shipped = self
             .inputs
@@ -4989,6 +5051,7 @@ impl<S: Sources> Resolver<'_, S> {
             roots,
             shipped,
             protected: self.credentials.protected(self.inputs.home),
+            cloned: cloned_folder(self.inputs),
         }
     }
 
@@ -5576,16 +5639,34 @@ impl<S: Sources> Resolver<'_, S> {
             let relative = string_field(row, "target", &at)?
                 .ok_or_else(|| format!("`{at}` needs `target`"))?;
             let (target, relative) = self.target_in(&relative, &at, tool)?;
-            if let Some(reason) = &refused {
-                if !optional {
-                    return Err(format!("`{at} source`: {reason}"));
-                }
-            } else {
+            if refused.is_none() {
                 refusals
                     .check(&source)
                     .map_err(|reason| format!("`{at} source`: {reason}"))?;
             }
+            // The copy reads such a source as absent, so the row's `set` values still apply. A source
+            // that is absent now gets no line, and the copy checks each step again when it reads it.
+            let left_out = match &refused {
+                None if canonical(&source).is_some() => {
+                    refusals.check_way(&source, LINK_STRAIGHT).err()
+                }
+                _ => None,
+            };
+            if let Some(reason) = &refused
+                && !optional
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             let edit = self.edit(row, &at)?;
+            // Only `sync` and `fill` read the source again once a copy is in storage.
+            let once = !sync && edit.as_ref().is_none_or(|edit| !edit.fill);
+            let in_storage = std::fs::symlink_metadata(&target).is_ok();
+            if let Some(reason) = &left_out
+                && !optional
+                && !(once && in_storage)
+            {
+                return Err(format!("`{at} source`: {reason}"));
+            }
             if sync && edit.is_some() {
                 return Err(format!(
                     "`{at} sync = true` works only on a row without `kind`, `keep`, `set`, or \
@@ -5637,6 +5718,15 @@ impl<S: Sources> Resolver<'_, S> {
             if let Some(reason) = refused {
                 self.skipped
                     .insert(target.clone(), (source.clone(), reason));
+            }
+            if let Some(reason) = left_out {
+                let stored = in_storage || edit.as_ref().is_some_and(|edit| !edit.set.is_empty());
+                let reason = if once && stored {
+                    format!("{reason}, then delete the copy in storage to take a fresh one")
+                } else {
+                    reason
+                };
+                self.left_out.push((source.clone(), reason));
             }
             files.push(StorageFile {
                 source,
@@ -5861,7 +5951,8 @@ impl<S: Sources> Resolver<'_, S> {
     }
 
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
-    /// where a box can write or in a path that a secret source protects.
+    /// where a box can write, is reached through such a place, or lies in a path that a secret
+    /// source protects.
     fn mcp_sources(
         &mut self,
         rows: &[toml::Value],
@@ -5935,12 +6026,20 @@ impl<S: Sources> Resolver<'_, S> {
             for (place, key) in written.keys.iter().enumerate() {
                 keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
             }
-            let refused = refused.or_else(|| {
-                refusals
-                    .reach(&file)
-                    .or_else(|| refusals.protects(&file))
-                    .map(|reason| format!("{reason}; box reads no MCP configuration from there"))
-            });
+            let refused = refused
+                .or_else(|| {
+                    refusals
+                        .reach(&file)
+                        .or_else(|| refusals.protects(&file))
+                        .map(|reason| {
+                            format!("{reason}; box reads no MCP configuration from there")
+                        })
+                })
+                .or_else(|| {
+                    let straight = "box reads no MCP configuration through there; to have it \
+                                    read, link straight to a place outside it";
+                    refusals.check_way(&file, straight).err()
+                });
             sources.push(mcp::Source {
                 target,
                 active,
@@ -6116,7 +6215,7 @@ impl<S: Sources> Resolver<'_, S> {
                 *text = result?;
             }
             toml::Value::Array(items) if is_filesystem_list(at) => {
-                let resolved = at[0] == "tool" && self.roots.contains_key(&at[1]);
+                let resolved = at[0] == "tool" && matches!(self.roots.get(&at[1]), Some(Ok(_)));
                 let deny = at.last().is_some_and(|list| list == "deny");
                 if resolved && deny {
                     refuse_star_in_deny(items, &here)?;
@@ -6585,9 +6684,22 @@ impl<S: Sources> Resolver<'_, S> {
             ("inputs", input) if !input.is_empty() => self.input(input),
             ("tool", rest) if tool_root(rest).is_some() => {
                 let (tool, steps) = tool_root(rest).expect("a tool root");
-                let root = self.roots.get(tool).ok_or_else(|| {
-                    format!("`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has")
-                })?;
+                let root = match self.roots.get(tool) {
+                    Some(Ok(root)) => root,
+                    Some(Err((label, why))) => {
+                        // As a program that is not installed: `box profile create` keeps the profile
+                        // and lists the step, and a run stops.
+                        self.absent = true;
+                        return Err(format!(
+                            "`tool.{tool}.root` names the folder of {label}{SKIPPED}{why}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "`tool.{tool}.root` names no `[tool.{tool}]` with a `program` that this host has"
+                        ));
+                    }
+                };
                 path_text(&climb(root, steps, "root")?)
             }
             ("macos", "sdk_root") => self.under_developer_dir(name, SDK_ROOTS, ""),
@@ -8732,6 +8844,48 @@ mod tests {
         );
     }
 
+    /// A condition on a whole table applies after the merge, so one pack could hide its routes and
+    /// references, or another pack's, from the checks of each pack.
+    #[test]
+    fn a_pack_puts_no_condition_on_its_whole_egress_or_telemetry() {
+        let shelf = Shelf::new();
+        for (section, key, body) in [
+            ("egress", "when", "when = \"macos\""),
+            (
+                "egress",
+                "value",
+                "value.model.destinations = [\"a.example.com\"]",
+            ),
+            ("telemetry", "when", "when = \"macos\""),
+            (
+                "telemetry",
+                "value",
+                "value.collector.secret.ref = \"env://KEY\"",
+            ),
+        ] {
+            shelf.share("p", &format!("[{section}]\n{body}"));
+            let refused = reason(shelf.chain("packs = [\"@box/p\"]").expect_err(key));
+            let names = match key {
+                "when" => format!("a pack's `[{section}]` takes no `when`,"),
+                _ => format!("a pack declares no `[{section}.value]`,"),
+            };
+            assert!(refused.starts_with(&names), "{refused}");
+        }
+    }
+
+    /// The resolver unwraps `{ value, when }` only when it holds nothing else, so a tool that is
+    /// named `value` hides no other tool from a check.
+    #[test]
+    fn a_tool_named_value_beside_a_when_hides_no_other_tool() {
+        let table = toml::from_str(
+            "[tool]\nwhen = \"macos\"\n[tool.value]\ncommand = [\"a\"]\n\
+             [tool.b]\ncommand = [{ value = \"b\", when = \"macos\" }]",
+        )
+        .expect("TOML");
+        let refused = check_programs(&table).expect_err("a `when` on the program of `b`");
+        assert!(refused.contains("[tool.b] command"), "{refused}");
+    }
+
     #[test]
     fn two_packs_cannot_read_one_key() {
         let shelf = Shelf::new();
@@ -8767,6 +8921,12 @@ mod tests {
                 "wrapped-ref",
                 "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
                  secret.ref = { value = \"env://KEY\", when = \"linux\" }",
+            ),
+            (
+                "backend",
+                "[egress.collector]\ndestinations = [\"collector.example.com\"]\n\
+                 [[egress.collector.backends]]\nurl = \"https://collector.example.com\"\n\
+                 auth.ref = \"env://KEY\"",
             ),
         ] {
             shelf.share(pack, collector);

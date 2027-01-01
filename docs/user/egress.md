@@ -10,7 +10,13 @@ the agent a credential for a service. For how the gateway decides and forwards e
 
 A tool or local MCP server with `network.contain_egress = false` can connect directly, outside
 gateway policy. On Linux, this includes IPv4 access to reachable private networks, loopback
-services, and instance metadata endpoints. See [server network settings](./mcp.md#network).
+services, and instance metadata endpoints. On Linux, the program also reads the host's
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has it. For a tool,
+the startup report lists them with its runtime minimum. If you list one of these files yourself,
+name it as it is under `/etc`, such as `/etc/resolv.conf`, and not as the file a symbolic link there
+leads to, such as `/run/systemd/resolve/stub-resolv.conf`. An entry for the link's target takes the
+place of Box's own entry, and the program then has no `/etc/resolv.conf`. See [server network
+settings](./mcp.md#network).
 
 Such a program connects as it would on the host. Box sets no proxy variable and no CA file for it,
 so it uses its own defaults and verifies the real server's certificate. Its table's `env` may set
@@ -19,12 +25,18 @@ proxy or CA bundle; add a `read_file` entry for a file it names. On macOS, the p
 system's certificate services (`trustd` and `SecurityServer`), and keychain files stay unreadable.
 On Linux, a tool reads these paths where the machine has them, and nothing else under `/etc/ssl`:
 
-- the files `/etc/ssl/cert.pem` and `/etc/ssl/openssl.cnf`. Where one is a link, the tool also
-  reads the one file it points to.
+- the files `/etc/ssl/cert.pem`, `/etc/ssl/openssl.cnf` and
+  `/etc/crypto-policies/back-ends/opensslcnf.config`. Where one is a link, the tool also reads the one
+  file it points to.
 - the folders `/etc/ssl/openssl.conf.d`, `/etc/ssl/engines3.d` and `/etc/ssl/engdef3.d`.
+- the folder `/etc/pki/tls/openssl.d`, only where it is a folder of its own.
 - the folder `/etc/ssl/certs`, only where it is a folder of its own. Where it is a link, as on
   Fedora, Red Hat Enterprise Linux, Amazon Linux and openSUSE, a tool reads neither the link nor
   the folder it points to.
+
+So on Fedora, Red Hat Enterprise Linux and Amazon Linux, a tool follows the system's crypto policy, also
+when it uses the gateway. A strict policy can refuse the gateway: under `FUTURE` on Red Hat Enterprise
+Linux 10, `curl` in such a tool stops with `alert handshake failure`.
 
 If the program reads its certificates from another path, add an entry for it: a `read_file` entry
 for a file such as `/etc/pki/tls/certs/ca-bundle.crt` on Amazon Linux and Fedora, or a `read` entry
@@ -95,7 +107,7 @@ when { context.input.host == "api.github.com" };
 | `query_param` | `<param>=<credential>` in the query string | `<param>=<placeholder>` |
 
 With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
-response from the route's destinations: the whole `user:password` text, its base64 value, and the
+response from [the route's hosts and ports](#responses-from-a-routes-host): the whole `user:password` text, its base64 value, and the
 password alone. When the password is empty, the gateway replaces the user name alone instead.
 Otherwise it never replaces the user name alone. For an API that takes its key as the user name,
 store the credential as `<key>:` with an empty password when the server accepts one. When it does
@@ -119,7 +131,8 @@ placement, and a `credsd://` token that has an expiry, get no warning. The gatew
 route's secret wherever it appears in a response whatever the placement, so use a long random
 value for each.
 
-With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
+With `query_param`, the gateway replaces the credential as written and its percent-encoded form
+in a response from [the route's hosts and ports](#responses-from-a-routes-host),
 because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
 `.`, and `~`. Each hex digit of that form matches in uppercase or lowercase, the form matches with
 every space written as `+` instead of `%20`, and it matches when it is encoded once more (`%2B` as `%252B`), as a server
@@ -140,6 +153,21 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+
+The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
+whenever it takes over the request's `Cookie` header. That is a route with
+`secret.header = "Cookie"`, in any letter case, including a re-routed one whose placeholder the
+gateway strips before the backend sees the request, and a backend whose `backends.auth.header` is
+`Cookie`. It is also a route with [several credentials](#several-credentials-on-one-route) when one
+of them has `header = "Cookie"`, whatever the others attach. On such a route no cookie of the
+agent's own reaches the server, because the gateway replaces or removes the request's `Cookie`
+header, or refuses the request. A request that goes on without a `required = false` credential in
+`Cookie` has no `Cookie` header, and its response keeps `Set-Cookie`. A value that the server sends
+only in `Set-Cookie`, such as a CSRF token that the agent copies into a request header, does not
+reach the agent on such a route, so a request that needs that value fails, and no setting keeps the
+header. A new credential can still reach the agent on a route that puts its credential elsewhere,
+in a response body, in a `Location` URL, or in another header. The gateway does not carry forward a
+session that the server rotates. The route keeps sending the value from `secret.ref`.
 
 ### A credential in a response header name
 
@@ -183,7 +211,8 @@ A response that splits a credential across two header names, or across a name an
 delivered.
 
 A short credential can sit inside an ordinary header name, such as `x-request-id`, and every
-response on its route with such a name is refused. That includes a short key stored as `<key>:`
+response from [its route's host and port](#responses-from-a-routes-host) with such a name is
+refused. That includes a short key stored as `<key>:`
 or `:<key>`. The gateway does not warn about a short credential at startup. Use a longer one.
 
 ## Ranged requests on a credential route
@@ -202,8 +231,9 @@ writes a range of a blob with `x-ms-range`, keeps all four headers.
 | Only an `aws://` route signs it | Keeps all four headers, signs them, and delivers a partial response. Box makes this exception so that S3 ranged reads work. |
 | An `aws://` route signs it and another credential of the route goes on it | Removes the four headers from a `GET` or `HEAD` before it signs, and refuses a partial response. |
 | A [backend](#backends) entry re-routes it, and the entry has a `secret` or a token `auth` | Removes the four headers from a `GET` or `HEAD` and refuses a partial response. With an `aws://` `auth` beside a `secret`, the gateway signs for the backend after it removes them. |
-| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. |
-| No route matches it | Changes nothing. |
+| A backend entry re-routes it, and the entry has only an `aws://` `auth` | Keeps all four headers, signs them, and delivers a partial response. When another route with an `env://` or declared-scheme credential, or a credsd token, names the same host and port, the gateway instead removes the four headers from a `GET` or `HEAD` before it signs for the backend, and refuses a partial response. |
+| No route matches it, and it goes to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host) | Removes the four headers from a `GET` or `HEAD` and refuses a partial response, as for a request that a route matches. |
+| No route matches it, and no such route names its host and port | Changes nothing. |
 
 The first time a `GET` or `HEAD` loses one of these headers, Box prints one warning for the
 route's host. It names the headers and never a value:
@@ -211,6 +241,19 @@ route's host. It names the headers and never a value:
 ```text
 strands-box: warning[B0602]: api.example.com: a request on this credential route was sent without Range, so the server returns the whole response. A resumed or ranged download on this route fetches the whole body. Reported once for this host.
 ```
+
+A request that no route matches, to a host and port a route names, prints a different line.
+[Responses from a route's host](#responses-from-a-routes-host) lists which requests these are:
+
+```text
+strands-box: warning[B0602]: api.example.com: a request to a host and port a credential route names was sent without Range, so the server returns the whole response. A resumed or ranged download from this host and port fetches the whole body. Reported once for this host.
+```
+
+Both lines name the host as a route writes it, such as `*.example.com` for a wildcard route, so
+the hosts under a wildcard route share its line. When several routes name the host of a request
+that no route matches, the line names the exact host if a route writes it, and otherwise the
+longest wildcard. Box prints each line once for the host it names. When both lines would name the
+same host, it prints only the first.
 
 What this costs on a credential route:
 
@@ -228,7 +271,7 @@ What this costs on a credential route:
   `Range-Unit: items`, returns the whole listing, up to the server's own limit. Page with the
   API's query parameters instead, such as `limit` and `offset`.
 
-A download from a host that no route matches keeps its ranges. That includes a storage or CDN host
+A download from a host and port that no credential route names keeps its ranges. That includes a storage or CDN host
 that an API redirects a download to.
 
 What this does not cover:
@@ -312,6 +355,60 @@ A request without the placeholder goes on without this credential, and policy st
 request that carries another value where the placeholder goes is refused, as it is with `required =
 true`. For a query parameter, a key with no value counts as a value there, and so does each spelling
 of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
+
+## Responses from a route's host
+
+The gateway replaces each copy of a credential that Box reads once when it starts, from `env://` or
+a declared scheme, and of each token it keeps for a [credsd token route](#credential-sources),
+with `[REDACTED]` in the headers and the body of a response. It does this for
+every response from a host and port that a route's `destinations` name, on any path, and not
+only for the response to a request that carried the credential. An entry with no port names ports
+443 and 80, as it does for a request. Under a wildcard entry such as `*.example.com`, that is
+every subdomain, and not `example.com` itself. A response from another port of the host is not
+scanned.
+
+So every request to such a host and port is treated the same way, whether or not its path matches
+a route. No setting keeps one path of that host and port out of this; a route that names a
+narrower host, or another port, keeps the others out.
+
+For each such request:
+
+- The gateway sets `Accept-Encoding: identity` on the request, so that it can read the response. A
+  request whose own signature covers `Accept-Encoding` can then fail at the server.
+- The gateway refuses a compressed response that has a body, with
+  `response blocked by egress control`. A server that sends compressed files whatever the request
+  asks for is refused on every path of that host and port.
+- The gateway refuses a response whose
+  [header name holds the credential](#a-credential-in-a-response-header-name).
+- The gateway removes the range headers from a `GET` or `HEAD` and refuses a partial response,
+  as [on a credential route](#ranged-requests-on-a-credential-route). A request that only an
+  `aws://` route signs keeps its range headers and its partial response. A request that only a
+  backend's `aws://` `auth` signs does not.
+- A response with a body reaches the workload without the server's `Content-Length`: with
+  `Transfer-Encoding: chunked` for an HTTP/1.1 request, and ended by the close of the connection
+  for an HTTP/1.0 request.
+- A streamed response holds back its last bytes until more bytes or the end of the response
+  arrive: one byte fewer than the credential's length, for each credential the host and port are
+  scanned for, and for each of its forms under `basic_auth`. For a `query_param` credential, it is the
+  amount [Placement](#placement) gives, once for all its spellings. A stream that sends one short
+  event and then waits, such as a server-sent event or a long poll, delivers the end of that event
+  late.
+
+The gateway does not scan for:
+
+- A copy in a response from another port of the host.
+- The same server under another name or address, such as `127.0.0.1` for `host.box.internal`,
+  another DNS name, an IP address, or a [backend](#backends) reached by its own name.
+- The credentials of a signed request, in a response on another path of the host. The gateway
+  replaces these only in the response to the request that carried them.
+- A copy that the server re-encoded, such as in base64, apart from the `basic_auth` forms and the
+  `query_param` spellings under [Placement](#placement).
+- A copy in a [WebSocket](../design/egress.md#websocket) message after the `101`.
+- A copy that arrives in parts, in the partial responses to requests that only an `aws://` route
+  signs. Those requests [keep their range headers](#ranged-requests-on-a-credential-route), and
+  the gateway scans each part on its own.
+- Part of a credential in a body, when two credentials of one host and port overlap: one ends with the text
+  that the other starts with, or one contains the other. A header value has no such gap.
 
 ## Destinations
 
@@ -476,7 +573,8 @@ token is refused without asking the daemon. Box counts time on both the system c
 that a clock change can't move, and treats a token as expired when either clock says so. Once a
 route has an expiry, each replacement must include a valid future expiry.
 
-The gateway replaces the token with `[REDACTED]` in a response from the route's destinations. It
+The gateway replaces the token with `[REDACTED]` in a response from
+[the route's host and port, on any path](#responses-from-a-routes-host). It
 also replaces each earlier token of the route, until 30 seconds past the expiry the daemon gave for
 that token on both clocks. This includes a response to a request that carried no placeholder on a
 route with `secret.required = false`. It also includes a response that was still arriving when Box
@@ -492,7 +590,7 @@ of each of them, less one byte, for every token. A long event stream is delayed 
 Box keeps every earlier token for its 30 seconds, with no upper limit on their number, and warns
 once with `B0602` when it keeps more than four for one credential. That happens when the daemon
 gives tokens that live under about 10 seconds, so have it give tokens that live longer. Each kept
-token adds one search to every response of the route. If the daemon gives again a token that Box
+token adds one search to every response from the route's host and port. If the daemon gives again a token that Box
 replaced and still keeps, that token is replaced until 30 seconds past the later of its two
 expiries. Box keeps earlier tokens in memory only: a new `box run` looks for the token it reads at
 startup and the ones it reads after that, and not for a token an earlier run held.
@@ -635,16 +733,44 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 
 - The helper starts in `/`, and it gets no standard input. Write a full path or a path that starts
   with `~/` in the profile, for the helper and for each file that its arguments name. A path such as
-  `./bin/helper` or `--config ./helper.toml` is not found.
-- The helper, and each program that it starts by name, comes from the full paths in the `PATH` of
-  `box run`, or from `/usr/bin:/bin` when it holds none. Box leaves out each `PATH` entry that is not a
-  full path.
-- No process of the box can write a folder on that `PATH`. When a write grant reaches one, such as the
-  `.venv/bin` of an active virtual environment in the project, `box run` stops before the helper runs.
-  This applies even if the AWS profile names no helper. To keep the grant, list all of `.venv` in
-  [`deny_write`](config.md#agentfilesystem-and-toolnamefilesystem), because a program in `.venv/bin`
-  also loads files of `.venv`. Or leave `.venv/bin` out of `PATH`. The Shell and Monty can't change a
-  folder on that `PATH` either, whatever policy permits.
+  `./bin/helper` or `--config=../helper.toml` stops `box run`.
+- The helper, and each program that it starts by name, comes from the folders in the `PATH` of
+  `box run`, or from `/usr/bin` and `/bin` when none is left. Box decides when it starts which folders the
+  helper gets. It leaves out each folder, also one of these two, that:
+  - is not a full path,
+  - doesn't exist, or
+  - a process of the box can write: a write grant of any table lies in the folder, holds it, or holds a
+    link on the way to it. `deny_write` and `deny` don't change that.
+- So when the project's `.venv` is active and the agent can write the project, the box starts, and the
+  helper comes from the next folder that has it. When only a folder that a process can write has it,
+  `box run` stops, and the message names that folder.
+- The Shell and Monty can't change a folder that the helper gets, or make one that doesn't exist,
+  whatever policy permits. They can change a folder that a write grant reaches, when policy permits it,
+  because no helper of this configuration looks there. After you make a missing folder yourself, start
+  the box again.
+- No process of the box can write a file that the `credential_process` line names: the helper, and a
+  script, a settings file, or another file in its arguments. The same holds for `/bin/sh`, for each path in the
+  `#!` line of such a file, for each link on the way, and for each other hard link of the file. When a
+  write grant reaches one, `box run` stops before the helper runs, also when `deny_write` or `deny`
+  keeps the file. Move the file, or narrow the grant. The Shell and Monty can't change such a file
+  either, whatever policy permits.
+- Box follows `source_profile` from the profile that `aws://` names to the helper that runs.
+- The line can only be a program with its arguments, such as `"/Users/me/my tools/helper" --user dev`.
+  `box run` stops when the line holds shell syntax, also inside quotes: `|`, `;`, `&`, `<`, `>`, `$`, a
+  backquote, `(`, `*`, `?`, `[`, `{` or `!`. It also stops when the line sets a variable before the
+  program, or names a path that starts with `~user`. Put such a line in a script, and write the full path
+  of the script in the profile.
+- A write grant that can change a path of the line stops the box. When the path is a folder, a grant on
+  it or in it does the same, unless your whole home is in that folder. Box doesn't look for other hard
+  links of the files in such a folder.
+- Box doesn't check a file that only the helper itself knows, such as
+  a module that it loads, a program that it starts through a link, or a path with a variable in its `#!`
+  line, except for `${HOME}`, or a relative path after `env -C`. A startup file of a shell, such as
+  for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
+- Box reads which helper a profile names when the box starts, and runs no other helper until the box
+  starts again. After you add a helper to the profile or change its `credential_process` line, start the
+  box again. Until then, a request keeps the last credentials until they expire, or fails. Credentials
+  with no expiry are not kept.
 - The helper gets your other environment variables. One of them can still name code in the project,
   such as `PYTHONPATH`, and a helper that reads it loads that code.
 - The helper has 5 seconds. After that the request fails, and at the start `box run` stops, but the
@@ -658,11 +784,10 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
 > credentials. That program runs as a child of the box's trusted process, **outside** the sandbox. So if a
 > filesystem list grants the workload (the agent, a tool, the interpreter, or the Shell) write
 > access to `~/.aws` or any parent of it, the workload can write
-> `credential_process = /path/to/its-own-program` and have the box run it outside containment on the
-> next `aws://` request. This covers a named profile as much as the bare form, since both resolve
+> `credential_process = /path/to/its-own-program` and have the next start of a box run it outside
+> containment. This covers a named profile as much as the bare form, since both resolve
 > `credential_process`. **Grant write access to `~/.aws` only when every process that
-> can write there is trusted**. Box does not check the helper's own file against your write grants, so
-> keep that file, and each file that it links to, where no process of the box can write.
+> can write there is trusted**.
 
 The gateway adds a credential only over HTTPS. A plain `http://` request to a destination a route
 names is refused. The one exception is a service on your own machine, at `host.box.internal`; see
@@ -775,6 +900,15 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
 
+A tool that takes its server address from a reply can't be pointed at `http://`. hf-xet, which
+`huggingface_hub` uses to download model files, is one. In 1.3.0 and later it checks certificates
+against the macOS keychain and ignores `SSL_CERT_FILE`, so each storage request from a box on macOS
+fails with `OSStatus -26276` and is retried with backoff, and the download looks hung. Set
+`[agent] env.HF_HUB_DISABLE_XET = "1"`, and `huggingface_hub` downloads the same files over HTTPS
+through the gateway. The download then comes from `huggingface.co`, which redirects each Xet-backed
+file to a CDN host under `hf.co` that changes by region, so the [policy](./policy.md) must permit
+`huggingface.co` and `*.hf.co`. hf-xet 1.1.5 reads `SSL_CERT_FILE` and works in a box.
+
 ## Clients that ignore the proxy credentials
 
 The gateway serves only a request that presents the run's token, and answers any other with
@@ -871,7 +1005,9 @@ itself was not measured.
 | `` `[egress.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return ``, at startup | Read the line before it on stderr, which holds the reason and the program's own words. Sign in to the vault or correct the reference, then start the box again. |
 | `env://NAME` names a variable that is unset, blank, or reserved by the box | Set `NAME` in the host OS's shell that runs `box run`, or choose another name. |
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
-| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. |
+| `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must exist when the box starts, and no process of the box can have a write grant there. |
+| `the credential_process of profile "<profile>" names "<name>", which only <folder> holds` | A process of the box can write that folder, so Box leaves it out of the `PATH` of the helper. Install the helper in another folder of `PATH`, or remove the write grant that the message names. |
+| `Box can't tell which files the credential_process of profile "<profile>" runs` | Only a shell can read the line. Put it in a script, and write the full path of the script in the AWS profile. See what a line can't hold in [credential sources](#credential-sources). |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |
 | `placement = "query_param"` has no `param` | Name the query parameter. |
@@ -893,11 +1029,15 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
+
+The gateway reads a method in upper case, so a request written as `delete` is decided and sent as
+`DELETE`. A reply to a `head` written in lower case reaches the workload with its status, no
+body, and `Content-Length: 0` in place of the length the server named.
 
 A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
 `Content-Length`, and only to a destination that has no credential route, is not an MCP server,
@@ -926,25 +1066,34 @@ token separates.
 Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
-`x-strands-box-egress: failed`. The body says why, for example:
+`x-strands-box-egress: failed`. The body is one word naming the category of the failure, never the
+failure's own text, which can carry words the server chose:
 
 | Body | Cause |
 |---|---|
-| `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
-| `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
-| `effect interceptor unavailable` | The box's policy check failed. |
+| `did-not-resolve` | The host's name did not resolve. |
+| `connection-refused` | The host refused the connection. |
+| `unreachable` | The network or host was unreachable. |
+| `timed-out` | The connection, or the reply within the upstream deadline, took too long. A large upload shares the deadline with the reply. |
+| `certificate-expired` | The server's certificate has expired. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
+| `certificate-wrong-name` | The server's certificate is for a different name. |
+| `certificate-unknown-issuer` | The server's certificate chains to no root the gateway trusts. |
+| `certificate-refused` | The server's certificate was refused for another reason. |
+| `tls-handshake-failed` | The TLS handshake with the server failed. |
+| `closed-without-reply` | The server closed the connection before it replied. |
+| `dropped-mid-response` | The connection dropped part way through a reply the gateway had to read whole before relaying, such as an encoded reply on a credential route. When the reply is already on its way, Shell `curl` reports this itself. |
+| `response-too-large` | The reply broke one of the gateway's limits. |
+| `could-not-complete` | Any other failure, including the box's policy check failing. |
 
-Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
-the server. The box also prints the reason on stderr, naming the backend when the destination
-re-routes to one:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`.
+When several addresses of a host fail, the body names how the first one failed. Policy permitted
+the request, so it may have reached the server; `could-not-complete` may also mean the policy
+check itself failed. The box prints the full reason on stderr, naming the backend when the
+destination re-routes to one:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: <reason>`. When the host
+doesn't resolve, the record is the permit, because policy permitted the host, and the reason is the
+resolver's error: `upstream connect failed: resolving <host>: <reason>`.
 
-A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
-the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
-When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
-box prints the resolver's error on stderr:
-`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
+A 502 without the `x-strands-box-egress` header comes from the server.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and
@@ -954,7 +1103,7 @@ message. The handshake can be refused:
 
 | Response | Cause |
 |---|---|
-| 400 `malformed WebSocket handshake` | The handshake isn't an HTTP/1.1 `GET` with `Connection: upgrade`, `Sec-WebSocket-Version: 13`, one `Sec-WebSocket-Key`, and no body. |
+| 400 `malformed WebSocket handshake` | The handshake isn't an HTTP/1.1 `GET`, in any letter case, with `Connection: upgrade`, `Sec-WebSocket-Version: 13`, one `Sec-WebSocket-Key`, and no body. |
 | 403 `WebSocket requires TLS` | A plain `ws://` handshake, including to a host in `upgrade_http`. |
 | 403 `WebSocket refused for an MCP server` | The handshake went to an HTTP MCP server's host. |
 | 502 | The server's `101` doesn't name `websocket` as its `Upgrade`, or doesn't carry the `Sec-WebSocket-Accept` for the handshake's key. A reply other than `101` that has no `Content-Length` and isn't chunked also gets 502. |
@@ -977,10 +1126,11 @@ The later telemetry drain has a separate ten-second timeout and runs after Box r
 the signal handlers saved before these stages.
 
 Without forced termination, Box waits for active upstream exchanges and other work that
-produces policy records to finish before its final history flush. An unfinished response can keep cleanup waiting until the remaining part
-of the 300-second exchange deadline expires. That deadline limits the upstream exchange,
-not the whole shutdown: policy callbacks, history writes, and other shutdown work have no
-shared completion deadline.
+produces policy records to finish before its final history flush. Box ends a response that is
+still arriving, such as an event stream the agent left open, and records its outcome. A request
+that has no response yet can keep cleanup waiting until the remaining part of the 300-second
+exchange deadline expires. That deadline limits the upstream exchange, not the whole shutdown:
+policy callbacks, history writes, and other shutdown work have no shared completion deadline.
 
 ## See also
 

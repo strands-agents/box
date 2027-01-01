@@ -18,9 +18,12 @@
 
 #[path = "../../egress-gateway/tests/harness/mod.rs"]
 mod harness;
+#[path = "../../box/tests/support/refusing_port.rs"]
+mod refusing_port;
 
 mod support;
 
+use refusing_port::refusing_port;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -489,14 +492,6 @@ fn a_cleartext_cap_counts_plain_http_responses_through_the_real_proxy() {
     assert_eq!(upstream.request_count(), 2);
 }
 
-/// Loopback ports that nothing listens on: each was bound, read, and released.
-fn closed_ports<const N: usize>() -> [u16; N] {
-    let listeners: [std::net::TcpListener; N] = std::array::from_fn(|_| {
-        std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port")
-    });
-    listeners.map(|listener| listener.local_addr().expect("its address").port())
-}
-
 /// The status the proxy answers a `CONNECT host:port` with.
 fn connect_status(handle: &MitmHandle, host: &str, port: u16) -> u16 {
     let reply = WorkloadClient::connect_raw(proxy_port(handle)).raw_connect(host, port);
@@ -531,7 +526,7 @@ when temporal {
 #[test]
 fn a_connect_cap_refuses_a_workload_that_probes_a_closed_port_through_the_real_proxy() {
     let host = "probe.closed.test";
-    let [closed_port] = closed_ports();
+    let (closed_port, _held) = refusing_port();
 
     let policy = Arc::new(
         support::open_policy(vec![Policy {
@@ -574,7 +569,9 @@ fn a_connect_cap_refuses_a_workload_that_probes_a_closed_port_through_the_real_p
 fn a_dial_through_the_real_proxy_records_whether_the_socket_opened() {
     let host = "probe.outcome.test";
     let upstream = TlsUpstream::start(host);
-    let [closed_port, after_failed, after_opened] = closed_ports();
+    let (closed_port, _closed) = refusing_port();
+    let (after_failed, _failed) = refusing_port();
+    let (after_opened, _opened) = refusing_port();
 
     let policy = Arc::new(
         support::open_policy(vec![Policy {

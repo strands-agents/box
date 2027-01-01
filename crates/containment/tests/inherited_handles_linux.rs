@@ -7,7 +7,11 @@ use std::path::Path;
 use std::process::Command;
 
 use containment::{ContainmentConfig, Network, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 fn duplicate_at_or_above(source: i32, minimum: i32) -> OwnedFd {
     // SAFETY: `source` is open, and `F_DUPFD` returns a new owned descriptor.
@@ -23,7 +27,6 @@ fn duplicate_at_or_above(source: i32, minimum: i32) -> OwnedFd {
 #[test]
 fn containment_and_reexec_remove_inherited_handles() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     assert_no_inherited_handles(None, Carrier::Argument);
@@ -34,7 +37,6 @@ fn containment_and_reexec_remove_inherited_handles() {
 #[test]
 fn the_workload_does_not_inherit_the_target_environment_descriptor() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     assert_no_inherited_handles(None, Carrier::Descriptor);
@@ -45,7 +47,6 @@ fn the_workload_does_not_inherit_the_target_environment_descriptor() {
 #[test]
 fn the_workload_does_not_inherit_the_channel_to_pid_one() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     assert_no_inherited_handles(
@@ -196,47 +197,4 @@ fn assert_no_inherited_handles(network: Option<Network>, carrier: Carrier) {
         stderr.contains("no inherited handles survived containment or re-exec"),
         "the probe did not complete its post-reexec check:\n{stderr}"
     );
-}
-
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child uses syscalls only and calls `_exit`.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                if libc::mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: wait for this process's child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }

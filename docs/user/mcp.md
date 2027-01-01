@@ -133,17 +133,6 @@ An invalid absolute target fails without falling back to `PATH`.
 The filename comes from the path as written. A symbolic link named `uvx` keeps that name even
 when its target is named `uv`.
 
-Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
-in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
-otherwise, because a process that can write the program, such as one in a project's `.venv` or
-`node_modules`, chooses what the server runs. See
-[configured command integrity](config.md#configured-command-integrity).
-
-Box checks only the first element of `command`. It doesn't check a script that a later element names,
-the interpreter in a `#!` line, a module, or a package that `npx` finds in the server's `workspace`,
-which is the agent's workspace unless you set it. If the agent can write there, name the directory in
-`deny_write`, or give the server a `workspace` outside every write grant.
-
 Selecting a path adds no filesystem grants beyond the command's implicit executable grant and the
 runtime minimum. Declare the server's other files and directories in
 [`filesystem`](#filesystem), including any required [script interpreters on Linux](config.md#script-commands-on-linux).
@@ -152,6 +141,28 @@ An absolute MCP executable path requires record version 28 or newer.
 Older builds refuse versions they do not support. To return to an older build, select a bare
 program name and follow the
 [stored configuration rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
+
+### Keep the server's code from the agent
+
+Keep the program, and each symbolic link on the way to it, outside every `write` grant of the box, or
+in an existing directory that `deny_write` of the table with the grant names. Box refuses to start
+otherwise, because a process that can write the program, such as one in a project's `.venv` or
+`node_modules`, chooses what the server runs. See
+[configured command integrity](config.md#configured-command-integrity).
+
+Box checks only the first element of `command`. It doesn't check a script that a later element names,
+the interpreter in a `#!` line, a module, or a package that `npx` finds in its cache or in
+`node_modules` of the server's `workspace` or of a directory above it. The server shares the agent's
+`workspace` unless you set one. If the agent can write the server's code, do one of these:
+
+- Add the directory that holds the code to `deny_write` of each table that can write it.
+- When the server finds its code through its `workspace`, as with a relative script or a package in
+  `node_modules`, give it a `workspace` of its own outside every write grant. With `npx`, check that no
+  `node_modules` there or above it links back into one, as in a monorepo.
+
+Strands Shell and Monty follow your policy, not these filesystem lists. If your policy lets them write
+that directory or that `workspace`, add the two
+[`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
 
 ### Share a launcher
 
@@ -331,7 +342,9 @@ See [incoming mount declarations](config.md#incoming-mount-declarations) for the
 | `false` | Can connect directly, outside gateway policy. The box sets no proxy variable and no CA file, so the server uses its own defaults and checks the real certificate; its `env` may set `HTTPS_PROXY`, `SSL_CERT_FILE` and the other proxy and CA names. Direct connections receive no gateway credential. The decision log records an `egress:native` entry when the server starts. |
 
 On Linux, `false` permits direct IPv4 connections through the surrounding OS. This includes
-reachable private networks, loopback services, and instance metadata endpoints.
+reachable private networks, loopback services, and instance metadata endpoints. The server also
+reads the host's `/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has
+it.
 
 `false` applies to a server whose client does not read `HTTPS_PROXY`, such as a client that signs
 in through single sign-on.
@@ -357,6 +370,36 @@ Use a full path in `env.PATH`, such as `/home/alex` on Linux or `/Users/alex` on
 
 `contain_egress` sets the server's own connections. Policy decides every request the agent sends
 to the server in both modes.
+
+### Generate the schema of a server
+
+`policy generate-schema` starts each stdio server to list its tools. The server runs in its own
+sandbox, with the lists, the `env`, and the `workspace` of its `[mcp.<name>]` table, as in `box run`,
+with two differences:
+
+- The server has no network, also when its table sets `contain_egress = false`.
+- Box doesn't load the policy, so the policy file can be absent or unfinished.
+
+Box checks the rest of the configuration first, as `box run` does. A list that `box run` refuses
+stops the command before a server starts. Your home folder can't be the workspace, so run the
+command from the folder where you run the box.
+
+If you stop the command with Ctrl-C, a folder `.schema-<4 characters>` can stay beside `box_dir`, or in
+your temporary folder. You can delete it.
+
+A server that can't list its tools stops the command:
+
+```text
+cannot list the tools of MCP server "notes": MCP server closed stdout before it sent a complete response.
+```
+
+The rest of the message says what to change:
+
+- Add each file that the server needs to its lists.
+- Install a server that its `command` downloads, such as `npx -y <package>` or `uvx <package>`, and
+  name the installed program in `command`.
+- If the server itself needs the network to start, generate the schema from a `box.toml` without
+  that server, and write its `mcp:call` rules by hand.
 
 ## `[mcp.<name>]`, `type = "http"`
 
@@ -565,6 +608,19 @@ it:
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
 
+Box also closes the connection itself when it can't accept a message from the server, such as a line
+that isn't JSON, or when the server doesn't take its input in time. Until Box has accepted a tool list
+from the server, a list that fails or doesn't arrive in time also closes every connection to that
+server. Box first answers each request still waiting on a connection it closes, also with code
+`-32000`:
+
+```text
+Box closed the connection to MCP server "<name>" before this request was answered
+```
+
+A waiting `tools/list` can get the `failed during <step>` error instead, and a request whose own reply
+was malformed can get an error that names the problem. This close is not a `B0404`.
+
 Box treats a server that exits after the agent closes its input as the end of the session, so that
 exit is not a `B0404`.
 
@@ -573,6 +629,16 @@ exit is not a `B0404`.
 The gateway refuses an HTTP MCP request with a top-level `result` or `error`, even when it
 also names a `method`. It returns status 403 with `MCP frame refused` and does not forward the
 request. Remove these response fields from request messages, including fields set to `null`.
+The gateway reads a request's body as UTF-8. It refuses the same way a request to an HTTP MCP
+server whose `Content-Type` names any other charset, such as `charset=utf-7` or
+`charset=iso-8859-1`, in any `Content-Type` header the request carries. Send
+`Content-Type: application/json`, with no charset or with `charset=utf-8`.
+The gateway reads the body as its bytes arrive and does not decode it. It refuses the same way a
+request to an HTTP MCP server that names a `Content-Encoding` other than `identity`, such as
+`gzip` or `br`, in any `Content-Encoding` header the request carries. Send the body without a
+`Content-Encoding`.
+Both rules apply to every request to the server, with or without a body, so a `GET` that opens
+an event stream or a `DELETE` that ends a session is refused when it names either one.
 A `tools/list` request must also have `jsonrpc = "2.0"`, a string or integer identifier, and a
 string cursor when present. A repeated or invalid `Mcp-Session-Id` header also causes refusal.
 

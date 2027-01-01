@@ -12,7 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use containment::{ContainmentConfig, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
@@ -367,53 +371,4 @@ fn check_success() {
     assert_eq!(bytes, [6, 128], "positive control: {stderr}");
     assert!(exit.success(), "positive control: {stderr}");
     assert_eq!(stdout, "CONTROL_OK");
-}
-
-// A `skipping:` line is test-harness output.
-#[allow(clippy::print_stderr)]
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child uses syscalls only and calls `_exit`.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                if libc::mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: wait for this process's child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    let usable = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-    if !usable {
-        eprintln!("skipping: this host cannot build a namespace mount view");
-    }
-    usable
 }

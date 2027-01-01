@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 
 use containment::{ContainmentConfig, PreparedFilesystemPath};
@@ -162,14 +161,7 @@ pub(crate) fn is_executable(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        metadata.mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.mode() & 0o111 != 0
 }
 
 fn utf8(value: &OsStr, description: &'static str) -> Result<String, ExecutableError> {
@@ -257,26 +249,43 @@ fn link_target(pointer: &Path, target: PathBuf) -> PathBuf {
         .join(target)
 }
 
-/// Read a script's shebang into `(interpreter, remaining tokens)`, or `None` when the file has no
-/// `#!` first line. Reads only the head, so a large binary is not slurped.
-fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+/// Read a script's shebang into `(interpreter, remaining tokens)`, split at spaces and tabs alone as
+/// the kernel does, or `None` when it has none.
+pub(crate) fn read_shebang(path: &Path) -> Option<(PathBuf, Vec<String>)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let line = shebang_line(path)?;
+    let mut tokens = line
+        .split(|byte| matches!(byte, b' ' | b'\t'))
+        .filter(|token| !token.is_empty());
+    let interpreter = OsStr::from_bytes(tokens.next()?).into();
+    let rest = tokens.map(|token| String::from_utf8_lossy(token).into_owned());
+    Some((interpreter, rest.collect()))
+}
+
+/// What follows the `#!` of a script, or `None` when `path` is no regular file or has no such first
+/// line. Reads only the head, so a large binary is not slurped.
+pub(crate) fn shebang_line(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     // A single `read` may return short, truncating the shebang line; `take` + `read_to_end` fills up
     // to the cap reliably, and the cap keeps a large binary from being slurped.
-    let file = std::fs::File::open(path).ok()?;
+    // Neither the open nor the read waits for the other end of a pipe or for a terminal.
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut head = Vec::with_capacity(SHEBANG_LINE_MAX);
     file.take(SHEBANG_LINE_MAX as u64)
         .read_to_end(&mut head)
         .ok()?;
     let rest = head.strip_prefix(b"#!")?;
-    let line = rest.split(|&byte| byte == b'\n').next()?;
-    let line = std::str::from_utf8(line).ok()?.trim();
-    let mut tokens = line.split_whitespace();
-    let interpreter = tokens.next()?;
-    Some((
-        PathBuf::from(interpreter),
-        tokens.map(str::to_owned).collect(),
-    ))
+    // the kernel stops at a NUL too, and the one of macOS at a `#`
+    let is_end =
+        |byte: &u8| matches!(byte, b'\n' | 0) || cfg!(target_os = "macos") && *byte == b'#';
+    let line = rest.split(is_end).next()?;
+    Some(line.to_vec())
 }
 
 /// Resolve the real interpreter behind a `#!/usr/bin/env <interp>` shebang, or `None` when the
@@ -347,12 +356,9 @@ mod tests {
 
     /// An executable file at `path`, created with mode 0700.
     fn executable_at(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
         std::fs::write(path, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A search path naming `directory` and nothing else.
@@ -510,6 +516,37 @@ mod tests {
         assert_eq!(tokens, vec!["python3".to_string()]);
     }
 
+    /// A pipe holds up no start, and keeps what is in it for its own reader.
+    #[test]
+    fn a_named_pipe_has_no_first_line() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let directory = tempfile::tempdir().expect("directory");
+        let pipe = directory.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).expect("a name");
+        // SAFETY: `name` is a valid C string for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let first_line = |pipe: &Path| {
+            let (pipe, (send, receive)) = (pipe.to_path_buf(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(read_shebang(&pipe)));
+            let line = receive.recv_timeout(std::time::Duration::from_secs(20));
+            line.expect("the read ends")
+        };
+        assert_eq!(first_line(&pipe), None, "with no other end");
+        let mut options = std::fs::OpenOptions::new();
+        let options = options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK);
+        let mut both_ends = options.open(&pipe).expect("both ends");
+        both_ends.write_all(b"#!/bin/sh\n").expect("a line");
+        assert_eq!(first_line(&pipe), None, "with a line in it");
+        let mut line = [0; 10];
+        both_ends
+            .read_exact(&mut line)
+            .expect("the line is still there");
+    }
+
     #[test]
     fn read_shebang_is_none_without_a_hashbang() {
         let dir = tempfile::tempdir().unwrap();
@@ -593,7 +630,6 @@ mod tests {
 
     /// **An `env` shebang grants `env` and the interpreter it resolves**, because the kernel runs
     /// `env` first and `env` then execs the interpreter.
-    #[cfg(unix)]
     #[test]
     fn an_env_shebang_chain_names_env_and_the_interpreter() {
         use std::os::unix::fs::PermissionsExt as _;

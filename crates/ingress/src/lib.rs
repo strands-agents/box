@@ -13,6 +13,9 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 
 mod config;
 mod error;
+#[cfg(test)]
+#[path = "../../box/tests/support/refusing_port.rs"]
+mod refusing_port;
 mod relay;
 mod source;
 mod workload;

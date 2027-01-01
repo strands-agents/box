@@ -779,12 +779,7 @@ mod tests {
         };
         assert_eq!(
             refusal,
-            crate::grammar::CoverageRefusal::UnboundServer {
-                name: "git".into(),
-                program_path: program
-                    .canonicalize()
-                    .expect("the program path is canonical"),
-            }
+            crate::grammar::CoverageRefusal::UnboundServer { name: "git".into() }
         );
         assert!(
             engine

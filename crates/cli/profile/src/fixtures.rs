@@ -51,6 +51,13 @@ pub fn shell() -> String {
         .to_string()
 }
 
+pub fn pipe(path: &Path) {
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(path)
+        .status();
+    assert!(made.expect("mkfifo runs").success());
+}
+
 pub fn link(target: &str, path: &Path) {
     std::fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
     symlink(target, path).expect("a symlink");

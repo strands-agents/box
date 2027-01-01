@@ -71,6 +71,10 @@ completed discovery, box startup or shutdown, and each read of a secret through 
 source. They show which authority was in force at a given moment, so they share a file with the
 decisions. The record of a read names the configuration entry, the source, and its program. It
 carries no word that the program printed, because a vault program can print the name of an item.
+The record of a remote MCP server's tool list names the configured server and a number for the
+source that listed. It omits the session identifier and the address. A refusal's reason is Box's own
+text, cut at 4 KiB. It can quote the part of the list that a schema or rule disagrees on, such as a
+tool, argument, or type name.
 
 Each decision and control-plane record is both a span and a log record, with one shared trace
 identifier and span identifier. See [decision and control records produce both
@@ -109,8 +113,9 @@ and produces none on its behalf. A harness that exports no metrics contributes n
 
 Box reserves the `strands.box.` attribute namespace. See [`strands.box.` is reserved, and the
 collector strips it at every level](decisions.md#the-strands-box-namespace-is-reserved). Before
-routing a payload, the receiver removes attributes with that prefix at every level. It renames
-scopes that claim Box's namespace and marks each resource as agent data.
+routing a payload, the receiver removes attributes with that prefix at every level, including a
+key inside a nested value at any depth and inside a log record's body. It renames scopes that claim
+Box's namespace and marks each resource as agent data.
 
 An OpenTelemetry resource is a group of attributes that identifies a producer. It contains the
 scopes and records within a payload. Box marks its own resources as Box data, and readers use that

@@ -266,8 +266,8 @@ if AGENT == "codex":
     # on the project those paths are absent from the exec view and Codex reports
     # "Could not find .../apply_patch" (ENOENT, not EPERM: the F49 signature),
     # after which the model improvises shell cleanup the Shell then refuses. The
-    # launcher warns that the project is both writable and executable; that pair
-    # is what this agent needs, and it is a Box CLI default for Codex.
+    # box warns that the project is both writable and executable; that pair is
+    # what this agent needs, and it is a Box CLI default for Codex.
     agent_exec += [PROJECT]
     if PLAT == "macos" and not codex_binary:
         agent_read += P["BREW_READ"].split()

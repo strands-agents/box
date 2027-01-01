@@ -1,4 +1,4 @@
-//! Load-time judgement of the path, program, host, address, request path, and resource uri literals a rule compares.
+//! Load-time judgement of the path, program, host, address, request path, request method, and resource uri literals a rule compares.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -13,8 +13,10 @@ use serde_json::Value;
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
-use crate::schema::action::FS_OTHER;
-use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
+use crate::schema::action::{FS_OTHER, SHELL_SPAWN};
+use crate::schema::attr::{
+    CWD, HOST, IP4, IP6, METHOD, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI,
+};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
@@ -197,6 +199,13 @@ pub enum PolicyWarning {
         /// Both rules, by `@id` when each has one, and why the budget may be inert.
         finding: String,
     },
+    /// A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and neither
+    /// a pattern such as `*/git` nor `program_path`, so another spelling of the same program
+    /// compares differently.
+    SpawnForbidOnProgramAlone {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+    },
 }
 
 impl PolicyWarning {
@@ -207,6 +216,7 @@ impl PolicyWarning {
             Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
             Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
+            Self::SpawnForbidOnProgramAlone { .. } => diagnostics::Code::P0105,
         }
     }
 }
@@ -267,6 +277,18 @@ impl std::fmt::Display for PolicyWarning {
                  resolved binary"
             ),
             Self::InertTemporalPermit { finding } => formatter.write_str(finding),
+            // The advised comparison reads `program_path` behind a `has` guard, so it loads under
+            // a scope that also names `shell:exec`, which carries no `program_path`.
+            Self::SpawnForbidOnProgramAlone { rule } => write!(
+                formatter,
+                "{rule} forbids a shell:spawn by context.input.{PROGRAM} and not \
+                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word after expansion, so \
+                 another spelling of the same program compares differently; add comparisons of a \
+                 typed path and of context.input.{PROGRAM_PATH}, the resolved file, beside it, as \
+                 in context.input.{PROGRAM} == \"git\" || context.input.{PROGRAM} like \"*/git\" \
+                 || (context.input has {PROGRAM_PATH} && context.input.{PROGRAM_PATH} like \
+                 \"*/git\")"
+            ),
         }
     }
 }
@@ -353,16 +375,67 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
+        // A comparison the rule negates only narrows what it exempts, and a pattern that starts
+        // with a wildcard already reaches a path spelling. A second negation restores the
+        // comparison. The load lowers an `unless` body and a `!=` to a negated `when`.
+        let mut negated = Collected::default();
+        for condition in est["conditions"].as_array().into_iter().flatten() {
+            collect_negated(
+                &condition["body"],
+                condition["kind"] == "unless",
+                &mut negated,
+            );
+        }
+        let compares_program = |from_wildcard: bool| {
+            let count = |comparisons: &[(String, Comparison)]| {
+                comparisons
+                    .iter()
+                    .filter(|(name, comparison)| {
+                        name == PROGRAM
+                            && from_wildcard
+                                == matches!(comparison, Comparison::Like(elements)
+                                    if elements.first() == Some(&PatternElement::Wildcard))
+                    })
+                    .count()
+            };
+            count(&found.comparisons) > count(&negated.comparisons)
+        };
+        let forbids_name = policy.effect() == cedar_policy::Effect::Forbid
+            && names_spawn(policy)
+            && compares_program(false);
+        let forbids_name_and_path = forbids_name && compares_program(true);
+        if forbids_name
+            && !forbids_name_and_path
+            && !found
+                .comparisons
+                .iter()
+                .any(|(name, _)| name == PROGRAM_PATH)
+        {
+            warnings.push(PolicyWarning::SpawnForbidOnProgramAlone { rule: rule.clone() });
+        }
         for (attribute, comparison) in found.comparisons {
             let finding = match (scope.checks(&attribute), comparison) {
                 (Some(checks), Comparison::Equals(literal)) => {
                     judge_literal(&attribute, &literal, &homes, checks)
+                }
+                // Beside a comparison of the name, the pattern adds the path spellings on purpose.
+                (Some(_), Comparison::Like(elements))
+                    if forbids_name_and_path
+                        && attribute == PROGRAM
+                        && elements.first() == Some(&PatternElement::Wildcard) =>
+                {
+                    Finding::Sound
                 }
                 (Some(checks), Comparison::Like(elements)) => {
                     judge_pattern(&attribute, &elements, &homes, &pattern_homes, checks)
                 }
                 (None, comparison) if scope == Scope::Network && attribute == PATH => {
                     judge_request_path(&comparison)
+                }
+                // `mcp:call` also carries a `method`, the JSON-RPC one, which is written in lower
+                // case, so only a network rule is held to the request spelling.
+                (None, comparison) if scope == Scope::Network && attribute == METHOD => {
+                    judge_request_method(&comparison)
                 }
                 (None, _) => continue,
             };
@@ -416,6 +489,18 @@ pub(crate) fn judge_naming(
         }
     }
     Ok(warnings)
+}
+
+/// Whether the rule's scope names `shell:spawn`.
+fn names_spawn(policy: &Policy) -> bool {
+    let uids = match policy.action_constraint() {
+        ActionConstraint::Any => return false,
+        ActionConstraint::Eq(uid) => vec![uid],
+        ActionConstraint::In(uids) => uids,
+    };
+    uids.iter().any(|uid| {
+        uid.type_name().to_string() == BOX_ACTION_TYPE && uid.id().escaped() == SHELL_SPAWN
+    })
 }
 
 /// Whether every action in the rule's scope is `fs:other`.
@@ -830,6 +915,31 @@ fn judge_host_literal(literal: &str) -> Finding {
         ));
     }
     Finding::Sound
+}
+
+/// A request method literal or pattern a decision can match, which it can only when it holds no
+/// lower-case letter.
+fn judge_request_method(comparison: &Comparison) -> Finding {
+    let (subject, written) = match comparison {
+        Comparison::Equals(literal) => (format!("\"{literal}\""), literal.clone()),
+        Comparison::Like(elements) => {
+            let pattern = render(elements);
+            (format!("the pattern \"{pattern}\""), pattern)
+        }
+    };
+    match request_method_fault(&written) {
+        Some(fault) => Finding::Inert(format!(
+            "compares context.input.{METHOD} with {subject}, {fault}"
+        )),
+        None => Finding::Sound,
+    }
+}
+
+/// Why no request method equals `written`, and what to write, or `None` when one can: the gateway
+/// reports a method in upper case.
+pub(crate) fn request_method_fault(written: &str) -> Option<String> {
+    let upper = written.to_ascii_uppercase();
+    (upper != written).then(|| format!("and a method is spelled in upper case; write \"{upper}\""))
 }
 
 /// A resource uri literal a decision can bind, which it can only when the literal is its own
@@ -1814,34 +1924,39 @@ fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
-            if let Some(operands) = fields.get("==") {
-                compare(&operands["left"], &operands["right"], out);
-            }
-            if let Some(operands) = fields.get("like")
-                && let Some(attribute) = input_attribute(&operands["left"])
-                && let Some(elements) = pattern_elements(&operands["pattern"])
-            {
-                out.judged.insert(std::ptr::from_ref(&operands["left"]));
-                out.comparisons
-                    .push((attribute, Comparison::Like(elements)));
-            }
-            if let Some(operands) = fields.get("contains") {
-                for member in set_members(&operands["left"]) {
-                    compare(member, &operands["right"], out);
-                }
-            }
-            for method in ["containsAny", "containsAll"] {
-                if let Some(operands) = fields.get(method) {
-                    for member in set_members(&operands["left"]) {
-                        for other in set_members(&operands["right"]) {
-                            compare(member, other, out);
-                        }
-                    }
-                }
-            }
+            collect_here(fields, out);
             fields.values().for_each(|value| collect(value, out));
         }
         _ => {}
+    }
+}
+
+/// The comparisons one expression makes itself, leaving out those of the expressions inside it.
+fn collect_here(fields: &serde_json::Map<String, Value>, out: &mut Collected) {
+    if let Some(operands) = fields.get("==") {
+        compare(&operands["left"], &operands["right"], out);
+    }
+    if let Some(operands) = fields.get("like")
+        && let Some(attribute) = input_attribute(&operands["left"])
+        && let Some(elements) = pattern_elements(&operands["pattern"])
+    {
+        out.judged.insert(std::ptr::from_ref(&operands["left"]));
+        out.comparisons
+            .push((attribute, Comparison::Like(elements)));
+    }
+    if let Some(operands) = fields.get("contains") {
+        for member in set_members(&operands["left"]) {
+            compare(member, &operands["right"], out);
+        }
+    }
+    for method in ["containsAny", "containsAll"] {
+        if let Some(operands) = fields.get(method) {
+            for member in set_members(&operands["left"]) {
+                for other in set_members(&operands["right"]) {
+                    compare(member, other, out);
+                }
+            }
+        }
     }
 }
 
@@ -1869,6 +1984,25 @@ fn compare(left: &Value, right: &Value, out: &mut Collected) {
         for right_member in set_members(right) {
             compare(left_member, right_member, out);
         }
+    }
+}
+
+/// Every comparison under an odd number of `!`, counting `negated` as one, as [`collect`] reads it.
+fn collect_negated(node: &Value, negated: bool, out: &mut Collected) {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_negated(item, negated, out)),
+        Value::Object(fields) => {
+            if negated {
+                collect_here(fields, out);
+            }
+            let negated = negated != fields.contains_key("!");
+            fields
+                .values()
+                .for_each(|value| collect_negated(value, negated, out));
+        }
+        _ => {}
     }
 }
 
@@ -1900,12 +2034,24 @@ fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) ->
     }
 }
 
-/// The checked attribute when `node` reads a path, program, host, address, or resource uri under
-/// `context.input`.
+/// The checked attribute when `node` reads a path, program, host, address, method, or resource uri
+/// under `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6, URI].contains(&attribute) {
+    if ![
+        PATH,
+        PROGRAM_PATH,
+        PROGRAM,
+        CWD,
+        HOST,
+        IP4,
+        IP6,
+        METHOD,
+        URI,
+    ]
+    .contains(&attribute)
+    {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())
@@ -2303,6 +2449,90 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_forbid_on_program_alone_warns_and_names_program_path() {
+        for scope in [
+            r#"action == Box::Action::"shell:spawn""#,
+            r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#,
+        ] {
+            for condition in [
+                r#"context.input.program == "git""#,
+                r#"context.input.program like "g*""#,
+                r#"["git", "gh"].contains(context.input.program)"#,
+                r#"context.input.program == "git" && context.input has arg1 && context.input.arg1 == "push""#,
+                r#"!(!(context.input.program == "git"))"#,
+            ] {
+                let policies = parsed(&format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+                assert_eq!(
+                    warnings,
+                    vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                        rule: "rule @id(\"no_git\")".to_string()
+                    }],
+                    "{scope} {condition}"
+                );
+                assert_eq!(warnings[0].code(), diagnostics::Code::P0105);
+                assert!(
+                    warnings[0].to_string().ends_with(
+                        "add comparisons of a typed path and of context.input.program_path, the \
+                         resolved file, beside it, as in context.input.program == \"git\" || \
+                         context.input.program like \"*/git\" || (context.input has program_path \
+                         && context.input.program_path like \"*/git\")"
+                    ),
+                    "{}",
+                    warnings[0]
+                );
+            }
+        }
+        // A comparison in `unless` does not hide one in `when`.
+        let both = parsed(
+            r#"@id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" }
+            unless { context.input.program == "gh" };"#,
+        );
+        assert_eq!(
+            judge(&both, &anchored()).expect("a warning, not a refusal"),
+            vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                rule: "rule @id(\"no_git\")".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_permit_a_forbid_that_compares_program_path_and_a_shell_exec_rule_have_no_spawn_warning() {
+        for source in [
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" && context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" || context.input.program_path like "*/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program_path == "/usr/bin/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input has arg1 && context.input.arg1 == "push" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { !(context.input.program == "git") };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program like "*git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:exec", resource)
+               when { context.input.program == "rm" };"#,
+        ] {
+            assert_eq!(
+                judge(&parsed(source), &anchored()).expect("the rule loads"),
+                vec![],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pattern_over_a_sibling_of_the_home_is_sound() {
         let policies = parsed(
             r#"forbid(principal, action == Box::Action::"fs:read", resource)
@@ -2469,6 +2699,111 @@ mod tests {
                 assert!(error.contains("rule @id(\"block_host\")"), "{error}");
                 assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
             }
+        }
+    }
+
+    /// The gateway reports a request method in upper case, so a literal with a lower-case letter
+    /// can match no request, on either action that carries a request method.
+    #[test]
+    fn a_request_method_literal_with_a_lower_case_letter_is_refused_with_its_upper_case_spelling() {
+        for (literal, upper) in [
+            ("delete", "DELETE"),
+            ("Delete", "DELETE"),
+            ("dELETE", "DELETE"),
+            ("m-search", "M-SEARCH"),
+        ] {
+            for action in ["http:request", "websocket:connect"] {
+                for condition in [
+                    format!(r#"context.input.method == "{literal}""#),
+                    format!(r#""{literal}" == context.input.method"#),
+                    format!(r#"!(context.input.method == "{literal}")"#),
+                    format!(r#"["GET", "{literal}"].contains(context.input.method)"#),
+                ] {
+                    let policies = parsed(&format!(
+                        r#"@id("no_delete")
+                        forbid(principal, action == Box::Action::"{action}", resource)
+                        when {{ {condition} }};"#
+                    ));
+                    let error = judge(&policies, &Operator::unanchored())
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        error.contains(&format!(
+                            "rule @id(\"no_delete\") compares context.input.method with \
+                             \"{literal}\", and a method is spelled in upper case; write \
+                             \"{upper}\""
+                        )),
+                        "{action} {condition}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A `like` pattern over a request method is held to the same spelling, wildcards kept.
+    #[test]
+    fn a_request_method_pattern_with_a_lower_case_letter_is_refused() {
+        for (pattern, upper) in [("del*", "DEL*"), ("*t", "*T"), ("P*ch", "P*CH")] {
+            for action in ["http:request", "websocket:connect"] {
+                let policies = parsed(&format!(
+                    r#"@id("some")
+                    forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ context.input.method like "{pattern}" }};"#
+                ));
+                let error = judge(&policies, &Operator::unanchored())
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!(
+                        "compares context.input.method with the pattern \"{pattern}\", and a \
+                         method is spelled in upper case; write \"{upper}\""
+                    )),
+                    "{action} {pattern}: {error}"
+                );
+            }
+        }
+    }
+
+    /// A request method with no lower-case letter is sound in every shape the judge reads.
+    #[test]
+    fn a_request_method_in_upper_case_is_sound() {
+        for condition in [
+            r#"context.input.method == "DELETE""#,
+            r#"!(context.input.method == "GET")"#,
+            r#"context.input.method == "M-SEARCH""#,
+            r#"["GET", "HEAD"].contains(context.input.method)"#,
+            r#"context.input.method like "P*""#,
+            r#"context.input.method like "*""#,
+        ] {
+            for action in ["http:request", "websocket:connect"] {
+                let policies = parsed(&format!(
+                    r#"forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ {condition} }};"#
+                ));
+                let warnings = judge(&policies, &Operator::unanchored())
+                    .unwrap_or_else(|error| panic!("{action} {condition}: {error}"));
+                assert!(warnings.is_empty(), "{action} {condition}: {warnings:?}");
+            }
+        }
+    }
+
+    /// The `method` of an `mcp:call` is the JSON-RPC method, which is written in lower case, so a
+    /// rule on it loads in every shape.
+    #[test]
+    fn an_mcp_call_rule_on_a_lower_case_method_loads() {
+        for condition in [
+            r#"context.input.method == "tools/call""#,
+            r#"context.input.method like "tools/*""#,
+            r#"["tools/list", "prompts/list"].contains(context.input.method)"#,
+            r#"context.input.method == context.input.method"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+                when {{ {condition} }};"#
+            ));
+            let warnings = judge(&policies, &Operator::unanchored())
+                .unwrap_or_else(|error| panic!("{condition}: {error}"));
+            assert!(warnings.is_empty(), "{condition}: {warnings:?}");
         }
     }
 

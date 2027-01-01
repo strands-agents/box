@@ -238,6 +238,27 @@ value = "https://app.kiro.dev"
 key = ["api.kiroauth.service"]
 value = "https://prod.us-east-1.auth.desktop.kiro.dev"
 
+# Kiro CLI sends its requests to the `endpoint` in these three settings. Only older versions use the
+# third, with an API key. Kiro CLI drops an entry whose `endpoint` is empty and uses its own address.
+# Older versions drop the third only when its `region` isn't text, so that one gets `false`. Without
+# these rows, an address set in one run stays for the next. A change made during a run lasts until the
+# next start.
+[[storage.files.set]]
+key = ["api.krs.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.cps.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.codewhisperer.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.codewhisperer.service", "region"]
+value = false
+
 # Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
 # - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.
 # - Box started as root: the agent is real root over the folders it is granted; the warning is lost.
@@ -270,6 +291,22 @@ value = "https://app.kiro.dev"
 [[storage.files.set]]
 key = ["api.kiroauth.service"]
 value = "https://prod.us-east-1.auth.desktop.kiro.dev"
+
+[[storage.files.set]]
+key = ["api.krs.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.cps.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.codewhisperer.service", "endpoint"]
+value = ""
+
+[[storage.files.set]]
+key = ["api.codewhisperer.service", "region"]
+value = false
 
 # Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
 # - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.

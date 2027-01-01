@@ -213,8 +213,6 @@ pub(crate) struct ProcessTables {
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
     pub(crate) declares_stdio_mcp: bool,
-    /// Each table that names an `aws://` secret, whose AWS profile can name a `credential_process`.
-    pub(crate) aws_tables: Vec<String>,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
 }
@@ -226,7 +224,6 @@ impl ProcessTables {
         contained_mcp: &'a BTreeMap<String, ContainedMcp>,
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
-        aws_tables: Vec<String>,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
     ) -> Self {
         let agent = agent
@@ -250,7 +247,6 @@ impl ProcessTables {
                 .collect(),
             policy,
             declares_stdio_mcp,
-            aws_tables,
             source_paths: secret_source::protected_paths(secret_source),
         }
     }
@@ -269,8 +265,6 @@ pub(crate) fn read_secret_sources(
         &contained,
         file.policy_path(path),
         !contained.is_empty(),
-        // schema discovery refuses an `aws://` secret
-        Vec::new(),
         &file.secret_source,
     );
     Ok((file.secret_source, tables))
@@ -344,9 +338,7 @@ fn names_host_loopback(host: &str) -> bool {
 pub(crate) struct AuthoritySource {
     path: PathBuf,
     opened: Arc<std::fs::File>,
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
@@ -382,17 +374,14 @@ impl AuthoritySource {
                 ),
             });
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if metadata.nlink() != 1 {
-                return Err(ConfigError::Contract {
-                    reason: format!(
-                        "{kind} source {} has more than one filesystem name",
-                        canonical.display()
-                    ),
-                });
-            }
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(ConfigError::Contract {
+                reason: format!(
+                    "{kind} source {} has more than one filesystem name",
+                    canonical.display()
+                ),
+            });
         }
         let mut text = String::new();
         file.read_to_string(&mut text)
@@ -404,12 +393,10 @@ impl AuthoritySource {
         let source = Self {
             path: canonical,
             opened: Arc::new(file),
-            #[cfg(unix)]
             device: {
                 use std::os::unix::fs::MetadataExt as _;
                 metadata.dev()
             },
-            #[cfg(unix)]
             inode: {
                 use std::os::unix::fs::MetadataExt as _;
                 metadata.ino()
@@ -428,21 +415,13 @@ impl AuthoritySource {
     }
 
     pub(crate) fn matches(&self, candidate: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            std::fs::metadata(candidate)
-                .map(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
-                .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            self.path == candidate
-        }
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(candidate)
+            .map(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+            .unwrap_or(false)
     }
 
     pub(crate) fn verify(&self, kind: &'static str) -> Result<(), ConfigError> {
-        #[cfg(unix)]
         let has_one_name = {
             use std::os::unix::fs::MetadataExt as _;
             self.opened
@@ -450,8 +429,6 @@ impl AuthoritySource {
                 .map(|metadata| metadata.nlink() == 1)
                 .unwrap_or(false)
         };
-        #[cfg(not(unix))]
-        let has_one_name = true;
         if has_one_name && self.matches(&self.path) {
             return Ok(());
         }
@@ -481,17 +458,29 @@ impl RunContract {
 
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
     pub(crate) fn read(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
+        Self::read_placed(path, invocation, |box_dir| {
+            crate::record::layout::create_box_directory_if_absent(box_dir)?;
+            Ok(box_dir.to_path_buf())
+        })
+    }
+
+    /// As [`read`](Self::read), with the box in the directory that `place` gives for the declared
+    /// `box_dir`.
+    pub(crate) fn read_placed(
+        path: &Path,
+        invocation: &Path,
+        place: impl FnOnce(&Path) -> Result<PathBuf, BoxError>,
+    ) -> Result<Self, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
         let file = ConfigFile::parse(&text, source.path())?;
         let grammars = grammar::tool_grammars(&file.tool)?;
-        let box_directory = file.box_dir.clone();
-        if !box_directory.is_absolute() {
+        if !file.box_dir.is_absolute() {
             return Err(ConfigError::Contract {
-                reason: format!("`box_dir` must be absolute: {}", box_directory.display()),
+                reason: format!("`box_dir` must be absolute: {}", file.box_dir.display()),
             }
             .into());
         }
-        crate::record::layout::create_box_directory_if_absent(&box_directory)?;
+        let box_directory = place(&file.box_dir)?;
         let workspace = file
             .agent
             .as_ref()
@@ -599,6 +588,20 @@ impl RunContract {
             }
         }
         Ok(())
+    }
+
+    /// The request behind `policy generate-schema`, whose policy can be absent or unfinished,
+    /// because the schema helps to write it.
+    pub(crate) fn into_schema_request(
+        mut self,
+        root: &crate::record::layout::BoxRoot,
+    ) -> Result<ConfigureRequest, BoxError> {
+        let policy = self.file.policy_path(self.source.path());
+        self.file.policy = None;
+        let mut request = self.into_request(root)?;
+        // so no server can write the policy's place
+        request.record.policy = policy;
+        Ok(request)
     }
 
     pub(crate) fn into_request(
@@ -1538,29 +1541,33 @@ impl Record {
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
-            self.aws_tables(),
             &self.secret_source,
         )
     }
 
-    /// Each table of this record where a route, a backend, or a telemetry target names an `aws://`
-    /// secret.
-    fn aws_tables(&self) -> Vec<String> {
-        let aws = |reference: &String| {
-            secret_source::routed_scheme(reference.trim()).is_ok_and(|scheme| scheme == AWS_SCHEME)
-        };
+    /// Each `aws://` reference of a route, a backend, or a telemetry target of this record, with its
+    /// table.
+    pub(crate) fn aws_references(&self) -> Vec<(String, String)> {
         let routes = [("egress", &self.egress), ("mcp", &self.remote_mcp)];
-        let routes = routes
-            .into_iter()
-            .flat_map(|(table, entries)| entries.iter().map(move |(name, it)| (table, name, it)))
-            .filter(|(_, _, entry)| entry.secrets().any(|secret| aws(&secret.reference)))
-            .map(|(table, name, _)| format!("[{table}.{name}]"));
-        let targets = self
-            .telemetry
-            .iter()
-            .filter(|(_, target)| target.secret.as_ref().is_some_and(|it| aws(&it.reference)))
-            .map(|(name, _)| format!("[telemetry.{name}]"));
-        routes.chain(targets).collect()
+        let routes = routes.into_iter().flat_map(|(kind, entries)| {
+            entries.iter().flat_map(move |(name, entry)| {
+                let table = format!("[{kind}.{name}]");
+                entry
+                    .secrets()
+                    .map(move |it| (table.clone(), &it.reference))
+            })
+        });
+        let targets = self.telemetry.iter().filter_map(|(name, target)| {
+            let secret = target.secret.as_ref()?;
+            Some((format!("[telemetry.{name}]"), &secret.reference))
+        });
+        routes
+            .chain(targets)
+            .map(|(table, reference)| (table, reference.trim().to_string()))
+            .filter(|(_, reference)| {
+                secret_source::routed_scheme(reference).is_ok_and(|scheme| scheme == AWS_SCHEME)
+            })
+            .collect()
     }
 
     /// Whether this record declares a stdio MCP server.
@@ -3548,13 +3555,10 @@ native-filesystem-policy = false
             ["exec", "--json"]
         );
         assert!(trailing_arguments(&[]).unwrap().is_empty());
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt as _;
-            let error = trailing_arguments(&[OsString::from_vec(vec![0xff, 0xfe])])
-                .expect_err("a non-UTF-8 argument is refused");
-            assert!(matches!(error, ConfigError::NotUtf8 { .. }));
-        }
+        use std::os::unix::ffi::OsStringExt as _;
+        let error = trailing_arguments(&[OsString::from_vec(vec![0xff, 0xfe])])
+            .expect_err("a non-UTF-8 argument is refused");
+        assert!(matches!(error, ConfigError::NotUtf8 { .. }));
     }
 
     /// Unknown keys remain errors when experimental enforcement is available.
@@ -3772,7 +3776,6 @@ native-filesystem-policy = false
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_authority_source_refuses_more_than_one_filesystem_name() {
         let directory = tempfile::tempdir().expect("authority directory");
@@ -3792,7 +3795,6 @@ native-filesystem-policy = false
         assert_eq!(std::fs::read_to_string(hard_link).unwrap(), "first");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_authority_source_refuses_a_hard_link_added_after_load() {
         let directory = tempfile::tempdir().expect("authority directory");
@@ -4764,12 +4766,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -4849,12 +4848,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -4915,12 +4911,9 @@ env = {}
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
             std::fs::create_dir(&agent_home).expect("agent home");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             let config_path = directory.path().join("box.toml");
             std::fs::write(
@@ -5041,12 +5034,9 @@ env = {}
             let box_directory = directory.path().join("box");
             std::fs::create_dir(&workspace).expect("workspace");
             std::fs::create_dir(&box_directory).expect("box directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
-                    .expect("private box directory");
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&box_directory, std::fs::Permissions::from_mode(0o700))
+                .expect("private box directory");
             let policy_path = directory.path().join("policy.dw");
             std::fs::write(
                 &policy_path,
@@ -5196,7 +5186,10 @@ env = {}
              auth.ref = \"aws://\"\nauth.aws.service = \"sts\"\nauth.aws.region = \"us-east-1\"\n";
         const TARGET: &str = "[telemetry.t]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
              log_group = \"g\"\nlog_stream = \"s\"\n";
-        let signs = |body: &str| pinned_record(body).process_tables().aws_tables;
+        let signs = |body: &str| -> Vec<String> {
+            let references = pinned_record(body).aws_references().into_iter();
+            references.map(|(table, _)| table).collect()
+        };
         for (body, table) in [
             (format!("{ROUTE}secret.ref = \"aws://\"\n"), "[egress.r]"),
             (format!("{ROUTE}[[egress{BACKEND}"), "[egress.r]"),

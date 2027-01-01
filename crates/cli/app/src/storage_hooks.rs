@@ -51,21 +51,23 @@ pub(crate) struct Imported {
     pub(crate) disable_all: bool,
     /// Whether the host file could not be read, so the copy keeps its `disable-key` value.
     pub(crate) host_unread: bool,
+    /// The text of the host file that `hooks` comes from.
+    pub(crate) text: Option<String>,
 }
 
 /// Read `row`'s host file and keep each hook that runs one shell script.
 pub(crate) fn import(row: &HookImport, refusals: &Refusals, home: &Path) -> Imported {
     let mut imported = Imported::default();
     let shown = tilde(home, &row.source);
-    let settings = match row
+    let HostFile { text, settings } = match row
         .refused
         .clone()
         .map_or(Ok(()), Err)
         .and_then(|()| refusals.check(&row.source))
-        .and_then(|()| passes_no_writable_place(&row.source, "hooks file", refusals, home))
+        .and_then(|()| passes_no_writable_place(&row.source, "hooks file", refusals))
         .and_then(|()| read_json(&row.source, refusals))
     {
-        Ok(Some(settings)) => settings,
+        Ok(Some(read)) => read,
         Ok(None) => return imported,
         Err(reason) => {
             imported.host_unread = true;
@@ -112,6 +114,7 @@ pub(crate) fn import(row: &HookImport, refusals: &Refusals, home: &Path) -> Impo
         inspected: 0,
         refused: Bounded::default(),
     };
+    imported.text = Some(text);
     imported.hooks = walk.keep(hooks, steps, &Label::default());
     imported.scripts = walk.scripts;
     imported.refused = walk.refused.items;
@@ -635,7 +638,7 @@ fn script_path(written: &str, home: &Path, refusals: &Refusals) -> Result<PathBu
     {
         return Err("the script's path holds `.` or `..`".to_string());
     }
-    passes_no_writable_place(&path, "script", refusals, home)?;
+    passes_no_writable_place(&path, "script", refusals)?;
     let script =
         canonical(&path).ok_or_else(|| format!("{} does not exist", tilde(home, &path)))?;
     let shown = tilde(home, &script);
@@ -647,10 +650,9 @@ fn script_path(written: &str, home: &Path, refusals: &Refusals) -> Result<PathBu
             "{shown} holds a character that is not a letter, a digit, or one of `/._-+@,`"
         ));
     }
-    if let Some(reason) = refusals.reach(&script) {
-        return Err(format!(
-            "{reason}; box imports no script that a box can change"
-        ));
+    // the path as written, because the real path has no link in it
+    if let Some(reason) = refusals.reach(&path) {
+        return Err(format!("{reason}; box imports no script from there"));
     }
     if let Some(reason) = refusals.protects(&script) {
         return Err(format!("{reason}; box imports no script from there"));
@@ -702,112 +704,30 @@ fn script_path(written: &str, home: &Path, refusals: &Refusals) -> Result<PathBu
     Ok(script)
 }
 
-/// The most links one script path may pass through.
-const MAX_LINKS: usize = 40;
-
-/// Refuse `path` when reaching it passes through, or follows a link that lies in, a place that a
-/// box can write, so a box cannot change which file the path names.
+/// Refuse `path` when a step on the way to it lies in a refused root, because what can write there
+/// decides which file the path names.
 fn passes_no_writable_place(
     path: &Path,
     what_file: &str,
     refusals: &Refusals,
-    home: &Path,
 ) -> Result<(), String> {
-    let roots: Vec<(PathBuf, &str)> = refusals
-        .roots
-        .iter()
-        .flat_map(|(root, what)| {
-            let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            [(root.clone(), what.as_str()), (real, what.as_str())]
-        })
-        .collect();
-    let identity = |path: &Path| {
-        use std::os::unix::fs::MetadataExt as _;
-        std::fs::metadata(path)
-            .ok()
-            .map(|metadata| (metadata.dev(), metadata.ino()))
-    };
-    let root_identities: Vec<((u64, u64), PathBuf, &str)> = refusals
-        .roots
-        .iter()
-        .filter_map(|(root, what)| identity(root).map(|id| (id, root.clone(), what.as_str())))
-        .collect();
-    let mut pending: std::collections::VecDeque<std::ffi::OsString> =
-        std::collections::VecDeque::new();
-    let mut current = PathBuf::from("/");
-    let mut links = 0;
-    let push_front = |pending: &mut std::collections::VecDeque<std::ffi::OsString>,
-                      current: &mut PathBuf,
-                      target: &Path| {
-        let mut parts = Vec::new();
-        for component in target.components() {
-            match component {
-                Component::RootDir => {
-                    *current = PathBuf::from("/");
-                    parts.clear();
-                }
-                Component::Normal(name) => parts.push(name.to_os_string()),
-                Component::ParentDir => parts.push("..".into()),
-                Component::CurDir | Component::Prefix(_) => {}
-            }
-        }
-        for part in parts.into_iter().rev() {
-            pending.push_front(part);
-        }
-    };
-    push_front(&mut pending, &mut current, path);
-    while let Some(part) = pending.pop_front() {
-        if part == ".." {
-            current.pop();
-            continue;
-        }
-        let next = current.join(&part);
-        if let Some((root, what)) = roots
-            .iter()
-            .find(|(root, _)| next == *root || next.starts_with(root))
-        {
-            return Err(format!(
-                "the path to the {what_file} passes through {}, which is {what}, {}; box reads no \
-                 {what_file} that a box can change",
-                tilde(home, &next),
-                tilde(home, root)
-            ));
-        }
-        match std::fs::symlink_metadata(&next) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                links += 1;
-                if links > MAX_LINKS {
-                    return Err(format!(
-                        "the path to the {what_file} follows too many links"
-                    ));
-                }
-                let target = std::fs::read_link(&next).map_err(|error| error.to_string())?;
-                push_front(&mut pending, &mut current, &target);
-            }
-            Ok(_) => {
-                // A root reached under another spelling, such as another letter case, is the same
-                // folder.
-                if let Some((_, root, what)) = identity(&next)
-                    .and_then(|id| root_identities.iter().find(|(root_id, ..)| *root_id == id))
-                {
-                    return Err(format!(
-                        "the path to the {what_file} passes through {}, which is {what}, {}; box \
-                         reads no {what_file} that a box can change",
-                        tilde(home, &next),
-                        tilde(home, root)
-                    ));
-                }
-                current = next;
-            }
-            Err(_) => current = next,
-        }
-    }
-    Ok(())
+    refusals.check_steps(
+        path,
+        &format!("the path to the {what_file}"),
+        &format!("box reads no {what_file} that a box can change"),
+    )
+}
+
+/// A host file as [`read_json`] read it.
+#[derive(Debug)]
+struct HostFile {
+    text: String,
+    settings: Map<String, Value>,
 }
 
 /// The JSON object in `path`, or `None` when the file is absent, refused when the file box opened
 /// lies in a refused root.
-fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<Map<String, Value>>, String> {
+fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<HostFile>, String> {
     let Some((file, _, real)) = admit(path)? else {
         return Ok(None);
     };
@@ -818,7 +738,7 @@ fn read_json(path: &Path, refusals: &Refusals) -> Result<Option<Map<String, Valu
     file.take(MAX_SETTINGS_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
-    parse_object(&text).map(Some)
+    parse_object(&text).map(|settings| Some(HostFile { text, settings }))
 }
 
 /// [`admit`] for a path that must still be its own real path, which is the path box checked.
@@ -987,11 +907,8 @@ mod tests {
         assert!(refused.contains("the workspace"), "{refused}");
         let host = fixture.home.join(".agent/host.json");
         std::fs::write(&host, r#"{"hooks": {}}"#).expect("settings");
-        assert!(
-            read_json(&host, &fixture.refusals())
-                .expect("read")
-                .is_some()
-        );
+        let read = read_json(&host, &fixture.refusals()).expect("read");
+        assert_eq!(read.expect("settings").text, r#"{"hooks": {}}"#);
     }
 
     /// A target whose folder does not exist yet is created without following a link.
@@ -1074,6 +991,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                cloned: None,
             }
         }
 
@@ -1426,6 +1344,31 @@ mod tests {
         }
     }
 
+    /// A script that a link beside a profile file leads to is refused, as the hooks file names only the
+    /// link.
+    #[test]
+    fn a_script_behind_a_link_that_came_with_the_profile_is_refused() {
+        let fixture = Fixture::new();
+        fixture.script("plain.sh", "#!/bin/bash\nexit 0\n");
+        let clone = fixture.home.join("src/clone");
+        std::fs::create_dir_all(&clone).expect("a clone");
+        std::fs::write(clone.join("own.sh"), "exit 0\n").expect("a script");
+        symlink(
+            fixture.home.join(".agent/hooks/plain.sh"),
+            clone.join("linked.sh"),
+        )
+        .expect("a link");
+        let refusals = Refusals {
+            cloned: Some(fixture.home.join("src")),
+            ..fixture.refusals()
+        };
+        for (written, imports) in [("~/src/clone/own.sh", 1), ("~/src/clone/linked.sh", 0)] {
+            fixture.host(one_hook("Stop", "", command(written)));
+            let imported = super::import(&fixture.row(true), &refusals, &fixture.home);
+            assert_eq!(imported.scripts.len(), imports, "{:?}", imported.refused);
+        }
+    }
+
     /// A script whose real path holds a space, a quote, or another character that a shell does not
     /// read as itself, or that has another hard link, is refused, so no path changes the command
     /// that holds it.
@@ -1720,6 +1663,95 @@ mod tests {
         assert_eq!(imported.scripts, vec![secret.join("id")]);
     }
 
+    /// The way to box's own packs passes the box home, for a script and for a hooks file, when the
+    /// path ends outside it. Any other way through the box home, and a path that ends in it, is
+    /// refused.
+    #[test]
+    fn a_hook_passes_the_box_home_only_on_the_way_to_boxs_own_packs_and_ends_outside_it() {
+        let fixture = Fixture::new();
+        let box_home = fixture.home.join(".strands/box");
+        let release = box_home.join("packages/v1");
+        let packs = release.join("resources/packs");
+        std::fs::create_dir_all(&packs).expect("the packs");
+        symlink(&release, box_home.join("packages/current")).expect("the current release");
+        let script = fixture.script("own.sh", "echo ok\n");
+        let hook = one_hook("Stop", "", command(script.to_str().expect("UTF-8"))).to_string();
+        let settings = fixture.home.join("hooks.json");
+        std::fs::write(&settings, &hook).expect("a hooks file");
+        std::fs::write(packs.join("inside.sh"), "echo ok\n").expect("a script in the packs");
+        std::fs::write(packs.join("inside.json"), &hook).expect("a hooks file in the packs");
+        let other = box_home.join("other");
+        std::fs::create_dir_all(&other).expect("a folder that does not lead to the packs");
+        let above = box_home.join("packages");
+        for folder in [&packs, &other, &above] {
+            symlink(&script, folder.join("out.sh")).expect("a link out of the box home");
+            symlink(&settings, folder.join("out.json")).expect("a link out of the box home");
+        }
+
+        let current = box_home.join("packages/current");
+        let on_the_way = current.join("../../../..");
+        let through_packs = current.join("resources/packs");
+        let passes = "passes through the box home, ~/.strands/box; box reads no";
+        let ends = "lies in the box home, ~/.strands/box; box";
+        let linked_script = fixture.home.join(".agent/hooks/linked.sh");
+        let linked_settings = fixture.home.join("linked.json");
+        for shipped in [packs.clone(), through_packs.clone()] {
+            let refusals = Refusals {
+                shipped: Some(shipped),
+                ..fixture.refusals()
+            };
+            for (to_script, to_settings, refused) in [
+                (
+                    on_the_way.join(".agent/hooks/own.sh"),
+                    on_the_way.join("hooks.json"),
+                    None,
+                ),
+                (
+                    through_packs.join("out.sh"),
+                    through_packs.join("out.json"),
+                    None,
+                ),
+                (other.join("out.sh"), other.join("out.json"), Some(passes)),
+                (above.join("out.sh"), above.join("out.json"), Some(passes)),
+                (
+                    through_packs.join("inside.sh"),
+                    through_packs.join("inside.json"),
+                    Some(ends),
+                ),
+            ] {
+                for (link, target) in [
+                    (&linked_script, &to_script),
+                    (&linked_settings, &to_settings),
+                ] {
+                    let _ = std::fs::remove_file(link);
+                    symlink(target, link).expect("a link");
+                }
+                let found = script_path("~/.agent/hooks/linked.sh", &fixture.home, &refusals);
+                let mut row = fixture.row(true);
+                row.source = linked_settings.clone();
+                let imported = super::import(&row, &refusals, &fixture.home);
+                match refused {
+                    None => {
+                        assert_eq!(found, Ok(script.clone()), "{to_script:?}");
+                        assert_eq!(imported.scripts, vec![script.clone()], "{imported:?}");
+                        assert!(!imported.host_unread && imported.notes.is_empty());
+                    }
+                    Some(reason) => {
+                        let why = found.expect_err("a refused script");
+                        assert!(why.contains(reason), "{why}");
+                        assert!(imported.host_unread && imported.scripts.is_empty());
+                        assert!(imported.notes[0].contains(reason), "{imported:?}");
+                    }
+                }
+            }
+            let mut row = fixture.row(true);
+            row.source = through_packs.join("inside.json");
+            let imported = super::import(&row, &refusals, &fixture.home);
+            assert!(imported.host_unread && imported.scripts.is_empty());
+            assert!(imported.notes[0].contains(ends), "{imported:?}");
+        }
+    }
+
     /// The walk follows relative links from the link's own folder, takes `..` in a link target,
     /// meets a refused root entered by its real spelling, and stops at a link loop.
     #[test]
@@ -1733,7 +1765,7 @@ mod tests {
         let refusals = fixture.refusals();
         for written in [hooks.join("rel/x.sh"), hooks.join("up/x.sh")] {
             assert!(
-                passes_no_writable_place(&written, "script", &refusals, &fixture.home).is_ok(),
+                passes_no_writable_place(&written, "script", &refusals).is_ok(),
                 "{}",
                 written.display()
             );
@@ -1749,33 +1781,19 @@ mod tests {
             .roots
             .push((named.clone(), "a linked workspace".into()));
         assert!(
-            passes_no_writable_place(
-                &real_workspace.join("x.sh"),
-                "script",
-                &through,
-                &fixture.home
-            )
-            .is_err()
+            passes_no_writable_place(&real_workspace.join("x.sh"), "script", &through).is_err()
         );
 
         // A relative link inside the workspace is resolved from the link's folder.
         std::fs::create_dir_all(fixture.workspace.join("sub")).expect("a folder");
         symlink("../sub", hooks.join("away")).expect("a link");
         symlink(fixture.workspace.join("sub"), hooks.join("into")).expect("a link");
-        assert!(
-            passes_no_writable_place(&hooks.join("into/x.sh"), "script", &refusals, &fixture.home)
-                .is_err()
-        );
+        assert!(passes_no_writable_place(&hooks.join("into/x.sh"), "script", &refusals).is_err());
 
         symlink("loop-b", hooks.join("loop-a")).expect("a link");
         symlink("loop-a", hooks.join("loop-b")).expect("a link");
-        let looped = passes_no_writable_place(
-            &hooks.join("loop-a/x.sh"),
-            "script",
-            &refusals,
-            &fixture.home,
-        )
-        .expect_err("a loop stops");
+        let looped = passes_no_writable_place(&hooks.join("loop-a/x.sh"), "script", &refusals)
+            .expect_err("a loop stops");
         assert!(looped.contains("too many links"), "{looped}");
     }
 
@@ -1797,13 +1815,8 @@ mod tests {
             eprintln!("skipping: this volume tells letter case apart");
             return;
         }
-        let refused = passes_no_writable_place(
-            &upper.join("x.sh"),
-            "script",
-            &fixture.refusals(),
-            &fixture.home,
-        )
-        .expect_err("the same folder under another case is refused");
+        let refused = passes_no_writable_place(&upper.join("x.sh"), "script", &fixture.refusals())
+            .expect_err("the same folder under another case is refused");
         assert!(refused.contains("the workspace"), "{refused}");
     }
 

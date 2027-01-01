@@ -1200,28 +1200,101 @@ fn a_script_whose_interpreter_lies_under_a_write_grant_is_skipped() {
     );
 }
 
+/// **`box` runs no program whose `#!` line holds a path that a box can write**, as the line writes the
+/// path, through a link on the way, or as the real file, for a tool's own script and for a helper. Each
+/// full path counts, however a word holds it. Any other line of a helper keeps the tool.
 #[test]
-fn a_script_whose_env_lies_under_a_write_grant_is_skipped() {
+fn a_tool_whose_script_or_helper_runs_through_a_place_a_box_writes_is_skipped() {
     let host = FakeHost::new();
     let trees = Trees::new();
-    binary(&trees.path("rt/rt"));
-    binary(&trees.path("writable/env"));
-    script_with(
-        &trees.path("clean/app"),
-        &format!("#!{} rt\n", text(&trees.path("writable/env"))),
-    );
+    let rt = trees.path("rt/rt");
+    let writable = trees.path("writable");
+    binary(&rt);
     pack(&host, "rt", "[tool.rt]\nprogram = \"rt\"");
     pack(
         &host,
         "app",
         &format!(
-            "extend = [\"rt\"]\n[tool.app]\nprogram = \"app\"\n[agent.filesystem]\nwrite_file = [{:?}]",
-            text(&trees.path("writable/env"))
+            "extend = [\"rt\"]\n[tool.app]\nprogram = \"app\"\nhelpers = [\"helper\"]\n\
+             [agent.filesystem]\nwrite = [{:?}]",
+            text(&writable)
         ),
     );
-    let generated = app_trial(&host, &[&trees.path("rt"), &trees.path("clean")]);
-    let skipped = skipped_names(&generated);
-    assert_eq!(skipped, vec!["app (app)"], "the env a box can write");
+    let skipped = |script: &str, line: &str| {
+        for name in ["app", "helper"] {
+            binary(&trees.path("bin").join(name));
+        }
+        script_with(&trees.path("bin").join(script), &format!("#!{line}\n"));
+        let generated = app_trial(&host, &[&trees.path("rt"), &trees.path("bin")]);
+        let mut skipped = generated.skipped().iter();
+        let app = skipped.find(|(name, _)| name == "app (app)");
+        app.map_or("kept".to_string(), |(_, why)| why.clone())
+    };
+    for (index, (place, folder)) in [
+        ("lies in the workspace", host.project()),
+        ("lies under the write grant", writable.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = text(&folder);
+        let linked = trees.path(&format!("linked/{index}"));
+        let nested = trees.path(&format!("nested/{index}"));
+        binary(&folder.join("own"));
+        link(&text(&rt), &folder.join("rt"));
+        link("/usr/bin/env", &folder.join("env"));
+        link(&text(&folder.join("rt")), &linked);
+        script_with(&nested, &format!("#!{at}/rt\n"));
+        for (scripts, line) in [
+            (&["app", "helper"][..], format!("{at}/rt")),
+            (&["app", "helper"], format!("{at}/env rt")),
+            (&["helper"], format!("/usr/bin/env -S{at}/own rt")),
+            (
+                &["app", "helper"],
+                format!("/usr/bin/env PATH=/usr/bin:{at} rt"),
+            ),
+            (
+                &["app", "helper"],
+                format!("/usr/bin/env -S A='{}' rt", text(&linked)),
+            ),
+            (&["app", "helper"], format!("{} {at}/own", text(&rt))),
+            (&["helper"], format!("/usr/bin/env -S '{}'", text(&linked))),
+            (&["helper"], format!("/usr/bin/env -P {at} rt")),
+            (&["helper"], format!("/bin/sh {at}/own")),
+            (&["helper"], format!("/bin/sh {:256}{at}/own", "")),
+            (&["app", "helper"], text(&linked)),
+            (&["helper"], text(&nested)),
+            (&["helper"], format!("{at}/own")),
+            (&["helper"], format!("/usr/bin/env {at}/own")),
+        ] {
+            for script in scripts {
+                let why = skipped(script, &line);
+                assert!(why.contains(place), "{script} {line}: {why}");
+            }
+        }
+    }
+    let data = trees.path("data");
+    std::fs::write(&data, format!("#!{}/own\n", text(&writable))).expect("a data file");
+    for script in ["app", "helper"] {
+        for line in ["rt", "/usr/bin/env bin/rt"] {
+            let why = skipped(script, line);
+            assert!(
+                why.contains("lies in the workspace"),
+                "{script} {line}: {why}"
+            );
+        }
+    }
+    for line in [
+        &text(&rt),
+        "/bin/sh",
+        "/usr/bin/env other",
+        "/usr/bin/env -S",
+        "/usr/bin/env -S PATH=/absent:/usr/bin -u A other --at=/absent/own",
+        "/absent/rt",
+        &format!("/bin/sh {}", text(&data)),
+    ] {
+        assert_eq!(skipped("helper", line), "kept", "{line}");
+    }
 }
 
 #[test]
@@ -1409,6 +1482,45 @@ fn a_root_step_that_is_not_parent_is_refused() {
         error
             .to_string()
             .contains("`up` is not a step of `root`; use `parent`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_folder_of_a_tool_whose_own_table_does_not_resolve_is_a_step_that_says_why() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    binary(&trees.path("bin/dev"));
+    binary(&trees.path("bin/user"));
+    pack(
+        &host,
+        "dev",
+        "[tool.dev]\nprogram = \"dev\"\n\
+         env.CC = { value = \"${{ macos.toolchain }}\", when = \"macos\" }",
+    );
+    pack(
+        &host,
+        "user",
+        "[tool.user]\nprogram = \"user\"\nenv.DEV = \"${{ tool.dev.root }}\"",
+    );
+    let error = trial(&host, &[&trees.path("bin")])
+        .os("macos")
+        .command_output(
+            &["/usr/bin/xcode-select", "-p"],
+            &text(&trees.folder("Developer")),
+        )
+        .with("dev")
+        .with("user")
+        .tools(Vec::<String>::new())
+        .generate()
+        .expect_err("a folder of a tool that box skips")
+        .to_string();
+    assert!(
+        error.contains("`tool.dev.root` names the folder of dev (dev), and box skips that tool: "),
+        "{error}"
+    );
+    assert!(
+        error.contains("`macos.toolchain`: the developer folder "),
         "{error}"
     );
 }
@@ -1667,10 +1779,17 @@ fn launcher_packs_import_as_tools_only_when_selected() {
             .expect("ordinary tool pack");
         let declared = tool(&generated, launcher);
         let reads = strings(&declared["filesystem"]["read"]);
-        if launcher != "uvx" {
+        // npx and pnpx are scripts that load their package from the folder above bin. uvx and
+        // bunx are one program file each, so they read only the folder that holds it.
+        if matches!(launcher, "npx" | "pnpx") {
             assert!(
                 reads.contains(&text(&trees.path("launchers"))),
                 "{launcher} can read its installation outside bin: {reads:?}"
+            );
+        } else {
+            assert!(
+                !reads.contains(&text(&trees.path("launchers"))),
+                "{launcher} reads no folder above bin: {reads:?}"
             );
         }
         let env = declared["env"].to_string();
@@ -1712,7 +1831,7 @@ fn mcp_launcher_path_keeps_the_selected_runtime_before_the_launcher_directory() 
     script_with(&launchers.join("npx"), "#!/usr/bin/env node\n");
     write(
         &host.home().join(".claude.json"),
-        r#"{"mcpServers":{"memory":{"command":"npx"}}}"#,
+        r#"{"mcpServers":{"memory":{"command":"npx","args":["memory"]}}}"#,
     );
     let generated = trial(&host, &[&runtime, &launchers])
         .option("claude.import-mcp", "true")

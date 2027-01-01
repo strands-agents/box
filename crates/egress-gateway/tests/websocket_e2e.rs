@@ -132,7 +132,9 @@ fn echo(frames: Arc<Mutex<Vec<Frame>>>) -> impl Fn(&mut UpstreamTls, &SeenReques
 enum Route {
     Direct,
     Backend,
+    BackendCookie,
     Mcp,
+    Cookie,
 }
 
 struct Session {
@@ -167,14 +169,18 @@ impl Session {
         handler: impl Fn(&mut UpstreamTls, &SeenRequest) + Send + Sync + 'static,
     ) -> Self {
         let backend = match route {
-            Route::Backend => Some(BACKEND),
-            Route::Direct | Route::Mcp => None,
+            Route::Backend | Route::BackendCookie => Some(BACKEND),
+            Route::Direct | Route::Mcp | Route::Cookie => None,
         };
         let upstream = TlsUpstream::start_custom(backend.unwrap_or(HOST), handler);
         let port = upstream.port();
         let (controls, phantom) = match (credential, backend) {
             (false, _) => (CapabilitySet::default(), None),
+            (true, None) if matches!(route, Route::Cookie) => controls(port, cookie_route),
             (true, None) => controls(port, RouteSpec::opaque),
+            (true, Some(_)) if matches!(route, Route::BackendCookie) => {
+                backend_cookie_controls(port)
+            }
             (true, Some(_)) => controls(port, RouteSpec::box_owned),
         };
         let backends = backend.map(|host| {
@@ -195,7 +201,7 @@ impl Session {
             backends: backends.into_iter().collect(),
             mcp_servers: match route {
                 Route::Mcp => vec![(HOST.to_string(), "realtime-mcp".to_string())],
-                Route::Direct | Route::Backend => Vec::new(),
+                Route::Direct | Route::Backend | Route::BackendCookie | Route::Cookie => Vec::new(),
             },
             response_limits: ResponseLimits {
                 max_body_bytes: limit,
@@ -228,10 +234,15 @@ impl Session {
     }
 
     fn handshake(&mut self, extra: &str) -> String {
+        self.handshake_as("GET", extra)
+    }
+
+    /// Send a handshake whose method is written as `method`, and return the head of the reply.
+    fn handshake_as(&mut self, method: &str, extra: &str) -> String {
         let port = self.upstream.port();
         self.client.send_raw(
             format!(
-                "GET /v1/realtime HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\n\
+                "{method} /v1/realtime HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {KEY}\r\n\
                  {extra}\r\n"
             )
@@ -311,6 +322,47 @@ fn one_decision_admits_the_websocket_and_its_frames_pass_as_they_are() {
     assert!(session.denials().is_empty());
 }
 
+/// A handshake whose method is written in lower or mixed case is read as `GET`, like any other
+/// request: it gets the one WebSocket decision, and the server receives `GET`.
+#[test]
+fn a_handshake_method_in_any_letter_case_is_read_as_get() {
+    for written in ["get", "Get"] {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::start(false, LIMIT, echo(Arc::clone(&frames)));
+        let head = session.handshake_as(written, "");
+        assert!(head.starts_with("HTTP/1.1 101"), "{written}: {head}");
+        let seen = session.upstream.last_request().raw;
+        assert!(
+            seen.starts_with("GET /v1/realtime HTTP/1.1\r\n"),
+            "{written}: {seen}"
+        );
+
+        let sent: Frame = (true, 1, b"hello".to_vec());
+        session.send(sent.0, sent.1, &sent.2);
+        assert_eq!(read_frame(&mut session.client), Some(sent), "{written}");
+        session.send(true, 8, &close(1000));
+        assert!(ended(&frames), "{written}");
+        assert_eq!(session.decided()[0], "http websocket=true", "{written}");
+        assert!(session.denials().is_empty(), "{written}");
+    }
+}
+
+/// Another method stays a malformed handshake however it is written.
+#[test]
+fn a_handshake_with_another_method_is_refused_however_it_is_written() {
+    for written in ["POST", "post"] {
+        let mut session = Session::start(false, LIMIT, echo(Arc::default()));
+        let head = session.handshake_as(written, "Content-Length: 0\r\n");
+        assert!(head.starts_with("HTTP/1.1 400"), "{written}: {head}");
+        assert_eq!(
+            session.denials(),
+            ["websocket: handshake method is not GET"],
+            "{written}"
+        );
+        assert_eq!(session.upstream.request_count(), 0, "{written}");
+    }
+}
+
 #[test]
 fn the_credential_is_removed_from_the_101_and_server_frames_pass_as_they_are() {
     let mut session = Session::start(true, 50, echo(Arc::default()));
@@ -332,6 +384,69 @@ fn the_credential_is_removed_from_the_101_and_server_frames_pass_as_they_are() {
         Some((true, 2, vec![7; 300]))
     );
     assert!(session.denials().is_empty());
+}
+
+#[test]
+fn a_new_set_cookie_on_the_101_reaches_the_workload() {
+    let mut session = Session::start(true, 50, |tls, _| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    });
+    let head = session.handshake_with_credential();
+    // An `Authorization` route does not take over the `Cookie` header, so `Set-Cookie` on the `101`
+    // still reaches the workload.
+    assert_eq!(
+        header_value(&head, "set-cookie"),
+        Some("session=session-new-4567; Path=/")
+    );
+}
+
+#[test]
+fn a_cookie_route_removes_set_cookie_from_the_101() {
+    let handler = |tls: &mut UpstreamTls, _: &SeenRequest| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    };
+    let idle = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(true, 50, Route::Cookie, idle, handler);
+    let phantom = session.phantom.clone().unwrap();
+    let head = session.handshake(&format!("Cookie: session={phantom}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let seen = session.upstream.last_request();
+    assert_eq!(seen.header("cookie"), Some(format!("session={SECRET}")));
+    assert_eq!(header_value(&head, "set-cookie"), None);
+}
+
+#[test]
+fn a_rerouted_cookie_route_removes_set_cookie_from_the_101() {
+    let handler = |tls: &mut UpstreamTls, _: &SeenRequest| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    };
+    let idle = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(true, 50, Route::BackendCookie, idle, handler);
+    // The strip is unconditional, so the workload can send a made-up placeholder.
+    let head = session.handshake("Cookie: session=strands_box_workloadphantom; mine=1\r\n");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let seen = session.upstream.last_request();
+    assert_eq!(
+        seen.header("authorization"),
+        Some(format!("Bearer {SECRET}"))
+    );
+    assert_eq!(seen.header("cookie"), None);
+    assert_eq!(header_value(&head, "set-cookie"), None);
 }
 
 #[test]
@@ -357,10 +472,10 @@ fn a_handshake_to_an_mcp_server_host_is_refused_with_403() {
 fn a_plain_handshake_is_refused_with_403() {
     let session = Session::start(false, LIMIT, echo(Arc::default()));
     let direct = format!("{HOST}:{}", session.upstream.port());
-    for authority in [direct.as_str(), HOST] {
+    for (authority, method) in [(direct.as_str(), "GET"), (HOST, "get")] {
         let mut plain = TcpStream::connect(("127.0.0.1", session.gateway.port().unwrap())).unwrap();
         let handshake = format!(
-            "GET http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
+            "{method} http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
              Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: {KEY}\r\n\r\n"
         );
@@ -370,9 +485,15 @@ fn a_plain_handshake_is_refused_with_403() {
     }
     let records = session.records.records().into_iter();
     let denied = records.filter(|record| record.decision == AuditDecision::Deny);
+    // The record names the method in upper case, however the workload wrote it.
     assert_eq!(
-        denied.map(|record| record.path).collect::<Vec<_>>(),
-        ["/v1:realtime", "/v1:realtime"]
+        denied
+            .map(|record| (record.method, record.path))
+            .collect::<Vec<_>>(),
+        [
+            ("GET".to_string(), "/v1:realtime".to_string()),
+            ("GET".to_string(), "/v1:realtime".to_string())
+        ]
     );
     assert!(session.decided().is_empty());
     assert_eq!(session.upstream.request_count(), 0);
@@ -386,6 +507,12 @@ fn secret(port: u16) -> Locator {
     let variable = format!("WEBSOCKET_E2E_SECRET_{port}");
     unsafe { std::env::set_var(&variable, SECRET) };
     Locator::parse_uri(&format!("env://{variable}")).unwrap()
+}
+
+/// An opaque route that places the secret in the `Cookie` header, whatever `_inject` says.
+fn cookie_route(pattern: DestinationPattern, locator: Locator, _inject: InjectMode) -> RouteSpec {
+    let inject = InjectMode::header("session={}", Some("Cookie".to_string())).unwrap();
+    RouteSpec::opaque(pattern, locator, inject)
 }
 
 fn controls(
@@ -402,6 +529,20 @@ fn controls(
     let store = Arc::new(opened.into_vault());
     let controls = CapabilitySet::new(vec![CredentialCapability::new(destination(port), store)]);
     (controls, phantom)
+}
+
+/// One backend vault with the destination's placeholder in `Cookie` and the backend credential in `Authorization`.
+fn backend_cookie_controls(port: u16) -> (CapabilitySet, Option<String>) {
+    let cookie = InjectMode::header("session={}", Some("Cookie".to_string())).unwrap();
+    let bearer = InjectMode::header("Bearer {}", None).unwrap();
+    let placeholder = RouteSpec::strip_phantom(destination(port), cookie);
+    let backend = RouteSpec::box_owned(destination(port), secret(port), bearer);
+    let config = VaultConfig::new(Backend::local(), "tenant")
+        .route(placeholder)
+        .route(backend);
+    let store = Arc::new(Vault::open(config).unwrap().into_vault());
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(destination(port), store)]);
+    (controls, None)
 }
 
 #[test]

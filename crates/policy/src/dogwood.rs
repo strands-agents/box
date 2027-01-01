@@ -2229,7 +2229,8 @@ fn temporal_location_names(
     }
 }
 
-/// Refuse a temporal predicate whose `input.path` is a literal that no request path equals.
+/// Refuse a temporal predicate whose `input.path` or `input.method` is a literal that no request
+/// path or method equals.
 fn refuse_inert_request_paths(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
@@ -2245,19 +2246,26 @@ fn refuse_inert_request_paths(
             .filter(|predicate| is_request_event(&predicate.namespace, &predicate.action))
             .flat_map(|predicate| &predicate.args)
             .find_map(|argument| match &argument.value {
-                Term::String(literal) if argument.field_path() == ["input", "path"] => {
-                    Some((literal, crate::spelling::request_path_fault(literal)?))
-                }
+                Term::String(literal) if argument.field_path() == ["input", "path"] => Some((
+                    "path",
+                    literal,
+                    crate::spelling::request_path_fault(literal)?,
+                )),
+                Term::String(literal) if argument.field_path() == ["input", "method"] => Some((
+                    "method",
+                    literal,
+                    crate::spelling::request_method_fault(literal)?,
+                )),
                 _ => None,
             });
-        let Some((literal, fault)) = inert else {
+        let Some((field, literal, fault)) = inert else {
             continue;
         };
         let index = authored_index(positions, policy.index());
         let source = policy.expanded_source();
         let id = annotated_id(&source);
         let text = format!(
-            "{} (rule {}): a temporal clause compares `input.path` with {literal:?}, {fault}",
+            "{} (rule {}): a temporal clause compares `input.{field}` with {literal:?}, {fault}",
             parsed_rule_name(&source, id.as_deref()),
             index.saturating_add(1),
         );

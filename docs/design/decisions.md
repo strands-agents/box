@@ -373,11 +373,14 @@ Box keeps automatic dependency discovery and derives bounded runtime read roots.
 change a dependency branch, that branch requires existing content-read authority or trusted
 system-library allowances. The floors still apply. That restriction includes replaceable resolution
 paths and follows indirect dependencies. With a writable directory, Box also restricts multiply
-linked files because path checks cannot exclude a writable alias. Other chains outside the
-workload's write reach retain automatic derived reads. Box derives no exec permission from a
+linked files because path checks cannot exclude a writable alias. The workload's write reach is
+every process table's write grants: the agent, its tools, and its local MCP servers are one
+workload, and each can start after another has written. Other chains outside the
+workload's write reach retain automatic derived reads of shared libraries. On every chain, Box
+refuses a dependency that is not a shared library. Box derives no exec permission from a
 dependency graph because it could authorize general-purpose helpers without an operator decision.
-The cost is additional Read entries for writable programs and for hard-linked files whose other
-names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
+The cost is additional Read entries for writable programs, for a process whose libraries another
+table can write, and for hard-linked files whose other names cannot be ruled out as writable. A previously malicious artifact that is now read-only can
 remain outside this restriction. The [dependency startup
 design](containment.md#dependency-read-startup-design) states the operator experience and the limits
 of static discovery.
@@ -511,28 +514,43 @@ through a link would act on a name the operator did not state as that file.
 `a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>
-### The runtime minimum is two sets, and the agent takes only the smaller one
+### The runtime minimum is three sets, and the agent takes only the smallest
 
-Kernel reach comes from two runtime sets plus the process's own `filesystem` lists, and from nothing
-else. The `agent` set states the reach every process gets regardless of configuration. It grants
-read and write on the null device, access to local time and time-zone data, an entry-only cell for
-`/`, and metadata cells for a few system directories. On macOS, it also includes the system library
-tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks. Without it,
-a Python linked against that libffi aborts on its first C callback. The `tool` set states what a
-host toolchain reaches in addition: the entropy devices, locale and terminal data, framework and
-linker-cache trees, the certificate-authority bundle directory, and the loader's library
-directories. The active developer directory is in neither set: a tool that runs an Apple `/usr/bin`
-stub states `read` on it in its own `filesystem` lists, which
+Kernel reach comes from three runtime sets plus the process's own `filesystem` lists, and from
+nothing else. The `agent` set states the reach every process gets regardless of configuration. It
+grants read and write on the null device, access to local time and time-zone data, an entry-only
+cell for `/`, and metadata cells for a few system directories. On macOS, it also includes the system
+library tree and `/usr/lib/libffi-trampolines.dylib`, which Apple's libffi loads for callbacks.
+Without it, a Python linked against that libffi aborts on its first C callback. The `tool` set
+states what a host toolchain reaches in addition: the entropy devices, locale and terminal data,
+framework and linker-cache trees, the certificate-authority bundle directory, and the loader's
+library directories. The active developer directory is in no set: a tool that runs an Apple
+`/usr/bin` stub states `read` on it in its own `filesystem` lists, which
 `os_paths.rs::no_containment_reaches_the_developer_directory` pins.
 
-The agent takes only the first set, and every tool takes both. A harness reads its own configuration
-and talks to a model. It does not need a compiler toolchain, while an attacker could use that extra
-reach. Neither set grants an exec cell or states a denial, and the only write in either is the null
-device, which `os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
+The agent takes only the first set, and every tool takes the first two. The third goes only to a
+native-egress tool or server on Linux. A harness reads its own configuration and talks to a model.
+It does not need a compiler toolchain, while an attacker could use that extra reach. No set grants
+an exec cell or states a denial, and the only write in any of them is the null device, which
+`os_paths.rs::a_set_has_no_list_for_an_exec_grant_a_denial_or_a_write_tree` and
 `os_paths.rs::only_the_null_device_is_written` pin.
 
+On Linux, the third set states the files the C library reads to resolve a host name:
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`. Only a tool or a local MCP server with
+`contain_egress = false` takes it, and each file only when the surrounding OS has it. That process
+already shares the surrounding OS's network namespace and can reach every name server the host can,
+so the set adds the contents of three files and no network reach. The contents name the host's
+resolvers, search domains, and static host names, and the process reads them with no policy
+decision, as it reads its other direct grants. A process that uses the gateway takes none of the
+set, because the gateway resolves each name in the trusted process. The set grants no socket, and
+Box neither generates nor filters a file. macOS states the set empty, because Seatbelt allows the
+`mDNSResponder` socket for the same process.
+`boundary.rs::only_a_native_egress_leaf_reads_the_resolver_files` pins which process takes the set.
+
 Box refuses a list entry that encloses a credential store, such as `~/.aws`, `~/.ssh`, a keychain, or
-a browser profile, and the box does not start. A read or write entry that names the store itself or
+a browser profile, and the box does not start. The stores are a fixed list, not every sensitive file
+that a program keeps, and a grant on a folder that holds such a file is the operator's to check
+([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)). A read or write entry that names the store itself or
 a path inside it grants access with a disclosure. The named path states deliberate access, while an
 enclosing tree can include the store by accident. **That floor covers the process's own syscalls and
 nothing else.** A read through an interpreter is a policy decision, and no credential floor sits
@@ -1066,9 +1084,9 @@ The token uses the durable log offset and belongs to one opened engine; reload p
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
 A Shell write is the one effect that records two results under its token. A write that writes a
 file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
-so a rule about a write sees it while it is open and a budget counts it once it ends. An append
-that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
-filesystem record only `descriptor_issued`. Every other effect records one result.
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append or
+a `<>` open that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the
+Shell's own filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 **Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
@@ -1106,8 +1124,9 @@ thresholds. Box accepts the loss of requests and outcomes since the last success
 restart, a rule can admit requests that those missing events would have denied. After successful
 startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
-the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
-workers after their existing outcome handling finishes. Recorded timer
+the timer and performing its final flush. Gateway shutdown interrupts client sockets, and each
+upstream socket whose response head has arrived, and joins workers after their existing outcome
+handling finishes. Recorded timer
 failures stop the workload; final-flush failures make the run fail. Each flush retries completed
 outcomes retained after a recording failure, then persists events the engine has already accepted.
 Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
@@ -1884,8 +1903,9 @@ in workload output. The workload controls those bytes.
 
 Box starts a separate sandbox for each operator-declared host program: a toolchain binary that a
 `shell:spawn` permit admits, or a stdio MCP server. Each is contained separately from the agent's
-sandbox, and each exception below applies to that sandbox alone. The configuration and rendered
-profile of the agent's sandbox stay byte-identical whether or not any such sandbox exists.
+sandbox, and each exception below applies to that sandbox alone. The agent's sandbox gains no
+grant from any such sandbox: its configuration differs only by stating what those tables may
+write, which can restrict the agent's automatic dependency reads and can grant nothing.
 
 <a id="a-leaf-discovers-existence-and-metadata-content-stays-gated"></a>
 #### A tool or MCP server discovers existence and metadata across the operator home, and content stays gated
@@ -2088,7 +2108,8 @@ rule. Admission also happens after parsing, expansion, and resolution of the fir
 only then is the real program known. A nested command is its own decision, so `find -exec` over N
 matches raises N decisions plus the outer one. Do not add a second admission call at an entry point,
 because it counts one submission twice. A `forbid` on command text is a weak control because one
-effect has many spellings. Write a rule on the resolved `program` or use path-scoped `fs:*` rules.
+effect has many spellings. Write a rule on the resolved program, which is `program` on `shell:exec`
+and `program_path` on `shell:spawn`, or use path-scoped `fs:*` rules.
 
 <a id="a-resolved-token-binds-the-object-it-names"></a>
 ### A resolved token binds the object it names, so a symlink swap cannot divert an effect
@@ -2168,8 +2189,12 @@ tunnel would reach the Shell as an ordinary HTTP status. `curl` exits 0 for any 
 caller passes `-f`. The gateway therefore adds a header to each response it writes: `refused` on a
 refusal, and `failed` on a request it didn't refuse but couldn't complete. Box's kernel wrapper
 converts a refusal to a permission-denied error, so `curl` prints one reason line and exits 1. It
-converts a failure to a transport error, so `curl` prints `curl: (6)` and the reason, and exits 6. A
-script can tell the two apart by exit status. The marker identifies who wrote the response. It does
+converts a failure to a transport error, so `curl` prints `curl: (6)` and the failure's category,
+and exits 6. The failure header is on every failure the gateway writes, including the `502` for a
+host that does not resolve or a dial that fails, so a plain `http://` failure never reads as a
+response. Its body is one category word, never the failure's text, which can carry words a server
+chose. A script can tell a refusal from a failure by exit status. The marker identifies who wrote
+the response. It does
 not authorize the request. `a_marked_refusal_fails_curl` pins it for `http://`,
 `a_marked_refusal_inside_a_tunnel_fails_curl` for `https://`, and
 `a_marked_failure_fails_curl_as_a_transport_error_on_both_schemes` for a failure.
@@ -2790,13 +2815,15 @@ profile is refused, and the refusal names the missing provider.
 
 The cost: the SDK, a runtime, and a TLS stack link into the one process that holds every resolved
 plaintext; and a workload with write access to `~/.aws` can name a `credential_process` program the
-trusted process runs outside the sandbox, which is remote code execution
+trusted process runs outside the sandbox at the next start, which is remote code execution
 ([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
 residual now covers a named profile as well as the bare form. The bare form also signs with the
 host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
 the bare form, but it does not gate a named profile that declares `credential_process`. For both, the
-operator keeps `~/.aws` and the program that it names unwritable by the workload. Box refuses a write
-grant over a folder on the operator's `PATH`, where a bare name finds that program.
+operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
+`credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
+that no process of the box can write. Box starts no helper that the configuration gained after the box
+started.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

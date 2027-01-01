@@ -119,10 +119,17 @@ pi's bash tool has no default timeout. The model can pass an optional `timeout` 
 ### pi isn't found
 
 ```text
-box: error: ...: `agent.command.2`: `tool.pi.root` names no `[tool.pi]` with a `program` that this host has
+box: error: ...: `agent.command.2`: `tool.pi.root` names the folder of pi (@box/pi), and box skips that tool: it runs /bin/sh, which is the command of no tool table.
 ```
 
 pi's own installer (`curl -fsSL https://pi.dev/install.sh | sh`) puts a launcher script on your
 `PATH` that the box can't run. Install pi with npm, and make sure that `pi` on your `PATH` is the
 npm one: `ls -l (command -v pi)` in fish, or `ls -l "$(command -v pi)"` in bash or zsh, ends in
 `pi-coding-agent/dist/bundle/cli.js`.
+
+### Node.js stops with `OpenSSL configuration error`
+
+Node.js from Homebrew reads its OpenSSL settings in Homebrew's folder. `@box/pi` looks for them
+under `HOMEBREW_PREFIX`, which `brew shellenv` sets, or under `/opt/homebrew` when the variable is
+absent. If Homebrew is somewhere else and your shell does not set the variable, set
+`homebrew.prefix` in your profile, as [`@box/git`](../git/README.md#homebrew) shows.

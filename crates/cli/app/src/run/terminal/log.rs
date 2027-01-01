@@ -264,6 +264,7 @@ mod tests {
         );
         let launch = host
             .launcher()
+            .no_ask(true)
             .prepare(profile.to_str().unwrap(), &host.project(), None)
             .unwrap();
         let failed = || {
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn logs_append_privately_and_keep_the_preview_when_saving_fails() {
         let host = crate::FakeHost::new();
-        let launcher = host.launcher();
+        let launcher = host.launcher().no_ask(true);
         let profile = host.home().join("quoted 'profile/profile.toml");
         crate::fixtures::write(
             &profile,

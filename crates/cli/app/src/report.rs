@@ -304,6 +304,13 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Whether `missing` says itself what to do: a path that a pack explains, or a tool that box skips.
+fn is_step(missing: &str) -> bool {
+    [crate::lang::NOT_THERE, crate::lang::SKIPPED]
+        .iter()
+        .any(|words| missing.contains(words))
+}
+
 impl CreatedProfile {
     /// A compact saved-profile summary for the Run, Edit, and Exit menu.
     pub fn guided_summary(&self, color: bool) -> String {
@@ -326,7 +333,7 @@ impl CreatedProfile {
         let _ = writeln!(out, "  {}", paint.wrap(self.policy_summary().trim(), 2));
         let mut notes = Vec::new();
         if let Some((program, missing)) = self.missing() {
-            notes.push(if missing.contains(crate::lang::NOT_THERE) {
+            notes.push(if is_step(missing) {
                 shown_text(&self.home, missing)
             } else if missing.contains(crate::lang::PASSED_OVER) {
                 format!(
@@ -385,8 +392,7 @@ impl CreatedProfile {
         let mut out = paint.heading(&format!("Profile {}", self.name));
         let resolutions = self.resolutions();
         if let Some((program, missing)) = self.missing() {
-            // A path a pack explains is a step to take, not a program to install.
-            let (section, text) = if missing.contains(crate::lang::NOT_THERE) {
+            let (section, text) = if is_step(missing) {
                 (
                     "Before running",
                     format!(
