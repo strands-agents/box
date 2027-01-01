@@ -13,23 +13,35 @@ use crate::{InjectMode, Secret};
 /// An owned response scrubber that retains a tail between body chunks, as long as the longest
 /// form it searches for less one byte, or one such tail per form when it scans them in a chain.
 pub struct ResponseRedactor {
-    secret: Zeroizing<String>,
-    fallback: Zeroizing<Vec<usize>>,
-    matched: usize,
-    pending: Zeroizing<Vec<u8>>,
+    /// The forms this scrubber searches for, and how far its search has got.
+    scan: Scan,
     /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
     error_only: bool,
     /// Whether a header name is searched for this form, as [`Self::finds_in_header_name`] decides.
     in_names: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
-    /// Several forms scanned together instead of the single form above, which is then empty.
-    joint: Option<Box<JointScan>>,
     /// The rotating token whose later reads this scrubber adds while a response streams.
     rotation: Option<Box<Rotation>>,
     /// The rotating token this scrubber searches for a form of, so it is removed once that token
     /// is no longer redacted.
     token: Option<Arc<Secret>>,
+}
+
+/// The forms a scrubber searches for: one wire form, or several scanned together.
+enum Scan {
+    /// One wire form, searched for on its own.
+    Single(SingleScan),
+    /// Several forms scanned together, released by one shared pass.
+    Joint(Box<JointScan>),
+}
+
+/// One wire form, how much of it the bytes just seen match, and the bytes held back.
+struct SingleScan {
+    secret: Zeroizing<String>,
+    fallback: Zeroizing<Vec<usize>>,
+    matched: usize,
+    pending: Zeroizing<Vec<u8>>,
 }
 
 /// A rotating token a scrubber follows, and the token generation it last covered.
@@ -296,14 +308,10 @@ impl ResponseRedactor {
     /// of it.
     fn joint(forms: Vec<Spelling>) -> Self {
         Self {
-            secret: Zeroizing::new(String::new()),
-            fallback: Zeroizing::new(Vec::new()),
-            matched: 0,
-            pending: Zeroizing::new(Vec::new()),
+            scan: Scan::Joint(Box::new(JointScan::new(forms))),
             error_only: false,
             in_names: true,
             next: None,
-            joint: Some(Box::new(JointScan::new(forms))),
             rotation: None,
             token: None,
         }
@@ -364,7 +372,7 @@ impl ResponseRedactor {
         let inject = rotation.inject.clone();
         let wanted = rotation.wanted();
         if crate::legs::scans_tokens_together(&inject) {
-            if let Some(joint) = &mut self.joint {
+            if let Scan::Joint(joint) = &mut self.scan {
                 joint.follow(Self::spellings_of(&wanted, &inject));
             }
             return Vec::new();
@@ -444,10 +452,9 @@ impl ResponseRedactor {
     /// has already scanned bytes is returned whole.
     pub fn for_status(self, status: u16) -> Option<Self> {
         let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref()).all(
-            |redactor| {
-                redactor.matched == 0
-                    && redactor.pending.is_empty()
-                    && redactor.joint.as_ref().is_none_or(|joint| joint.fresh())
+            |redactor| match &redactor.scan {
+                Scan::Single(single) => single.matched == 0 && single.pending.is_empty(),
+                Scan::Joint(joint) => joint.fresh(),
             },
         );
         if status >= 400 || !fresh {
@@ -496,14 +503,15 @@ impl ResponseRedactor {
             fallback[index] = matched;
         }
         Self {
-            pending: Zeroizing::new(Vec::with_capacity(needle.len() - 1)),
-            secret,
-            fallback,
-            matched: 0,
+            scan: Scan::Single(SingleScan {
+                pending: Zeroizing::new(Vec::with_capacity(needle.len() - 1)),
+                secret,
+                fallback,
+                matched: 0,
+            }),
             error_only,
             in_names,
             next,
-            joint: None,
             rotation: None,
             token: None,
         }
@@ -588,8 +596,10 @@ impl ResponseRedactor {
             std::iter::successors(Some(redactor), |node| node.next.as_deref())
                 .filter(|node| node.in_names)
                 .flat_map(|node| {
-                    let joint = node.joint.as_deref().map(|joint| joint.forms.as_slice());
-                    let single = joint.is_none().then(|| node.secret.as_str());
+                    let (joint, single) = match &node.scan {
+                        Scan::Single(single) => (None, Some(single.secret.as_str())),
+                        Scan::Joint(joint) => (Some(joint.forms.as_slice()), None),
+                    };
                     joint
                         .unwrap_or_default()
                         .iter()
@@ -611,11 +621,10 @@ impl ResponseRedactor {
     fn forms(&self) -> impl Iterator<Item = (&str, usize)> {
         std::iter::successors(Some(self), |redactor| redactor.next.as_deref()).flat_map(
             |redactor| {
-                let joint = redactor
-                    .joint
-                    .as_deref()
-                    .map(|joint| joint.forms.as_slice());
-                let single = joint.is_none().then(|| (redactor.secret.as_str(), 0));
+                let (joint, single) = match &redactor.scan {
+                    Scan::Single(single) => (None, Some((single.secret.as_str(), 0))),
+                    Scan::Joint(joint) => (Some(joint.forms.as_slice()), None),
+                };
                 joint
                     .unwrap_or_default()
                     .iter()
@@ -629,46 +638,51 @@ impl ResponseRedactor {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut output = self.follow_rotation();
         if output.is_empty() {
-            return self.scan(chunk);
+            return self.scan_chunk(chunk);
         }
-        output.extend(self.scan(chunk));
+        output.extend(self.scan_chunk(chunk));
         output
     }
 
     /// Scan `chunk` for this scrubber's forms and pass what it releases to the scrubbers it feeds.
-    fn scan(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if let Some(joint) = &mut self.joint {
-            let output = joint.push(chunk);
-            return match &mut self.next {
-                Some(next) => next.push(&Zeroizing::new(output)),
-                None => output,
-            };
-        }
-        let needle = self.secret.as_bytes();
-        let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
-        output.extend_from_slice(&self.pending);
-        self.pending.clear();
-        for &byte in chunk {
-            while self.matched > 0 && byte != needle[self.matched] {
-                let retained = self.fallback[self.matched - 1];
-                output.extend_from_slice(&needle[..self.matched - retained]);
-                self.matched = retained;
-            }
-            if byte == needle[self.matched] {
-                self.matched += 1;
-                if self.matched == needle.len() {
-                    output.extend_from_slice(REDACTION.as_bytes());
-                    self.matched = 0;
+    fn scan_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let output = match &mut self.scan {
+            Scan::Joint(joint) => joint.push(chunk),
+            Scan::Single(SingleScan {
+                secret,
+                fallback,
+                matched,
+                pending,
+            }) => {
+                let needle = secret.as_bytes();
+                let mut output = Vec::with_capacity(pending.len() + *matched + chunk.len());
+                output.extend_from_slice(pending);
+                pending.clear();
+                for &byte in chunk {
+                    while *matched > 0 && byte != needle[*matched] {
+                        let retained = fallback[*matched - 1];
+                        output.extend_from_slice(&needle[..*matched - retained]);
+                        *matched = retained;
+                    }
+                    if byte == needle[*matched] {
+                        *matched += 1;
+                        if *matched == needle.len() {
+                            output.extend_from_slice(REDACTION.as_bytes());
+                            *matched = 0;
+                        }
+                    } else {
+                        output.push(byte);
+                    }
                 }
-            } else {
-                output.push(byte);
+                // Pad the held prefix to a fixed tail so partial matches do not change release
+                // boundaries.
+                let retained = (needle.len() - 1 - *matched).min(output.len());
+                let ready = output.len() - retained;
+                pending.extend_from_slice(&output[ready..]);
+                output.truncate(ready);
+                output
             }
-        }
-        // Pad the held prefix to a fixed tail so partial matches do not change release boundaries.
-        let retained = (needle.len() - 1 - self.matched).min(output.len());
-        let ready = output.len() - retained;
-        self.pending.extend_from_slice(&output[ready..]);
-        output.truncate(ready);
+        };
         match &mut self.next {
             // A later form can still sit in this output, so the copy is wiped when dropped. Best effort:
             // a form shorter than the marker can grow `output` and release an unwiped allocation.
@@ -680,12 +694,17 @@ impl ResponseRedactor {
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
     pub fn finish(mut self) -> Vec<u8> {
         let mut released = self.follow_rotation();
-        let output = match &mut self.joint {
-            Some(joint) => joint.finish(),
-            None => {
-                let mut output = Vec::with_capacity(self.pending.len() + self.matched);
-                output.extend_from_slice(&self.pending);
-                output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
+        let output = match &mut self.scan {
+            Scan::Joint(joint) => joint.finish(),
+            Scan::Single(SingleScan {
+                secret,
+                matched,
+                pending,
+                ..
+            }) => {
+                let mut output = Vec::with_capacity(pending.len() + *matched);
+                output.extend_from_slice(pending);
+                output.extend_from_slice(&secret.as_bytes()[..*matched]);
                 output
             }
         };
@@ -699,6 +718,17 @@ impl ResponseRedactor {
             None => released.extend_from_slice(&Zeroizing::new(output)),
         }
         released
+    }
+}
+
+#[cfg(test)]
+impl ResponseRedactor {
+    /// The single-form scan this scrubber holds, for the tests that pin its retained state.
+    fn single(&self) -> &SingleScan {
+        match &self.scan {
+            Scan::Single(single) => single,
+            Scan::Joint(_) => panic!("a scrubber of one form"),
+        }
     }
 }
 
@@ -846,20 +876,22 @@ mod tests {
     fn a_long_stream_retains_only_credential_sized_state() {
         let secret = secret(&format!("{}B", "A".repeat(127)));
         let mut redactor = ResponseRedactor::new(&secret, &bearer());
-        let secret_capacity = redactor.secret.capacity();
-        let fallback_capacity = redactor.fallback.capacity();
-        let pending_capacity = redactor.pending.capacity();
+        let single = redactor.single();
+        let secret_capacity = single.secret.capacity();
+        let fallback_capacity = single.fallback.capacity();
+        let pending_capacity = single.pending.capacity();
         let chunk = [b'A'; 8192];
         let mut emitted = 0;
         for _ in 0..4096 {
             let output = redactor.push(&chunk);
             assert!(output.iter().all(|byte| *byte == b'A'));
             emitted += output.len();
-            assert!(redactor.matched < secret.as_str().len());
-            assert!(redactor.pending.len() + redactor.matched < secret.as_str().len());
-            assert_eq!(redactor.secret.capacity(), secret_capacity);
-            assert_eq!(redactor.fallback.capacity(), fallback_capacity);
-            assert_eq!(redactor.pending.capacity(), pending_capacity);
+            let single = redactor.single();
+            assert!(single.matched < secret.as_str().len());
+            assert!(single.pending.len() + single.matched < secret.as_str().len());
+            assert_eq!(single.secret.capacity(), secret_capacity);
+            assert_eq!(single.fallback.capacity(), fallback_capacity);
+            assert_eq!(single.pending.capacity(), pending_capacity);
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 4096);
@@ -1264,11 +1296,12 @@ mod tests {
         let capacities = |redactor: &ResponseRedactor| -> Vec<[usize; 3]> {
             std::iter::successors(Some(redactor), |form| form.next.as_deref())
                 .map(|form| {
-                    assert!(form.pending.len() + form.matched < form.secret.len());
+                    let single = form.single();
+                    assert!(single.pending.len() + single.matched < single.secret.len());
                     [
-                        form.secret.capacity(),
-                        form.fallback.capacity(),
-                        form.pending.capacity(),
+                        single.secret.capacity(),
+                        single.fallback.capacity(),
+                        single.pending.capacity(),
                     ]
                 })
                 .collect()
@@ -1496,17 +1529,18 @@ mod tests {
     #[test]
     fn a_header_name_is_not_searched_for_an_empty_form() {
         let empty = ResponseRedactor {
-            secret: Zeroizing::new(String::new()),
-            fallback: Zeroizing::new(Vec::new()),
-            matched: 0,
-            pending: Zeroizing::new(Vec::new()),
+            scan: Scan::Single(SingleScan {
+                secret: Zeroizing::new(String::new()),
+                fallback: Zeroizing::new(Vec::new()),
+                matched: 0,
+                pending: Zeroizing::new(Vec::new()),
+            }),
             error_only: false,
             in_names: true,
             next: Some(Box::new(ResponseRedactor::new(
                 &secret("fake_Token42"),
                 &bearer(),
             ))),
-            joint: None,
             rotation: None,
             token: None,
         };
