@@ -10,7 +10,7 @@ name = "strands_box_cli_profile"
 path = "src/lib.rs"
 
 [dependencies]
-nix = { version = "0.28", features = ["user"] }
+nix = { version = "0.31", features = ["user"] }
 regex = "1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
