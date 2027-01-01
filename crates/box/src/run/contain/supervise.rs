@@ -207,16 +207,11 @@ impl ProcessGroup {
     }
 
     #[cfg(unix)]
-    fn signal_os(&self, signal: libc::c_int) -> std::io::Result<()> {
+    fn signal_os(&self, signal: libc::c_int) -> std::io::Result<bool> {
         let leader = libc::pid_t::try_from(self.leader).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
         })?;
-        // SAFETY: kill does not dereference pointers. A negative pid addresses
-        // the child-led process group.
-        if unsafe { libc::kill(-leader, signal) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        signal_group(leader, signal)
     }
 
     #[cfg(unix)]
@@ -224,24 +219,18 @@ impl ProcessGroup {
         if self.terminated {
             return Ok(());
         }
-        match self.signal_os(signal) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            Err(error) => Err(SuperviseError::Control {
+        self.signal_os(signal).map(drop).map_err(|error| {
+            SuperviseError::Control {
                 reason: error.to_string(),
             }
-            .into()),
-        }
+            .into()
+        })
     }
 
     /// Whether any member of the group is still present.
     #[cfg(unix)]
     fn has_members(&self) -> bool {
-        match self.signal_os(0) {
-            Ok(()) => true,
-            // EPERM: the leader pid recycled to a foreign owner after the last member left.
-            Err(error) => !matches!(error.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM)),
-        }
+        self.signal_os(0).unwrap_or(true)
     }
 
     #[cfg(not(unix))]
@@ -355,26 +344,9 @@ impl ProcessGroup {
         }
         #[cfg(unix)]
         {
-            match self.signal_os(libc::SIGKILL) {
-                Ok(()) => {
-                    self.terminated = true;
-                    Ok(())
-                }
-                // ESRCH: the group is already gone. EPERM: the leader pid
-                // recycled to a foreign owner between the reap and this send —
-                // measured on `macos-latest` under load. Both mean "our child
-                // is not there to signal," so both close cleanly.
-                Err(error)
-                    if matches!(error.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM)) =>
-                {
-                    self.terminated = true;
-                    Ok(())
-                }
-                Err(error) => Err(SuperviseError::Control {
-                    reason: error.to_string(),
-                }
-                .into()),
-            }
+            self.signal(libc::SIGKILL)?;
+            self.terminated = true;
+            Ok(())
         }
         #[cfg(not(unix))]
         {
@@ -407,6 +379,21 @@ async fn drain_within(
         return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, name));
     }
     Ok(bytes)
+}
+
+/// Send `signal` to the process group of `leader`, and return whether a program got it.
+#[cfg(unix)]
+pub(super) fn signal_group(leader: libc::pid_t, signal: libc::c_int) -> std::io::Result<bool> {
+    // SAFETY: kill does not dereference pointers. A negative pid addresses the group.
+    if unsafe { libc::kill(-leader, signal) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // EPERM: on macOS a group with only ended programs, or a pid that went to another owner
+        Some(libc::ESRCH | libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 impl Drop for ProcessGroup {
@@ -1701,6 +1688,27 @@ mod tests {
 
         assert!(group.terminate().is_ok());
         assert!(group.terminate().is_ok());
+    }
+
+    /// **A program that ended and was not collected yet is no error**: macOS answers `EPERM` for its group.
+    #[tokio::test]
+    async fn signalling_a_group_of_ended_programs_succeeds() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut group = ProcessGroup::spawn(command).await.expect("spawn");
+        // SAFETY: zero is a valid siginfo_t, and waitid writes only that live structure.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                group.leader,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(ended, 0);
+        group.signal(libc::SIGTERM).unwrap();
+        group.release().await.unwrap();
     }
 
     /// A group whose leader has already exited and been reaped.
