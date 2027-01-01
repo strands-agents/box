@@ -175,6 +175,7 @@ pub(crate) fn contained_specs(
                         mach: mach.clone(),
                         grammar: None,
                         ingress: Vec::new(),
+                        loopback_ports: Vec::new(),
                     },
                 },
             )),

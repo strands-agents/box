@@ -139,11 +139,7 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     validate_egress_and_remote(&file.egress, &remote_mcp, &file.declared_sources()?)?;
     // Discovery sends a credential to `host.box.internal` over plain HTTP, so the port it names is
     // judged as a run judges it too.
-    validate_host_loopback_secrets(
-        &file.egress,
-        &remote_mcp,
-        agent_ingress(file.agent.as_ref()),
-    )?;
+    validate_host_loopback_secrets(&file.egress, &remote_mcp, file.agent.as_ref())?;
     let mut servers = Vec::new();
     for (name, remote) in remote_mcp {
         // A re-routed server is reachable only through the backend, and that re-route — with its
@@ -653,11 +649,7 @@ impl RunContract {
         let remote_mcp = remote_mcp_entries(http_mcp);
         let declared = self.file.declared_sources()?;
         validate_egress_and_remote(&egress, &remote_mcp, &declared)?;
-        validate_host_loopback_secrets(
-            &egress,
-            &remote_mcp,
-            agent_ingress(self.file.agent.as_ref()),
-        )?;
+        validate_host_loopback_secrets(&egress, &remote_mcp, self.file.agent.as_ref())?;
         let _ = routes_for_and_remote(&egress, &remote_mcp, &declared)?;
         let mut sources = vec![self.source];
         if let Some(source) = policy_source {
@@ -932,6 +924,9 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+/// The record version of a record whose agent names `loopback_ports`, so an older build refuses the
+/// box rather than resuming it without the agent's own ports.
+const LOOPBACK_PORTS_RECORD_VERSION: u32 = 47;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,7 +1028,9 @@ fn record_version<'a>(
     multi_credential: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if multi_credential {
+    if agent.is_some_and(|agent| !agent.loopback_ports.is_empty()) {
+        LOOPBACK_PORTS_RECORD_VERSION
+    } else if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
     } else if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
@@ -1406,6 +1403,7 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            LOOPBACK_PORTS_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -2106,11 +2104,7 @@ impl ConfigFile {
                 ),
             });
         }
-        validate_host_loopback_secrets(
-            &self.egress,
-            &BTreeMap::new(),
-            agent_ingress(self.agent.as_ref()),
-        )?;
+        validate_host_loopback_secrets(&self.egress, &BTreeMap::new(), self.agent.as_ref())?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
         Ok(())
     }
@@ -2127,11 +2121,6 @@ impl ConfigFile {
                     .map(|(label, tool)| (format!("[tool.{label}]"), tool)),
             )
     }
-}
-
-/// The `[[agent.ingress]]` entries of `agent`, or none.
-fn agent_ingress(agent: Option<&ProcessSpec>) -> &[ingress::Ingress] {
-    agent.map_or(&[], |agent| agent.ingress.as_slice())
 }
 
 /// Refuse a `[tool.<name>]` label that is not one plain component.
@@ -2541,6 +2530,7 @@ mod tests {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         }
     }
 
@@ -4021,7 +4011,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, LOOPBACK_PORTS_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -5243,6 +5233,75 @@ command = ["mcp-server-fetch"]
                 expected: INGRESS_RECORD_VERSION
             })
         ));
+    }
+
+    /// **An agent's `loopback_ports` stores its own record version**, so an earlier build refuses
+    /// the box rather than resuming it without the agent's own port.
+    #[test]
+    fn agent_loopback_ports_store_a_version_no_earlier_build_reads() {
+        let reached =
+            record_from_config("[agent]\ncommand = [\"/bin/sh\"]\nloopback_ports = [50123]\n")
+                .expect("an agent with a loopback port loads");
+        assert_eq!(reached.version, LOOPBACK_PORTS_RECORD_VERSION);
+        assert_eq!(
+            reached.agent.as_ref().expect("the agent").loopback_ports,
+            [50123]
+        );
+        let text = toml::to_string(&reached).expect("the record serializes");
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml"))
+                .expect("this build reads its own record"),
+            reached
+        );
+        let mut hidden = reached;
+        hidden.version = RESOURCE_LIMITS_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(
+                &toml::to_string(&hidden).expect("the record serializes"),
+                Path::new("record.toml")
+            ),
+            Err(ConfigError::RecordVersion {
+                found: RESOURCE_LIMITS_RECORD_VERSION,
+                expected: LOOPBACK_PORTS_RECORD_VERSION
+            })
+        ));
+    }
+
+    /// **A secret on `host.box.internal` at one of the agent's `loopback_ports` is refused from
+    /// `box.toml`**: on an `[egress.*]` route as the file loads, and on a remote MCP server as the
+    /// run or schema generation reads it. The same server loads when the agent names another port.
+    #[test]
+    fn a_secret_to_an_agent_loopback_port_is_refused_from_box_toml() {
+        let agent =
+            |ports: &str| format!("[agent]\ncommand = [\"/bin/sh\"]\nloopback_ports = {ports}\n");
+        let route = "[egress.local]\ndestinations = [\"host.box.internal:30123\"]\n\
+                     secret.ref = \"env://LOCAL_KEY\"\n";
+        let refused = ConfigFile::parse(
+            &format!(
+                "name = \"test\"\nbox_dir = \"/var/lib/box\"\n{}{route}",
+                agent("[30123]")
+            ),
+            Path::new("box.toml"),
+        )
+        .expect_err("a route to the agent's own port is refused");
+        assert!(
+            refused.to_string().contains("`[agent] loopback_ports`"),
+            "{refused}"
+        );
+
+        // A credsd source, which the run reads without fetching.
+        let server = "[mcp.local]\ntype = \"http\"\ndestinations = [\"host.box.internal:30123\"]\n\
+                      secret.ref = \"credsd://local-key\"\n";
+        record_from_config(&format!("{}{server}", agent("[30124]")))
+            .expect("a remote MCP server on another port loads");
+        let refused = record_from_config(&format!("{}{server}", agent("[30123]")))
+            .expect_err("a remote MCP server on the agent's own port is refused");
+        assert!(
+            refused.to_string().contains("`[agent] loopback_ports`"),
+            "{refused}"
+        );
+        let refused = remote_mcp_refusal(&format!("{}{server}", agent("[30123]")));
+        assert!(refused.contains("`[agent] loopback_ports`"), "{refused}");
     }
 
     /// A `box.toml` whose egress re-routes a destination to a backend.

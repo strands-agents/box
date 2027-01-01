@@ -82,6 +82,11 @@ impl Ingress {
         self.listen_address().map(|address| address.port())
     }
 
+    /// The port the box binds and the agent's own.
+    pub(super) fn ports(&self) -> impl Iterator<Item = u16> {
+        self.listen_port().into_iter().chain([self.workload_port])
+    }
+
     /// Refuse an `ingress` no run could honor, naming the table `owner` that declares it.
     pub(crate) fn validate(&self, owner: &str) -> Result<(), ConfigError> {
         let refuse = |reason: String| refusal(owner, reason);
