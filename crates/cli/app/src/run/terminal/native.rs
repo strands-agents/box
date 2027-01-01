@@ -28,6 +28,8 @@ pub(super) struct OutputState {
     modes: [bool; VIEW_MODES.len()],
     /// Whether each mode is on, where the agent set it.
     shell: [Option<bool>; SHELL_MODES.len()],
+    /// Whether the keys of the keypad send sequences of their own.
+    keypad: bool,
     /// The agent's last xterm `modifyOtherKeys`, as it wrote it.
     other_keys: Vec<u8>,
     /// The agent's last cursor style, as it wrote it.
@@ -235,6 +237,9 @@ impl OutputState {
                 output.extend_from_slice(format!("\x1b[?{mode}{action}").as_bytes());
             }
         }
+        if self.keypad {
+            output.extend_from_slice(b"\x1b=");
+        }
         output.extend_from_slice(&self.other_keys);
         output.extend_from_slice(&self.cursor_style);
         self.restore_modes(output);
@@ -257,6 +262,10 @@ impl OutputState {
                 }
                 b'c' => {
                     self.reset();
+                    Sequence::Ground
+                }
+                b'=' | b'>' => {
+                    self.keypad = byte == b'=';
                     Sequence::Ground
                 }
                 0x1b => Sequence::Escape,
@@ -350,6 +359,7 @@ impl OutputState {
         self.synchronized = false;
         self.modes = Default::default();
         self.shell = Default::default();
+        self.keypad = false;
         self.other_keys.clear();
         self.cursor_style.clear();
     }
@@ -754,7 +764,7 @@ mod tests {
         // the modes that this terminal doesn't know come last
         for agent in [
             b"\x1b[>1u\x1b[?1;1000;1004;1006;2004h".as_slice(),
-            b"\x1b[?1049h\x1b[>5u\x1b[>7u\x1b[<u\x1b[?7l\x1b[?25l\x1b[5 q\x1b[?2031;2048h\x1b[>4;2m",
+            b"\x1b=\x1b[?1049h\x1b[>5u\x1b[>7u\x1b[<u\x1b[?7l\x1b[?25l\x1b[5 q\x1b[?2031;2048h\x1b[>4;2m",
         ] {
             state.process(agent);
             let agents = write(agent);

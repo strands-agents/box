@@ -335,15 +335,17 @@ a program read it
 ([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
 
 Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
-agent asks for itself, and `box` takes the key instead. It stops the process group that leads the agent's
-session and the one that gets the keys, gives the terminal its own modes back, and stops its own process group,
+agent asks for itself, and `box` takes the key instead. It gives the terminal its own modes back, stops the
+process group that leads the agent's session and the one that gets the keys, and then its own process group,
 so that the shell sees a stopped job. After `fg` it puts the agent's modes back. An agent on the alternate
 screen also gets a change of its window size for a moment, which makes it redraw. An agent that draws in line
 gets one only when it draws nothing by itself, because Claude Code draws when it continues, and clears the
 shell's lines for a change of its window. When the run is woken to end, as by `kill %1` or a closed window,
 `box` leaves the terminal alone. Policy, egress and the Shell stop with `box`, so nothing new passes them
-during a pause. Each tool and each stdio MCP server has a process group of its own and goes on, inside its
-sandbox, until it waits for `box`, as a tool does when the pipe for its output is full.
+during a pause. Only after each `bg` does `box` run for about 0.4 seconds, until it stops again. `box` stops
+the agent last, just before itself, because a program in a sandbox whose output nobody takes for some seconds
+loses its connection to the agent. Each tool and each stdio MCP server has a process group of its own and goes
+on, inside its sandbox, until it waits for `box`, as a tool does when the pipe for its output is full.
 
 Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
 calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long

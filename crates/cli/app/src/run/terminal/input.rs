@@ -86,7 +86,7 @@ impl Input {
 
     pub(super) fn route(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
         for &byte in bytes {
-            // The keys after Ctrl+Z are for the shell, which can't get what `box` has read
+            // The keys after Ctrl+Z are not for the agent, and the shell can't get what `box` has read
             if self.suspend {
                 return;
             }

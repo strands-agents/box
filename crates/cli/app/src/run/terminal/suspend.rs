@@ -48,19 +48,26 @@ fn signal(group: libc::pid_t, signal: libc::c_int) {
     unsafe { libc::kill(-group, signal) };
 }
 
+/// Keep the signals that wake or end a paused run from now on. Box Core ends the run for the two that end
+/// it, and for an ignored one it does not.
+pub(super) fn listen() -> io::Result<Signals> {
+    let ends = [libc::SIGHUP, libc::SIGTERM].into_iter();
+    let ends = ends.filter(|signal| !is_ignored(*signal));
+    Signals::new(ends.chain([libc::SIGCONT]))
+}
+
 /// Stop this process with its whole group, a script that started it included. Return true after `fg`, and
-/// false when the run ends instead, while its shell keeps the terminal or is gone.
-pub(super) fn wait_for_fg(terminal: libc::c_int) -> io::Result<bool> {
+/// false when one of `signals` ends the run instead, while its shell keeps the terminal or is gone.
+pub(super) fn wait_for_fg(mut signals: Signals, terminal: libc::c_int) -> io::Result<bool> {
     // SAFETY: reads of the kernel's job state.
     let foreground = || unsafe { libc::tcgetpgrp(terminal) == libc::getpgrp() };
     // The terminal of another session, as after `su -c` on Linux, has no shell for this run
     if !foreground() {
         return Ok(true);
     }
-    // Box Core ends the run for these, and an ignored one does not
-    let ends = [libc::SIGHUP, libc::SIGTERM].into_iter();
-    let ends = ends.filter(|signal| !is_ignored(*signal));
-    let mut signals = Signals::new(ends.chain([libc::SIGCONT]))?;
+    if signals.pending().any(|signal| signal != libc::SIGCONT) {
+        return Ok(false);
+    }
     let mut ending = false;
     let mut stop = libc::SIGTSTP;
     loop {

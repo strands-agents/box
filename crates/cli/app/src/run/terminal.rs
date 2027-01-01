@@ -778,7 +778,7 @@ fn relay(
                 revents: 0,
             },
             libc::pollfd {
-                // Keys after Ctrl+Z are for the shell
+                // Keys after Ctrl+Z are not for the agent
                 fd: if master_closed
                     || pending_input.closed
                     || suspending.is_some()
@@ -1002,7 +1002,7 @@ fn close_view(
 /// Pause the run until the shell's `fg`, and give the host back the agent's modes. Return false when the
 /// run ends instead, and leave the terminal to the shell.
 fn pause(terminal: &mut Terminal, output: &mut Vec<u8>, master: &File) -> io::Result<bool> {
-    let _paused = suspend::Paused::stop(master);
+    let signals = suspend::listen()?;
     let mut leave = terminal.output_state.leave();
     if terminal.output_state.alternate().is_none() {
         // below the agent's last lines, which can lie under its cursor
@@ -1015,7 +1015,9 @@ fn pause(terminal: &mut Terminal, output: &mut Vec<u8>, master: &File) -> io::Re
         Instant::now() + OUTPUT_DRAIN_TIMEOUT,
     );
     terminal.hand_back()?;
-    let resumed = suspend::wait_for_fg(terminal.input.as_raw_fd())?;
+    // Last, because a program in a sandbox waits only some seconds for the agent to read what it prints
+    let _paused = suspend::Paused::stop(master);
+    let resumed = suspend::wait_for_fg(signals, terminal.input.as_raw_fd())?;
     if resumed {
         terminal.original = termios::tcgetattr(&terminal.input)?;
         terminal.start()?;
