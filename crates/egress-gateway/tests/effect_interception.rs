@@ -630,6 +630,163 @@ fn request_outcome_sink_failure_on_an_empty_reply_hides_the_interceptor_error() 
     assert!(!response.contains("test outcome sink failed"), "{response}");
 }
 
+/// A method written in lower or mixed case is decided, recorded and sent to the upstream in upper
+/// case, so a rule that names `DELETE` decides the request the server acts on.
+#[test]
+fn a_method_in_any_letter_case_is_decided_and_sent_in_upper_case() {
+    let host = "method-case.test";
+    for written in ["delete", "Delete", "dELETE", "DELETE"] {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handle = MitmInterceptor::start(
+            config_for(host, &upstream),
+            no_injection(),
+            Arc::new(RecordingInterceptor::allowing(events.clone())),
+        )
+        .unwrap();
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(written, "/items/42", &[], b"");
+        assert_eq!(client.read_status(), 200, "{written}");
+
+        let sent = upstream.last_request().raw;
+        assert!(
+            sent.starts_with("DELETE /items/42 HTTP/1.1\r\n"),
+            "{written}: {sent}"
+        );
+        let methods: Vec<String> = wait_for_event_count(&events, 5)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Attempt(
+                    AttemptSnapshot::HttpRequest { method, .. }
+                    | AttemptSnapshot::ResponseRelease { method, .. },
+                ) => Some(method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(methods, ["DELETE", "DELETE"], "{written}");
+    }
+}
+
+/// A `head` written in lower case is sent as `HEAD`, so the gateway waits for no body after the
+/// head of the reply, which declares a length and carries no bytes.
+#[test]
+fn a_reply_to_a_head_in_lower_case_ends_at_its_head() {
+    let host = "head-case.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+    );
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("head", "/items/42", &[], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.ends_with("\r\n\r\n"), "no body: {response}");
+    // The reply to the workload is framed for the method as the workload wrote it.
+    assert_eq!(
+        harness::header_value(&response, "Content-Length"),
+        Some("0"),
+        "{response}"
+    );
+    let sent = upstream.last_request().raw;
+    assert!(sent.starts_with("HEAD /items/42 HTTP/1.1\r\n"), "{sent}");
+}
+
+/// Only `CONNECT` in upper case opens a tunnel. A `connect` in lower case gets a 400, and nothing
+/// is decided or dialed for it.
+#[test]
+fn a_connect_in_lower_case_opens_no_tunnel() {
+    use std::io::{Read, Write};
+    let host = "connect-case.test";
+    let upstream = TlsUpstream::start(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let authority = format!("{host}:{}", upstream.port());
+    stream
+        .write_all(format!("connect {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    assert_eq!(upstream.request_count(), 0);
+    assert!(events.lock().unwrap().is_empty(), "nothing is decided");
+}
+
+/// A plain-HTTP request is read the same way as one in a tunnel: its method is decided and sent in
+/// upper case.
+#[test]
+fn a_plain_http_method_in_lower_case_is_decided_and_sent_in_upper_case() {
+    use std::io::{Read, Write};
+    let host = "plain-method-case.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let head = harness::read_http_head(&mut tcp);
+        let _ =
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+        let _ = sent.send(head);
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "delete http://{host}:{port}/items/42 HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+
+    let head = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.starts_with("DELETE /items/42 HTTP/1.1\r\n"), "{head}");
+    let decided = wait_for_event_count(&events, 4);
+    assert!(
+        matches!(
+            &decided[3],
+            Event::Attempt(AttemptSnapshot::HttpRequest { method, .. }) if method == "DELETE"
+        ),
+        "{decided:?}"
+    );
+}
+
 /// A request in the tunnel that the gateway can't read is the workload's own fault: it gets the
 /// gateway's own 400, which says why, and reaches no upstream.
 #[test]
@@ -1700,6 +1857,458 @@ fn malformed_catalog_requests_never_reach_the_upstream() {
         1,
         "valid discovery reaches the same upstream"
     );
+}
+
+/// The reason recorded for an MCP request whose `Content-Type` names a charset other than UTF-8.
+const OTHER_CHARSET_REASON: &str = "MCP frame refused: an MCP request whose Content-Type names a \
+     charset other than UTF-8 is refused: the box reads the body as UTF-8 and a server could \
+     read it as another message, so the box cannot judge it";
+
+/// A gateway in front of `upstream` that takes `host` for a remote MCP server, and its records.
+fn mcp_gateway_with_records(
+    host: &str,
+    upstream: &TlsUpstream,
+) -> (egress_gateway::MitmHandle, Arc<StubEmitter>) {
+    let emitter = Arc::new(StubEmitter::new());
+    let handle = MitmInterceptor::start_with(
+        MitmConfig {
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..config_for(host, upstream)
+        },
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+        Box::new(SharedEmitter(emitter.clone())),
+        None,
+    )
+    .unwrap();
+    (handle, emitter)
+}
+
+/// The gateway's reply to a `POST /mcp` of `body` that carries one `Content-Type` for each value.
+fn post_with_content_types(
+    handle: &egress_gateway::MitmHandle,
+    host: &str,
+    upstream: &TlsUpstream,
+    content_types: &[&str],
+    body: &str,
+) -> String {
+    let headers: Vec<(&str, &str)> = content_types
+        .iter()
+        .map(|value| ("Content-Type", *value))
+        .collect();
+    post_with_headers(handle, host, upstream, &headers, body)
+}
+
+/// The gateway's reply to a `POST /mcp` of `body` that carries `headers`.
+fn post_with_headers(
+    handle: &egress_gateway::MitmHandle,
+    host: &str,
+    upstream: &TlsUpstream,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> String {
+    let mut client = WorkloadClient::connect(proxy_port(handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request("POST", "/mcp", headers, body.as_bytes());
+    client.read_response()
+}
+
+/// Each way a request can name a charset other than UTF-8, alone or beside UTF-8.
+const OTHER_CHARSETS: [&[&str]; 21] = [
+    &["application/json; charset=utf-7"],
+    &["application/json;charset=UTF-7"],
+    &["application/json; charset=\"utf-7\""],
+    &["application/json; charset=\";utf-7\""],
+    &["application/json; charset=';utf-7'"],
+    &["application/json; charset=\"utf-8;x\""],
+    &["application/json; charset=\"utf-8, text/plain\""],
+    &["application/json; charset=\"utf\\-8\""],
+    &["application/json; charset=\"utf-8\"x"],
+    &["application/json; charset=\"utf-8\"; charset=\"utf-7\""],
+    &["application/json; charset=\"utf-8"],
+    &["application/json; charset=\""],
+    &["application/json; charset=\" \", text/plain"],
+    &["application/json; charset=utf-16"],
+    &["application/json; charset=iso-8859-1"],
+    &["application/json; charset=us-ascii"],
+    &["application/json; charset=utf-8; charset=utf-7"],
+    &["application/json; charset=utf-8, text/plain; charset=utf-7"],
+    &["application/json; charset=utf-8,utf-7"],
+    &["application/json; charset*=utf-7''x"],
+    &[
+        "application/json; charset=utf-8",
+        "application/json; charset=utf-7",
+    ],
+];
+
+/// The gateway reads an MCP request's body as UTF-8, so a request that tells the server to read
+/// it in another charset is refused as any other frame the box cannot judge is: no byte reaches
+/// the server, and the record gives the reason in fixed words. The charset is checked before
+/// the frame is classified, so a body that is no frame at all is refused for the charset too.
+#[test]
+fn an_mcp_request_that_names_a_charset_other_than_utf8_is_refused_and_recorded() {
+    let host = "mcp-request-charset.test";
+    for content_types in OTHER_CHARSETS {
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            TOOL_CALL,
+            "",
+            "{",
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+            let response = post_with_content_types(&handle, host, &upstream, content_types, body);
+            assert_eq!(response, MCP_FRAME_REFUSED, "{content_types:?} {body:?}");
+            assert_eq!(upstream.request_count(), 0, "{content_types:?} {body:?}");
+            let denials: Vec<(String, String, String)> = emitter
+                .records()
+                .into_iter()
+                .filter(|record| record.decision == AuditDecision::Deny)
+                .map(|record| (record.method, record.path, record.reason))
+                .collect();
+            assert_eq!(
+                denials,
+                [(
+                    "POST".to_string(),
+                    "/mcp".to_string(),
+                    OTHER_CHARSET_REASON.to_string()
+                )],
+                "{content_types:?} {body:?}"
+            );
+        }
+    }
+}
+
+/// A request in UTF-8, under either spelling of the name, or one that names no charset, reaches
+/// the server with its `Content-Type` as the workload wrote it.
+#[test]
+fn an_mcp_request_in_utf8_or_naming_no_charset_is_forwarded_as_written() {
+    let host = "mcp-request-utf8.test";
+    for content_types in [
+        &[][..],
+        &["application/json"],
+        &["application/json; charset=utf-8"],
+        &["application/json;charset=UTF-8"],
+        &["application/json; charset=\"utf-8\""],
+        &["application/json; charset=\"utf-8\"; x=\"1\""],
+        &["application/json; charset='utf-8'"],
+        &["application/json; charset=\"\""],
+        &["application/json; charset=utf8"],
+        &["application/json; charset="],
+        &["application/json; charset=utf-8", "application/json"],
+    ] {
+        let upstream = TlsUpstream::start(host);
+        let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+        let response = post_with_content_types(&handle, host, &upstream, content_types, TOOL_CALL);
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{content_types:?}: {response}"
+        );
+        let seen = upstream.last_request();
+        let forwarded: Vec<&str> = seen
+            .raw
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.trim())
+            .collect();
+        let written: Vec<&str> = content_types.iter().map(|value| value.trim()).collect();
+        assert_eq!(forwarded, written);
+        assert!(seen.raw.ends_with(TOOL_CALL), "{content_types:?}");
+        let records = emitter.records();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.method == "POST" && record.path == "/mcp"),
+            "{content_types:?}: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.decision == AuditDecision::Allow),
+            "{content_types:?}: {records:?}"
+        );
+    }
+}
+
+/// The check is for a remote MCP server alone: a request to any other host keeps the charset it
+/// names.
+#[test]
+fn a_request_to_a_host_that_is_no_mcp_server_keeps_the_charset_it_names() {
+    let host = "plain-charset.test";
+    let upstream = TlsUpstream::start(host);
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+    )
+    .unwrap();
+    let content_type = "application/json; charset=utf-7";
+    let response = post_with_content_types(&handle, host, &upstream, &[content_type], TOOL_CALL);
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(
+        upstream.last_request().header("content-type").as_deref(),
+        Some(content_type)
+    );
+}
+
+/// The whole reply to an MCP request the gateway will not forward.
+const MCP_FRAME_REFUSED: &str = "HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\
+     x-strands-box-egress: refused\r\ncontent-length: 17\r\n\r\nMCP frame refused";
+
+/// The reason recorded for an MCP request that names a `Content-Encoding` other than `identity`.
+const CONTENT_CODING_REASON: &str = "MCP frame refused: an MCP request that names a \
+     Content-Encoding other than identity is refused: the box reads the body as it is sent and a \
+     server could decode it into another message, so the box cannot judge it";
+
+/// Each way a request can name a coding other than `identity`, alone or beside `identity`.
+const OTHER_CODINGS: [&[(&str, &str)]; 10] = [
+    &[("Content-Encoding", "gzip")],
+    &[("content-encoding", "br")],
+    &[("CONTENT-ENCODING", "GZIP")],
+    &[("Content-Encoding", "fake-coding")],
+    &[("Content-Encoding", "identity, gzip")],
+    &[("Content-Encoding", "deflate,identity")],
+    &[("Content-Encoding", " , br")],
+    &[("Content-Encoding", "identity"), ("Content-Encoding", "br")],
+    &[("Content-Encoding", "br"), ("Content-Encoding", "identity")],
+    &[
+        ("Content-Encoding", ""),
+        ("content-encoding", "IDENTITY, zstd"),
+    ],
+];
+
+/// The gateway reads an MCP request's body as the bytes it carries, so a request that tells the
+/// server to decode them is refused as a request that names another charset is: no byte reaches
+/// the server, and the record gives the reason in fixed words. The coding is checked before the
+/// frame is classified, so a body that is no frame at all is refused for the coding too.
+#[test]
+fn an_mcp_request_that_names_a_content_coding_is_refused_and_recorded() {
+    let host = "mcp-request-coding.test";
+    for headers in OTHER_CODINGS {
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            TOOL_CALL,
+            "",
+            "{",
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+            let response = post_with_headers(&handle, host, &upstream, headers, body);
+            assert_eq!(response, MCP_FRAME_REFUSED, "{headers:?} {body:?}");
+            assert_eq!(upstream.request_count(), 0, "{headers:?} {body:?}");
+            let denials: Vec<(String, String, String)> = emitter
+                .records()
+                .into_iter()
+                .filter(|record| record.decision == AuditDecision::Deny)
+                .map(|record| (record.method, record.path, record.reason))
+                .collect();
+            assert_eq!(
+                denials,
+                [(
+                    "POST".to_string(),
+                    "/mcp".to_string(),
+                    CONTENT_CODING_REASON.to_string()
+                )],
+                "{headers:?} {body:?}"
+            );
+        }
+    }
+}
+
+/// A request that names no coding, or `identity` alone, reaches the server with its headers and
+/// body as the workload wrote them.
+#[test]
+fn an_mcp_request_with_no_coding_or_identity_is_forwarded_as_written() {
+    let host = "mcp-request-identity.test";
+    for headers in [
+        &[][..],
+        &[("Content-Encoding", "identity")],
+        &[("content-encoding", "IDENTITY")],
+        &[("Content-Encoding", "")],
+        &[("Content-Encoding", "identity, identity")],
+        &[("Content-Encoding", "identity,")],
+        &[
+            ("Content-Encoding", "identity"),
+            ("Content-Encoding", "Identity"),
+        ],
+    ] {
+        let upstream = TlsUpstream::start(host);
+        let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+        let response = post_with_headers(&handle, host, &upstream, headers, TOOL_CALL);
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{headers:?}: {response}"
+        );
+        let seen = upstream.last_request();
+        let forwarded: Vec<&str> = seen
+            .raw
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, value)| value.trim())
+            .collect();
+        let written: Vec<&str> = headers.iter().map(|(_, value)| value.trim()).collect();
+        assert_eq!(forwarded, written, "{headers:?}");
+        assert!(seen.raw.ends_with(TOOL_CALL), "{headers:?}");
+        let records = emitter.records();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.method == "POST" && record.path == "/mcp"),
+            "{headers:?}: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.decision == AuditDecision::Allow),
+            "{headers:?}: {records:?}"
+        );
+    }
+}
+
+/// Both rules are for every request to a remote MCP server, not only one that carries a frame:
+/// a `GET` or a `DELETE` with no body that names another charset or a coding is refused, and
+/// one that names neither is forwarded.
+#[test]
+fn an_mcp_request_with_no_body_is_refused_for_a_charset_or_a_coding_on_every_method() {
+    let host = "mcp-request-no-body.test";
+    for method in ["GET", "DELETE", "POST"] {
+        for (header, reason) in [
+            (
+                ("Content-Type", "application/json; charset=utf-7"),
+                OTHER_CHARSET_REASON,
+            ),
+            (("Content-Encoding", "br"), CONTENT_CODING_REASON),
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let (handle, emitter) = mcp_gateway_with_records(host, &upstream);
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+            client.set_read_timeout(Duration::from_secs(3));
+            client.send_request(method, "/mcp", &[header], b"");
+            assert_eq!(
+                client.read_response(),
+                MCP_FRAME_REFUSED,
+                "{method} {header:?}"
+            );
+            assert_eq!(upstream.request_count(), 0, "{method} {header:?}");
+            let denials: Vec<(String, String, String)> = emitter
+                .records()
+                .into_iter()
+                .filter(|record| record.decision == AuditDecision::Deny)
+                .map(|record| (record.method, record.path, record.reason))
+                .collect();
+            assert_eq!(
+                denials,
+                [(method.to_string(), "/mcp".to_string(), reason.to_string())],
+                "{method} {header:?}"
+            );
+        }
+        let upstream = TlsUpstream::start(host);
+        let (handle, _) = mcp_gateway_with_records(host, &upstream);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request(method, "/mcp", &[("Accept", "text/event-stream")], b"");
+        assert_eq!(client.read_status(), 200, "{method}");
+        assert_eq!(upstream.request_count(), 1, "{method}");
+    }
+}
+
+/// The check is for a remote MCP server alone: a request to any other host keeps the coding it
+/// names.
+#[test]
+fn a_request_to_a_host_that_is_no_mcp_server_keeps_the_coding_it_names() {
+    let host = "plain-coding.test";
+    let upstream = TlsUpstream::start(host);
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+    )
+    .unwrap();
+    let headers = [("Content-Encoding", "br")];
+    let response = post_with_headers(&handle, host, &upstream, &headers, TOOL_CALL);
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("content-encoding").as_deref(), Some("br"));
+    assert!(seen.raw.ends_with(TOOL_CALL));
+}
+
+/// The gateway's reply to a plain HTTP `POST /mcp` to a remote MCP server that carries `header`,
+/// whether the server was sent a body, and the reason of each denial recorded for the request.
+fn plain_mcp_post(host: &str, header: &str) -> (String, bool, Vec<String>) {
+    use std::io::{Read, Write};
+    let (port, received) = plain_upstream(
+        None,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let emitter = Arc::new(StubEmitter::new());
+    let handle = MitmInterceptor::start_with(
+        MitmConfig {
+            dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..MitmConfig::default()
+        },
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+        Box::new(SharedEmitter(emitter.clone())),
+        None,
+    )
+    .unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST http://{host}:{port}/mcp HTTP/1.1\r\nHost: {host}:{port}\r\n{header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    let sent = received.recv_timeout(Duration::from_millis(300)).is_ok();
+    let denials = emitter
+        .records()
+        .into_iter()
+        .filter(|record| record.decision == AuditDecision::Deny)
+        .filter(|record| record.method == "POST" && record.path == "/mcp")
+        .map(|record| record.reason)
+        .collect();
+    (String::from_utf8_lossy(&reply).into_owned(), sent, denials)
+}
+
+/// A remote MCP server reached over plain HTTP gets the same refusal as one reached over TLS.
+#[test]
+fn a_plain_http_mcp_request_that_names_a_content_coding_is_refused() {
+    let (reply, sent, denials) = plain_mcp_post("plain-mcp-coding.test", "Content-Encoding: br");
+    assert_eq!(reply, MCP_FRAME_REFUSED);
+    assert!(!sent, "the server is sent no body");
+    assert_eq!(denials, [CONTENT_CODING_REASON]);
+}
+
+/// The charset refusal reaches a server over plain HTTP as well.
+#[test]
+fn a_plain_http_mcp_request_that_names_a_charset_other_than_utf8_is_refused() {
+    let (reply, sent, denials) = plain_mcp_post(
+        "plain-mcp-charset.test",
+        "Content-Type: application/json; charset=utf-7",
+    );
+    assert_eq!(reply, MCP_FRAME_REFUSED);
+    assert!(!sent, "the server is sent no body");
+    assert_eq!(denials, [OTHER_CHARSET_REASON]);
 }
 
 #[test]

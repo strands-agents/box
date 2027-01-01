@@ -234,10 +234,15 @@ impl Session {
     }
 
     fn handshake(&mut self, extra: &str) -> String {
+        self.handshake_as("GET", extra)
+    }
+
+    /// Send a handshake whose method is written as `method`, and return the head of the reply.
+    fn handshake_as(&mut self, method: &str, extra: &str) -> String {
         let port = self.upstream.port();
         self.client.send_raw(
             format!(
-                "GET /v1/realtime HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\n\
+                "{method} /v1/realtime HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {KEY}\r\n\
                  {extra}\r\n"
             )
@@ -315,6 +320,47 @@ fn one_decision_admits_the_websocket_and_its_frames_pass_as_they_are() {
     assert_eq!(decided[0], "http websocket=true");
     assert!(decided[1].ends_with("status: 101 }"), "{decided:?}");
     assert!(session.denials().is_empty());
+}
+
+/// A handshake whose method is written in lower or mixed case is read as `GET`, like any other
+/// request: it gets the one WebSocket decision, and the server receives `GET`.
+#[test]
+fn a_handshake_method_in_any_letter_case_is_read_as_get() {
+    for written in ["get", "Get"] {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::start(false, LIMIT, echo(Arc::clone(&frames)));
+        let head = session.handshake_as(written, "");
+        assert!(head.starts_with("HTTP/1.1 101"), "{written}: {head}");
+        let seen = session.upstream.last_request().raw;
+        assert!(
+            seen.starts_with("GET /v1/realtime HTTP/1.1\r\n"),
+            "{written}: {seen}"
+        );
+
+        let sent: Frame = (true, 1, b"hello".to_vec());
+        session.send(sent.0, sent.1, &sent.2);
+        assert_eq!(read_frame(&mut session.client), Some(sent), "{written}");
+        session.send(true, 8, &close(1000));
+        assert!(ended(&frames), "{written}");
+        assert_eq!(session.decided()[0], "http websocket=true", "{written}");
+        assert!(session.denials().is_empty(), "{written}");
+    }
+}
+
+/// Another method stays a malformed handshake however it is written.
+#[test]
+fn a_handshake_with_another_method_is_refused_however_it_is_written() {
+    for written in ["POST", "post"] {
+        let mut session = Session::start(false, LIMIT, echo(Arc::default()));
+        let head = session.handshake_as(written, "Content-Length: 0\r\n");
+        assert!(head.starts_with("HTTP/1.1 400"), "{written}: {head}");
+        assert_eq!(
+            session.denials(),
+            ["websocket: handshake method is not GET"],
+            "{written}"
+        );
+        assert_eq!(session.upstream.request_count(), 0, "{written}");
+    }
 }
 
 #[test]
@@ -426,10 +472,10 @@ fn a_handshake_to_an_mcp_server_host_is_refused_with_403() {
 fn a_plain_handshake_is_refused_with_403() {
     let session = Session::start(false, LIMIT, echo(Arc::default()));
     let direct = format!("{HOST}:{}", session.upstream.port());
-    for authority in [direct.as_str(), HOST] {
+    for (authority, method) in [(direct.as_str(), "GET"), (HOST, "get")] {
         let mut plain = TcpStream::connect(("127.0.0.1", session.gateway.port().unwrap())).unwrap();
         let handshake = format!(
-            "GET http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
+            "{method} http://{authority}/v1%3Arealtime?access_token=abc HTTP/1.1\r\nHost: {authority}\r\n\
              Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: {KEY}\r\n\r\n"
         );
@@ -439,9 +485,15 @@ fn a_plain_handshake_is_refused_with_403() {
     }
     let records = session.records.records().into_iter();
     let denied = records.filter(|record| record.decision == AuditDecision::Deny);
+    // The record names the method in upper case, however the workload wrote it.
     assert_eq!(
-        denied.map(|record| record.path).collect::<Vec<_>>(),
-        ["/v1:realtime", "/v1:realtime"]
+        denied
+            .map(|record| (record.method, record.path))
+            .collect::<Vec<_>>(),
+        [
+            ("GET".to_string(), "/v1:realtime".to_string()),
+            ("GET".to_string(), "/v1:realtime".to_string())
+        ]
     );
     assert!(session.decided().is_empty());
     assert_eq!(session.upstream.request_count(), 0);
