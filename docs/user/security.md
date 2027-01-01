@@ -130,6 +130,9 @@ records why, the item links it.
   the same requests load without a word. Write every cap as a `forbid`.
   [A cap written as a permit](policy.md#a-cap-written-as-a-permit) describes what the load does
   catch. See [what refuses to load](../design/policy.md#what-refuses-to-load).
+- **A rule on `context.input.method` decides the method of the request line.** A server can take
+  the method from elsewhere in the request; see
+  [a rule on a method and a method in a header](policy.md#a-rule-on-a-method-and-a-method-in-a-header).
 - **A rule that requires an earlier event sees refused attempts too.** A `::request` event is
   recorded for every attempt, permitted or refused. Key the condition on `::response`, which is
   recorded only for an operation that ran. See

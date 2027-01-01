@@ -42,6 +42,11 @@ These file operations do not enter policy history:
 So a history rule can't account for a read that took one of those routes. The
 [policy page](policy.md#durable-history) explains why policy history isn't a complete audit record.
 
+A rule on an HTTP request reads the method of the request line, and a server can take the method
+from elsewhere in the request;
+[a rule on a method and a method in a header](../user/policy.md#a-rule-on-a-method-and-a-method-in-a-header)
+says what the gateway refuses and what it does not read.
+
 Strands Shell and Monty run outside every sandbox, so a broad
 filesystem permit lets them reach paths the agent's own grants never could, including credential
 stores. See [no credential floor sits beneath the interpreters](decisions.md#no-credential-floor-sits-beneath-the-interpreters).

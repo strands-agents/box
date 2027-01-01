@@ -142,6 +142,10 @@ Where a decision depends on `path`, Box refuses a path that servers split in mor
 as one with `//`, `%2F`, or `;`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
 
+`method` is the method of the request line;
+[a rule on a method and a method in a header](../policy.md#a-rule-on-a-method-and-a-method-in-a-header)
+covers a request whose header names another one.
+
 `host.box.internal` is your machine's loopback, decided as `ip4 = "127.0.0.1"`; see
 [reach a service on your machine](../policy.md#reach-a-service-on-your-machine).
 

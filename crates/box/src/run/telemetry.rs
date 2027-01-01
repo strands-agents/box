@@ -696,6 +696,15 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
         self.inner.check_ambiguous_http_path(request)
     }
 
+    fn check_http_method_in_header(
+        &self,
+        request: egress_gateway::HttpPathContext<'_>,
+        path: &str,
+        named: &str,
+    ) -> io::Result<()> {
+        self.inner.check_http_method_in_header(request, path, named)
+    }
+
     fn intercept(
         &self,
         effect: &EgressEffectAttempt<'_>,
@@ -3003,6 +3012,48 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 })
         };
         check(Arc::new(AnyPath)).expect("the wrapped answer is kept");
+        check(Arc::new(ObservedProbe)).expect_err("no answer refuses");
+    }
+
+    /// The wrapper asks the policy adapter about a method that a header names, and an adapter
+    /// with no answer refuses.
+    #[test]
+    fn a_method_check_reaches_the_wrapped_interceptor() {
+        struct AnyMethod;
+        impl EgressEffectInterceptor for AnyMethod {
+            fn check_http_method_in_header(
+                &self,
+                _request: egress_gateway::HttpPathContext<'_>,
+                path: &str,
+                named: &str,
+            ) -> io::Result<()> {
+                assert_eq!((path, named), ("/items/42", "DELETE"));
+                Ok(())
+            }
+
+            fn intercept(
+                &self,
+                _effect: &EgressEffectAttempt<'_>,
+            ) -> io::Result<Box<dyn EgressEffectPermit>> {
+                Ok(Box::new(DiscardPermit))
+            }
+        }
+        let check = |inner: Arc<dyn EgressEffectInterceptor>| {
+            EgressDecisionInterceptor::over(inner, DecisionRecorder::discarding())
+                .check_http_method_in_header(
+                    egress_gateway::HttpPathContext {
+                        host: "api.example.com",
+                        port: 443,
+                        method: "POST",
+                        body_bytes: 0,
+                        intercepted: true,
+                        websocket: false,
+                    },
+                    "/items/42",
+                    "DELETE",
+                )
+        };
+        check(Arc::new(AnyMethod)).expect("the wrapped answer is kept");
         check(Arc::new(ObservedProbe)).expect_err("no answer refuses");
     }
 

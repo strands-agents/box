@@ -438,6 +438,54 @@ policy denied this operation on 'example.com:443' [default-deny]: No permit poli
 A `[egress.<name>]` table with no matching permit leaves the host unreachable. A permit with no
 binding sends the request with a placeholder in place of the secret, which the provider rejects.
 
+### A rule on a method and a method in a header
+
+`context.input.method` is the method of the request line. Some servers act on a method that a
+request header names instead: `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override`.
+A `POST` with `X-HTTP-Method-Override: DELETE` runs as a `DELETE` on such a server.
+
+So the gateway refuses a request whose header names another method when your policy could decide
+that method differently from the request line's. With a rule that forbids `DELETE` on a host, a
+`POST` there with `X-HTTP-Method-Override: DELETE` is refused. The agent receives a `403`
+response, and the request never leaves the box:
+
+```text
+policy depends on the request method, and X-HTTP-Method-Override names another one
+```
+
+A request is sent on as the agent wrote it when the policy decides both methods alike:
+
+- A permit for the whole host with no rule on the method sends on every such request. Some
+  clients need this: `google-api-python-client` sends a `GET` with a long URL as a `POST` with
+  `x-http-method-override: GET`.
+- A policy that permits `GET` and `POST` sends on a `POST` whose header names `GET`, and refuses
+  one whose header names `DELETE`.
+- A header that names the request line's own method, in any letter case, is always sent on.
+
+A rule with a `when temporal` clause that reads the method of an earlier request, such as
+`Box::Action::"http:request"::request{ input.method: "DELETE" }`, refuses every request to a
+matching host whose header names another method. History holds the method of the request line,
+so the rule could not see the method the server ran.
+
+A WebSocket handshake that your policy permits is always refused when its header names another
+method. Policy decides a handshake as a connection, and a server that acts on the header runs a
+request instead.
+
+A request whose own method your policy denies is not refused for its header. It gets that
+denial, with its usual message.
+
+[Log-only mode](#log-only-mode) keeps the refusal, because no decision records the method that a
+header names. A request whose own method your policy denies is sent on there, with that denial
+recorded, like any other denied request. To let a client through, permit both methods, or send the method on the request
+line.
+
+The gateway reads those three headers, in any letter case and with `_` for `-`, and nothing
+else. In a value, each run of letters, digits and the other characters a method can hold is a
+method the header names, so `DELETE, PUT`, `"DELETE"` and `DELETE;q=1` all name `DELETE`. It does not read a header name written with another separator, such as
+`X-HTTP-Method.Override`. A server that takes the method from a form field or a query
+parameter, such as `_method=DELETE`, still acts on a method that no rule decided. For such a
+server, write rules on the host and the path.
+
 ### Reach a service on your machine
 
 The agent reaches `http://host.box.internal:4259`, a service on your machine's loopback, and no other

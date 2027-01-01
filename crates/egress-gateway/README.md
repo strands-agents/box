@@ -44,9 +44,23 @@ The default implementation refuses the request. If your interceptor supports hos
 override the method to return `Ok(())` when access is independent of the path. The method must not
 claim a permit or record an event. `intercept` records the ordinary decision once.
 
+For a request whose `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` header names
+another method than its request line, the gateway first calls `check_http_method_in_header` once
+for each such method. The default implementation refuses the request. Override it to return
+`Ok(())` when the request is decided alike for both methods, now and by any later rule that reads
+the recorded method. It must not claim a permit or record an event either.
+
 ```rust
 pub trait EffectInterceptor: Send + Sync {
     fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+    fn check_http_method_in_header(
+        &self,
+        _request: HttpPathContext<'_>,
+        _path: &str,
+        _named: &str,
+    ) -> io::Result<()> {
         Err(io::ErrorKind::PermissionDenied.into())
     }
     fn intercept(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>>;

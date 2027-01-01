@@ -266,6 +266,19 @@ pub trait EffectInterceptor: Send + Sync {
         ))
     }
 
+    /// Check that `request` at `path` is decided alike with `named`, a method one of its headers names, without claiming a permit or recording a request.
+    fn check_http_method_in_header(
+        &self,
+        _request: HttpPathContext<'_>,
+        _path: &str,
+        _named: &str,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "interceptor cannot verify method-independent access",
+        ))
+    }
+
     /// Obtain the permit that must receive the effect's terminal outcome.
     fn intercept(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>>;
 

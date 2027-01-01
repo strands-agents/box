@@ -16,7 +16,9 @@ use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
-use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
+use crate::effect::{
+    ClaimedEffectPermit, EffectAttempt, HttpPathContext, McpFrame, McpListReply, McpSource,
+};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, compared_path,
@@ -277,6 +279,34 @@ async fn run_l7_legs(
         _ => None,
     };
     let forwarded_bytes = canonical_body.as_ref().map_or(req.body.len(), Vec::len);
+    // Policy decides the method of the request line, and a server can act on one that a header
+    // names. So policy is asked first, without a record, whether it decides that method alike; the
+    // request is refused where it does not, before a credential is attached, as an ambiguous path is.
+    for (header, named) in methods_named_in_headers(&method, &req.headers) {
+        let context = HttpPathContext {
+            host: &connect.host,
+            port: connect.port,
+            method: &method,
+            body_bytes: body_bytes(forwarded_bytes),
+            intercepted,
+            websocket,
+        };
+        let checked =
+            state
+                .effect_interceptor
+                .check_http_method_in_header(context, &workload_path, &named);
+        if let Err(error) = checked {
+            let body =
+                format!("policy depends on the request method, and {header} names another one");
+            return Ok(refuse(
+                &format!(
+                    "{error}, and {header} names another one; refused — a server can act on the \
+                     method a header names"
+                ),
+                WorkloadResponse::refusal(403, body.as_bytes()),
+            ));
+        }
+    }
     let mut response_checks = match state.controls.prepare_http_request(
         &mut req,
         body_bytes(forwarded_bytes),
@@ -839,6 +869,54 @@ pub(crate) fn emit_decision(
     });
 }
 
+/// The request headers that some servers read the method from, in place of the request line.
+const METHOD_HEADERS: [&str; 3] = [
+    "X-HTTP-Method-Override",
+    "X-HTTP-Method",
+    "X-Method-Override",
+];
+
+/// Each method other than `method` that one of [`METHOD_HEADERS`] in `headers` names, in upper case, with that header.
+fn methods_named_in_headers(method: &str, headers: &HeaderMap) -> Vec<(&'static str, String)> {
+    let mut named = Vec::new();
+    for (name, value) in headers.iter() {
+        let Some(header) = METHOD_HEADERS
+            .into_iter()
+            .find(|header| is_spelling_of(name, header))
+        else {
+            continue;
+        };
+        // A server can read a list as any of its parts and can drop what stands around a method,
+        // such as quotes or a parameter, so each run of token characters is a method the header
+        // names.
+        for part in value.split(|written: char| !is_token_char(written)) {
+            let part = part.to_ascii_uppercase();
+            if !part.is_empty()
+                && !part.eq_ignore_ascii_case(method)
+                && !named.contains(&(header, part.clone()))
+            {
+                named.push((header, part));
+            }
+        }
+    }
+    named
+}
+
+/// Whether `written` can be part of a method: a letter, a digit, or one of the marks a token
+/// may hold.
+fn is_token_char(written: char) -> bool {
+    written.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(written)
+}
+
+/// Whether `name` is `header` in any letter case, counting `_` as the `-` that some servers read
+/// it as.
+fn is_spelling_of(name: &str, header: &str) -> bool {
+    name.len() == header.len()
+        && name.bytes().zip(header.bytes()).all(|(written, expected)| {
+            written.eq_ignore_ascii_case(&expected) || (written == b'_' && expected == b'-')
+        })
+}
+
 /// Record the denial of `request` on `connect`, and return `refusal`, the response that answers it.
 pub(crate) fn deny(
     state: &SharedState,
@@ -1077,6 +1155,119 @@ fn validate_request_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        HeaderMap::from_pairs(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        )
+    }
+
+    fn named(method: &str, pairs: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+        methods_named_in_headers(method, &sent_headers(pairs))
+    }
+
+    #[test]
+    fn a_method_that_a_header_names_is_found_in_each_spelling_of_the_header() {
+        for (name, header) in [
+            ("X-HTTP-Method-Override", "X-HTTP-Method-Override"),
+            ("x-http-method-override", "X-HTTP-Method-Override"),
+            ("X_HTTP_METHOD_OVERRIDE", "X-HTTP-Method-Override"),
+            ("X-Http_Method-override", "X-HTTP-Method-Override"),
+            ("X-HTTP-Method", "X-HTTP-Method"),
+            ("x_http_method", "X-HTTP-Method"),
+            ("X-Method-Override", "X-Method-Override"),
+            ("x-METHOD_override", "X-Method-Override"),
+        ] {
+            let sent = [("Accept", "*/*"), (name, "DELETE")];
+            assert_eq!(
+                named("POST", &sent),
+                [(header, "DELETE".to_string())],
+                "{name}"
+            );
+            assert_eq!(named("DELETE", &sent), [], "{name}");
+            assert_eq!(named("delete", &sent), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_method_that_a_header_names_is_read_in_upper_case_from_each_part_of_the_value() {
+        let name = "X-HTTP-Method-Override";
+        for same in [
+            "POST",
+            "post",
+            "Post",
+            " POST",
+            "POST\t",
+            "POST,post",
+            "",
+            " ",
+            ",",
+        ] {
+            assert_eq!(named("POST", &[(name, same)]), [], "{same:?}");
+        }
+        for (value, methods) in [
+            ("delete", vec!["DELETE"]),
+            ("Delete", vec!["DELETE"]),
+            ("POS", vec!["POS"]),
+            ("POSTS", vec!["POSTS"]),
+            ("POST, DELETE", vec!["DELETE"]),
+            ("DELETE,PUT", vec!["DELETE", "PUT"]),
+            ("put\tPOST delete", vec!["PUT", "DELETE"]),
+            ("DELETE, delete", vec!["DELETE"]),
+            ("\"DELETE\"", vec!["DELETE"]),
+            ("(DELETE)", vec!["DELETE"]),
+            ("DELETE;q=1", vec!["DELETE", "Q", "1"]),
+            ("DELETE/1", vec!["DELETE", "1"]),
+            ("DELETE\u{a0}", vec!["DELETE"]),
+            ("M-SEARCH", vec!["M-SEARCH"]),
+        ] {
+            let expected: Vec<_> = methods
+                .into_iter()
+                .map(|method| (name, method.to_string()))
+                .collect();
+            assert_eq!(named("POST", &[(name, value)]), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn each_header_that_names_another_method_is_reported_in_the_order_sent() {
+        let sent = [
+            ("X-Method-Override", "POST"),
+            ("X-HTTP-Method", "PUT"),
+            ("X-HTTP-Method-Override", "DELETE"),
+            ("x-http-method", "put"),
+            ("X-HTTP-Method-Override", "PUT"),
+        ];
+        assert_eq!(
+            named("POST", &sent),
+            [
+                ("X-HTTP-Method", "PUT".to_string()),
+                ("X-HTTP-Method-Override", "DELETE".to_string()),
+                ("X-HTTP-Method-Override", "PUT".to_string()),
+            ]
+        );
+        assert_eq!(named("POST", &[]), []);
+    }
+
+    #[test]
+    fn a_name_that_only_resembles_one_of_the_headers_is_not_read() {
+        for name in [
+            "X-HTTP-Method-Overrid",
+            "X-HTTP-Method-Overrides",
+            "X-HTTP-Method-Overridf",
+            "XHTTP-Method-Override",
+            "X-HTTP-Method Override",
+            "X-HTTP-Method.Override",
+            "X-HTTP-Methods",
+            "X-Method",
+            "Method-Override",
+            "X--Method-Override",
+        ] {
+            assert_eq!(named("POST", &[(name, "DELETE")]), [], "{name}");
+        }
+    }
 
     #[test]
     fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {
