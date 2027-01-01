@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use strands_shell::os::{
-    DirEntry, Fd, FdKind, FileStat, FileTimes, OpenFlags, Process, SystemInfo, TimeChange,
+    ACCESS_W, ACCESS_X, DirEntry, Fd, FdKind, FileStat, FileTimes, OpenFlags, Process, SystemInfo,
+    TimeChange,
 };
 
 use crate::kernel::Follow;
@@ -522,7 +523,9 @@ pub(super) fn access(host_path: &Path, mode: i32) -> bool {
     let Ok(meta) = std::fs::metadata(host_path) else {
         return false;
     };
-    !(mode & strands_shell::os::ACCESS_W != 0 && meta.permissions().readonly())
+    let refused_write = mode & ACCESS_W != 0 && meta.permissions().readonly();
+    let refused_run = mode & ACCESS_X != 0 && meta.mode() & 0o111 == 0;
+    !refused_write && !refused_run
 }
 
 /// Whether a host path is a regular file with an execute bit.

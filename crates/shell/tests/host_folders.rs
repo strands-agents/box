@@ -64,6 +64,14 @@ host_case!(
 );
 
 host_case!(
+    test_minus_x_asks_a_host_file_for_an_execute_bit,
+    "for f in secret.txt . none; do test -x $f; echo $f $?; done; chmod +x secret.txt; test -x secret.txt; echo $?",
+    |_folder, ran| {
+        assert_eq!(ran.out.stdout, "secret.txt 1\n. 0\nnone 1\n0\n");
+    }
+);
+
+host_case!(
     test_minus_l_sees_a_host_symlink,
     "if test -L flink; then echo LINK; fi; readlink flink",
     |folder, ran| {
