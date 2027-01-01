@@ -900,8 +900,10 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
         output.extend_from_slice(b"\x1b[?1049h");
         terminal.view_screen = true;
     }
+    // What the agent left on its alternate screen goes: an image, double lines, and an open link
+    output.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[0m\x1b[2J");
     output.extend_from_slice(
-        b"\x1b(B\x0f\x1b[?69l\x1b[?25l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
+        b"\x1b(B\x0f\x1b[?2004h\x1b[?69l\x1b[?25l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
     );
     OpenView {
         over_alternate,
@@ -2162,7 +2164,7 @@ mod tests {
     fn the_policy_line_is_readable_whatever_the_agent_set() {
         use alacritty_terminal::event::VoidListener;
         use alacritty_terminal::index::{Column, Line};
-        use alacritty_terminal::term::{Config, Term, test::TermSize};
+        use alacritty_terminal::term::{Config, Term, TermMode, test::TermSize};
         use alacritty_terminal::vte::ansi::Processor;
         for screen in [b"".as_slice(), b"\x1b[?1049h"] {
             let (mut terminal, _host, _master, _child) = relay_terminal();
@@ -2170,16 +2172,19 @@ mod tests {
             output.extend(
                 terminal
                     .output_state
-                    .process(b"\x1b[5;9r\x1b[?6h\x1b(0\x1b)0\x0e"),
+                    .process(b"\x1b[5;9r\x1b[?6hold\x1b(0\x1b)0\x0e\x1b]8;;https://a.test\x1b\\"),
             );
             open_view(&mut terminal, &mut output);
-            output.extend(policy_notice(&terminal).bytes());
             let mut host = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
-            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new()
-                .advance(&mut host, &output);
-            let line: String = (0..80)
-                .map(|column| host.grid()[Line(0)][Column(column)].c)
-                .collect();
+            let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+            parser.advance(&mut host, &output);
+            let clear = (0..24).all(|line| host.grid()[Line(line)].is_clear());
+            assert!(clear, "what the agent drew is gone");
+            assert!(host.mode().contains(TermMode::BRACKETED_PASTE));
+            parser.advance(&mut host, policy_notice(&terminal).as_bytes());
+            let cells = &host.grid()[Line(0)];
+            assert!(cells[Column(1)].hyperlink().is_none());
+            let line: String = (0..80).map(|column| cells[Column(column)].c).collect();
             assert_eq!(
                 line.trim(),
                 "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"

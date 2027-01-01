@@ -1,8 +1,8 @@
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
-/// The modes an agent can turn on that `box` replaces while the activity view is open: of the mouse, and the
-/// left and right margins.
-const VIEW_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016, 69];
+/// The modes an agent can turn on that `box` replaces while the activity view is open: of the mouse, the left
+/// and right margins, and marked pastes.
+const VIEW_MODES: [u16; 10] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016, 69, 2004];
 
 /// How much `box` keeps of a sequence, and the longest control sequence that the host gets.
 const LONGEST: usize = 256;
@@ -97,8 +97,10 @@ impl OutputState {
             }
             (Sequence::String, '\x07') => false,
             (Sequence::String, '\0'..='\x1f' | '\x7f') if command => return None,
-            // xterm's font, which can also be one that nobody can read
-            (Sequence::String, ';') if command => self.number().is_none_or(|number| number == 50),
+            // The fonts of xterm, rxvt and mintty, which can also be ones that nobody can read, and rxvt's locale
+            (Sequence::String, ';') if command => self
+                .number()
+                .is_none_or(|number| matches!(number, 50 | 701 | 710..=713 | 7770)),
             // Kitty's colors
             (Sequence::String, '?') if command => self.number().is_none_or(|number| number == 21),
             // An image that the terminal would open outside the box, and whose name WezTerm repeats
@@ -159,31 +161,19 @@ impl OutputState {
         let (numbers, between) = rest.split_at(end.unwrap_or(rest.len()));
         plain(numbers)
             && match (mark, between, action) {
-                (b' ' | b'?', b"", 'h' | 'l') => self.mode(mark == b'?', action == 'h', numbers),
+                (b' ' | b'?', b"", 'h' | 'l') => settable(mark == b'?', action == 'h', numbers),
                 // Reports of the window's place and size, and a saved title. Not the title
                 (b' ', b"", 't') => matches!(self.number(), Some(11..=19 | 22 | 23)),
                 (b' ', b"", '@'..='M' | 'P' | 'S' | 'T' | 'X' | 'Z' | '`'..='g') => true,
                 (b' ', b"", 'm' | 'n' | 'r' | 's' | 'u') => true,
                 (b' ', b" ", 'q') | (b' ', b"!", 'p') | (b' ' | b'?', b"$", 'p') => true,
+                // Filled and cleared rectangles of tmux
+                (b' ', b"$", 'x' | 'z') => true,
                 (b'?', b"", 'J' | 'K' | 'S' | 'c' | 'm' | 'n' | 'u') => true,
                 (b'>', b"", 'c' | 'm' | 'n' | 'q' | 'u') => true,
                 (b'=', b"", 'c' | 'u') | (b'<', b"", 'u') => true,
                 _ => false,
             }
-    }
-
-    /// Whether the agent may set these `modes`: all but those that take the view or its key from the user.
-    fn mode(&self, private: bool, on: bool, modes: &[u8]) -> bool {
-        modes.split(|byte| *byte == b';').map(number).all(|mode| {
-            mode.is_some_and(|mode| match (private, on) {
-                // The keyboard lock, and keys that the terminal shows itself
-                (false, _) => !matches!(mode, 2 | 12),
-                // 132 columns, the Tektronix terminal, a click that waits for the agent, and keys as Windows has them
-                (true, true) => !matches!(mode, 3 | 38 | 1001 | 9001),
-                // The VT52, which reads what `box` writes as text, and no alternate screen
-                (true, false) => !matches!(mode, 2 | 1046),
-            })
-        })
     }
 
     /// The number that a sequence starts with.
@@ -340,6 +330,25 @@ impl OutputState {
         self.synchronized = false;
         self.modes = Default::default();
     }
+}
+
+/// Whether the agent may set these `modes`: only those that programs use, because others lock the keyboard,
+/// change what a key sends, or make the terminal read what `box` writes as text.
+fn settable(private: bool, on: bool, modes: &[u8]) -> bool {
+    modes.split(|byte| *byte == b';').map(number).all(|mode| {
+        mode.is_some_and(|mode| match mode {
+            // Parts of a reset
+            3 | 1001 => private && !on,
+            // Keys, the screen and the cursor
+            1 | 5..=9 | 12 | 25 | 45 | 47 | 66 | 67 | 69 | 80 => private,
+            4 => true,
+            20 | 34 => !private,
+            // The mouse, focus, scrolling, Alt, the bell, the alternate screen, and images
+            1000 | 1002..=1007 | 1010 | 1011 | 1015 | 1016 | 1034..=1036 | 1039 | 1042 => private,
+            1047..=1049 | 1070 | 2004 | 2026 | 2027 | 2031 | 2048 => private,
+            _ => false,
+        })
+    })
 }
 
 /// The number that `digits` hold, or `None` for one that a terminal can take for another.
@@ -571,8 +580,21 @@ mod tests {
             ("\x1b[?2l\x1b[?25;2l", "\x1b[?2\x18\x1b[?25;2\x18"),
             ("\x1b[?38h\x1b[4;2h", "\x1b[?38\x18\x1b[4;2\x18"),
             ("\x1b[?3h\x1b[?1001h", "\x1b[?3\x18\x1b[?1001\x18"),
+            (
+                "\x1b[?2027;9999h\x1b[?4h\x1b[?5i",
+                "\x1b[?2027;9999\x18\x1b[?4h\x1b[?5\x18",
+            ),
             // A mark that is not at the start
             ("\x1b[1>2m", "\x1b[1>2\x18"),
+            // Escape as Ctrl+\, a mode of the other kind, and control characters that show
+            (
+                "\x1b[?7728h\x1b[25l\x1b[3h",
+                "\x1b[?7728\x18\x1b[25\x18\x1b[3\x18",
+            ),
+            (
+                "\x1b]713;a\x07\x1b]7770;1\x07",
+                "\x1b]713\x18\x1b\\\x1b]7770\x18\x1b\\",
+            ),
             ("\x1b[?65538l\x1b[?2:1l", "\x1b[?65538\x18\x1b[?2:1\x18"),
             (
                 "\x1b[?9001h\x1b[?1046l\x1b[12l",
@@ -616,7 +638,7 @@ mod tests {
             "\u{fffd}21t\u{fffd}\u{fffd}[21t".as_bytes()
         );
         for agent in [
-            "\x1b[22;0;0t\x1b[18t\x1b[23t\x1b[?2h\x1b[?25;38l\x1b[4h\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
+            "\x1b[22;0;0t\x1b[18t\x1b[23t\x1b[?1;3;4;6l\x1b[34l\x1b[32;1;1;2;2$x\x1b[4h\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
             "\x1b]2;50;a title?\x07\x1b]150;?\x07é",
             "\x1bP$q q\x1b\\\x1bP$qm\x1b\\\x1bP+q4d73;524742\x1b\\\x1b_Gt=d,f=100;aQ==;t=s\x1b\\",
             "\x1bP0;1;0q\"1;1;6;6#0;2;0;0;0\n#0!6~-\x1b\\\x1b_Gi=1,a=q;\x1b\\",
@@ -726,14 +748,14 @@ mod tests {
         let mut state = OutputState::default();
         state.process(b"\x1b[?1006h");
         assert!(!state.sgr_mouse(), "an encoding alone asks for no reports");
-        state.process(b"\x1b[?1002;1006;69h\x1b[?25l\x1b[?1000h\x1b[?1000l");
+        state.process(b"\x1b[?1002;1006;69;2004h\x1b[?25l\x1b[?1000h\x1b[?1000l");
         assert!(state.sgr_mouse());
         let mut output = Vec::new();
         state.restore_modes(&mut output);
         let text = String::from_utf8(output).unwrap();
         assert!(text.starts_with("\x1b[?9l"));
         assert!(
-            text.ends_with("\x1b[?1002h\x1b[?1006h\x1b[?69h\x1b[?25l"),
+            text.ends_with("\x1b[?1002h\x1b[?1006h\x1b[?69h\x1b[?2004h\x1b[?25l"),
             "{text:?}"
         );
         state.process(b"\x1bc");
@@ -743,7 +765,7 @@ mod tests {
         assert!(
             String::from_utf8(output)
                 .unwrap()
-                .ends_with("\x1b[?69l\x1b[?25h")
+                .ends_with("\x1b[?2004l\x1b[?25h")
         );
     }
 

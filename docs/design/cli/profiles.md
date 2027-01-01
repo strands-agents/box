@@ -323,14 +323,20 @@ tmux's passthrough is such a string. What is inside goes to the terminal around 
 where the cursor is, and tmux reads it in its own way. Its own setting for it, `allow-passthrough`, is off
 unless the user turns it on.
 
-The agent's output could also take the view, its key, or the line about policy off from the user: a terminal
-can lock its keyboard, send what follows to a printer, or read `box`'s own sequences as text. So of the
-control sequences (`CSI`) only those pass that programs draw with, ask with, or set a mode with
-(`OutputState::control`), and the others end with CAN. Of the window operations (`CSI t`), the reports of place
-and size and a saved title pass, so an agent can't resize, move or minimize the window. Programs set many
-modes, so the modes are a list of what is stopped (`OutputState::mode`): the keyboard lock, local echo, 132
-columns, the VT52 and Tektronix terminals, clicks that wait for the program, keys in the form of Windows, and
-no alternate screen. After an ESC, only the sequences of `ESCAPES` pass.
+The agent's output could also take the view, its key, or the line about policy off from the user. A terminal
+can lock its keyboard, send Ctrl+\\ for the Escape key, print what follows, or read `box`'s own sequences as
+text. So only what programs use passes, and the rest ends with CAN:
+
+- Of the control sequences (`CSI`), those that programs draw with or ask with (`OutputState::control`). Of the
+  window operations (`CSI t`), the reports of place and size and a saved title, so an agent can't resize, move
+  or minimize the window.
+- Of the modes, those of `settable`. Keys, the mouse, the screen and its updates are among them.
+- After an ESC, the sequences of `ESCAPES`.
+- Of the commands (`OSC`), all but those for a font. Programs use many, and a terminal skips one that it
+  doesn't know.
+
+The view also starts with an empty screen, no open link, and marked pastes, so that nothing of the agent's
+lies over it and no paste is taken for keys.
 
 What the user does with the window reaches the agent as before. Of the 1,617 control strings in the terminfo
 entries of 12 terminals, such as xterm, VTE, Alacritty, foot and tmux, the filter stops those for a printer,
