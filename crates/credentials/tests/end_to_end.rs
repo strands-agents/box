@@ -1642,6 +1642,65 @@ fn a_header_env_route_redacts_only_the_literal_secret() {
     }
 }
 
+/// Known limit of the response scrub, not a goal: it compares bytes and reads no format, so with
+/// each `secret.placement` a credential in JSON or HTML notation is kept, in a header value and a
+/// body.
+#[test]
+fn a_credential_in_json_or_html_notation_is_kept_with_every_placement() {
+    for (var, secret, inject, as_stored, other_forms) in [
+        (
+            "E2E_NOTATION_HEADER",
+            "fake-key/ab+c1",
+            header("Bearer {}"),
+            "fake-key/ab+c1",
+            vec![
+                r"fake-key\/ab+c1",
+                r"fake-key/ab\u002Bc1",
+                r"fake-key/ab\u002bc1",
+                r"fake-key\u002Fab\u002Bc1",
+                "fake-key&#x2F;ab+c1",
+            ],
+        ),
+        (
+            "E2E_NOTATION_QUOTE",
+            r#"fake-"key\1"#,
+            header("Bearer {}"),
+            r#"fake-"key\1"#,
+            vec![r#"fake-\"key\\1"#, r"fake-\u0022key\u005C1"],
+        ),
+        (
+            "E2E_NOTATION_NON_ASCII",
+            "fake-k\u{e9}y-42",
+            header("Bearer {}"),
+            "fake-k\u{e9}y-42",
+            vec![r"fake-k\u00e9y-42", r"fake-k\u00E9y-42", "fake-k&#233;y-42"],
+        ),
+        (
+            "E2E_NOTATION_QUERY",
+            "fake-key/ab+c1",
+            InjectMode::query_param("api_key").unwrap(),
+            "fake-key%2Fab%2Bc1",
+            vec![r"fake-key\/ab+c1", r"fake-key/ab\u002Bc1"],
+        ),
+        (
+            "E2E_NOTATION_BASIC",
+            "fake-user:fake/pass+0123",
+            InjectMode::basic_auth(),
+            "fake/pass+0123",
+            vec![r"fake-user:fake\/pass+0123", r"fake\/pass\u002B0123"],
+        ),
+    ] {
+        // The form the route does list is replaced, so the route is scanned.
+        let listed = scrubbed_echo(var, secret, inject.clone(), as_stored);
+        assert_eq!(listed, ["echo [REDACTED] end"; 4], "{as_stored}");
+        for echo in other_forms {
+            let kept = format!("echo {echo} end");
+            let scrubbed = scrubbed_echo(var, secret, inject.clone(), echo);
+            assert_eq!(scrubbed, [kept.as_str(); 4], "{echo}");
+        }
+    }
+}
+
 /// Answer a request on an `env://` route holding `secret` with `cookies` as `Set-Cookie` values,
 /// and return what each response scrub leaves: the streamed header values, and the whole-response
 /// edits.
