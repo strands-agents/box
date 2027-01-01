@@ -19,6 +19,9 @@ fn main() {
         ["cgroup"] => println!("cgroup={}", own_cgroup()),
         ["fork", most] => fork(most.parse().unwrap_or_else(|_| usage())),
         ["memory", mebibytes] => memory(mebibytes.parse().unwrap_or_else(|_| usage())),
+        ["freeable-memory", mebibytes] => {
+            freeable_memory(mebibytes.parse().unwrap_or_else(|_| usage()))
+        }
         ["spin", millis] => spin(millis.parse().unwrap_or_else(|_| usage())),
         ["bus", uid] => bus(uid),
         _ => usage(),
@@ -32,7 +35,8 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: box-resource-probe cgroup | fork <most> | memory <MiB> | spin <ms> | bus <uid>"
+        "usage: box-resource-probe cgroup | fork <most> | memory <MiB> | freeable-memory <MiB> | \
+         spin <ms> | bus <uid>"
     );
     std::process::exit(2)
 }
@@ -100,6 +104,30 @@ fn memory(mebibytes: usize) {
         }
     }
     println!("TOOK_ALL={}", held.len());
+}
+
+/// Take `mebibytes` of memory one mebibyte at a time, and let the kernel take each one back when it
+/// needs room.
+#[cfg(target_os = "linux")]
+fn freeable_memory(mebibytes: usize) {
+    const SIZE: usize = 1 << 20;
+    for _ in 0..mebibytes {
+        // SAFETY: a new private mapping, written inside its bounds and not used again.
+        unsafe {
+            let pages = libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(pages, libc::MAP_FAILED);
+            libc::memset(pages, 1, SIZE);
+            assert_eq!(libc::madvise(pages, SIZE, libc::MADV_FREE), 0);
+        }
+    }
+    println!("TOOK_ALL={mebibytes}");
 }
 
 /// Keep one CPU busy for `millis` milliseconds of wall time, then report it.
