@@ -1799,7 +1799,7 @@ mod tests {
     }
 
     /// End a run whose terminal sent `before` earlier, `after` the agent's last questions, and answers each
-    /// of them `late`.
+    /// of them `late`, while the user types a k.
     fn late_answer(before: &[u8], after: Duration, late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
@@ -1820,7 +1820,7 @@ mod tests {
                 session.screen.process(&byte);
                 if asked.ends_with(b"\x1b[6n") {
                     let (row, column) = session.screen.screen().cursor_position();
-                    answers.extend(format!("\x1b[{};{}R", row + 1, column + 1).bytes());
+                    answers.extend(format!("k\x1b[{};{}R", row + 1, column + 1).bytes());
                 }
             }
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
