@@ -140,7 +140,16 @@ const REFUSED_WITH_A_REASON: &[&str] = &[
 const RUN: &str = "run";
 
 /// The keys of an agent pack's `[run]`.
-const AGENT_RUN_KEYS: &[&str] = &["command", "dependency", "file-watching", "when"];
+const AGENT_RUN_KEYS: &[&str] = &[
+    "command",
+    "dependency",
+    "file-watching",
+    AGENT_TOOLS,
+    "when",
+];
+
+/// The key of an agent pack's `[run]` that names the tools whose program the agent starts itself.
+const AGENT_TOOLS: &str = "tools";
 
 /// The keys of a tool pack's `[run]`.
 const TOOL_RUN_KEYS: &[&str] = &[
@@ -1487,7 +1496,11 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     }
     refuse_unknown_keys(&layer.table, &[PROFILE_HEADER], &["name"])?;
     refuse_unknown_keys(&layer.table, &["storage"], STORAGE_KEYS)?;
-    refuse_unknown_keys(&layer.table, &["agent"], AGENT_KEYS)?;
+    let mut agent_keys = AGENT_KEYS.to_vec();
+    if is_agent_pack(&layer.table) {
+        agent_keys.push(AGENT_TOOLS);
+    }
+    refuse_unknown_keys(&layer.table, &["agent"], &agent_keys)?;
     refuse_unknown_keys(&layer.table, &["agent", "filesystem"], FILESYSTEM_KEYS)?;
     if let Some(toml::Value::Table(tools)) = layer.table.get("tool") {
         for name in tools.keys() {
@@ -3436,6 +3449,7 @@ fn lift_agent_pack(table: &mut toml::Table) -> Result<(), Refusal> {
     }
     let agent: toml::Table = AGENT_KEYS
         .iter()
+        .chain([&AGENT_TOOLS])
         .filter(|key| **key != "ingress")
         .filter_map(|key| table.remove(*key).map(|value| ((*key).to_string(), value)))
         .collect();
@@ -3826,12 +3840,14 @@ fn replace_pack_ingress(rows: &mut Vec<toml::Value>) {
 }
 
 /// Whether the list at `at` joins across profiles: a filesystem list, an MCP server's `mach` list,
-/// `dependency`, `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
+/// `dependency`, the agent's `tools`, `[storage] directories`, or `[[storage.files]]`. Every other
+/// list is replaced, so `command` keeps its order.
 fn joins(at: &[String]) -> bool {
     is_filesystem_list(at)
         || is_receive_mounts(at)
         || at.last().is_some_and(|key| key == "dependency")
         || at == ["storage", "directories"]
+        || at == ["agent", AGENT_TOOLS]
         || matches!(at, [tool, _, storage, list] if tool == "tool" && storage == "storage" && (list == "directories" || list == "files"))
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]

@@ -65,6 +65,9 @@ pub struct Tools {
     pub skipped: Vec<(String, String)>,
     /// Each absent path or helper of a kept tool, as `(tool, path)`.
     pub dropped: Vec<(String, String)>,
+    /// Each kept tool that `[run] tools` names, and whether the agent starts its program itself, with
+    /// no policy decision. It does not when a tool grammar decides each start of that program.
+    pub agent_starts: Vec<(String, bool)>,
     /// The tools that only a tool pack's `extend` brings in, which the compose step leaves out
     /// of the box once the tools that extend them have their tables.
     pub(crate) hidden: Vec<String>,
@@ -480,14 +483,8 @@ fn locate(
         let named = |why| format!("its helper {helper}: {why}");
         let (spelling, real) = find(helper, sources, writable).map_err(named)?;
         line_paths.extend(self::line_paths(&real, writable).map_err(named)?);
-        // The name in its real folder: `/bin/cc` is `/usr/bin/cc` where `/bin` is a link.
-        let name = spelling
-            .parent()
-            .and_then(canonical)
-            .zip(spelling.file_name())
-            .map_or_else(|| real.clone(), |(folder, file)| folder.join(file));
+        helper_names.push(name_in_its_real_folder(&spelling).unwrap_or_else(|| real.clone()));
         helpers.push(real);
-        helper_names.push(name);
     }
     Ok((
         Found {
@@ -775,6 +772,65 @@ pub(crate) fn installation_reads(
     Ok(())
 }
 
+/// Let the agent start the program of each kept tool that its pack's `[run] tools` names, under the
+/// name that `PATH` found: a read grant on that name, an exec grant on its real file, and its folder
+/// last on the agent's `PATH`, so no name that resolved before resolves to another program. Box Core
+/// refuses a grant that another one of the agent covers, so such a grant is left out. A program
+/// whose starts a tool grammar decides stays with the box's shell, whichever tool table names it.
+pub(crate) fn let_the_agent_start(resolved: &mut Resolved, tools: &mut Tools, home: &Path) {
+    let expand = |entry: &String| crate::host::expand_home(home, Path::new(entry));
+    let covers = |entry: &String, path: &Path| {
+        crate::host::within(path, &crate::host::resolved(&expand(entry)))
+    };
+    let named = std::mem::take(&mut resolved.agent.tools);
+    let governed: Vec<PathBuf> = resolved
+        .tool
+        .values()
+        .filter(|tool| tool.grammar.is_some())
+        .filter_map(|tool| tool.command.first())
+        .map(|program| crate::host::resolved(Path::new(program)))
+        .collect();
+    for found in tools
+        .found
+        .iter()
+        .filter(|found| named.contains(&found.name))
+    {
+        let opened = !governed.contains(&found.identity);
+        tools.agent_starts.push((found.name.clone(), opened));
+        if !opened {
+            continue;
+        }
+        let name =
+            name_in_its_real_folder(&found.spelling).unwrap_or_else(|| found.identity.clone());
+        let program = &found.identity;
+        let filesystem = &mut resolved.agent.filesystem;
+        let reads: Vec<String> = [&filesystem.read[..], &filesystem.read_file].concat();
+        let reads_at = |path: &Path| reads.iter().any(|entry| covers(entry, path));
+        if reads_at(&name) {
+            // The folder of a link reads the link and not its real file.
+            if !reads_at(program) {
+                filesystem.read.push(program.display().to_string());
+            }
+        } else if !reads.iter().any(|entry| expand(entry) == name) {
+            // A grant on a link reads its real file too.
+            for list in [&mut filesystem.read, &mut filesystem.read_file] {
+                list.retain(|entry| expand(entry) != *program);
+            }
+            filesystem.read.push(name.display().to_string());
+        }
+        if !filesystem.exec.iter().any(|entry| covers(entry, program)) {
+            filesystem.exec.push(program.display().to_string());
+        }
+        let folder = name.parent().unwrap_or(&name).display().to_string();
+        if let Some(path) = resolved.agent.env.get_mut("PATH")
+            && !path.split(':').any(|entry| entry == folder)
+        {
+            path.push(':');
+            path.push_str(&folder);
+        }
+    }
+}
+
 /// Skip each kept tool whose program, a helper, or a path that a `#!` line of them names lies under a
 /// write grant of the run, and each tool whose interpreter that skips.
 pub(crate) fn refuse_under_writes(resolved: &mut Resolved, tools: &mut Tools, home: &Path) {
@@ -845,6 +901,12 @@ pub(crate) fn refuse_under_writes(resolved: &mut Resolved, tools: &mut Tools, ho
             .skipped
             .push((format!("{} ({})", found.name, found.pack), why));
     }
+}
+
+/// `spelling` with its folder's links followed and its own kept, as Box Core takes a link:
+/// `/bin/cc` is `/usr/bin/cc` where `/bin` is a link.
+fn name_in_its_real_folder(spelling: &Path) -> Option<PathBuf> {
+    Some(canonical(spelling.parent()?)?.join(spelling.file_name()?))
 }
 
 /// The folder where `PATH` found a program through a link, as `PATH` spells it and as the kernel

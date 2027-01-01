@@ -549,7 +549,7 @@ extend = ["@box/base"]
 | Tables | Merge key by key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces the whole inherited table when that table has `program`. The inherited grammar and tool-pack source are removed with it. |
 | Operator commands | A command without `program` in an operator pack (a name without `@box/`) replaces a shipped program-form tool in either order. Each shipped table and grammar for that tool is omitted, including separate additions to it. Other tool tables and other pack settings keep the normal merge rules. |
-| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
+| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, an agent pack's `[run] tools`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
 | Strings, numbers, booleans | The later file wins. |
 | Inputs | See [One input in two packs](#one-input-in-two-packs). |
 | Copies | Two `[[storage.files]]` rows without a `when`, with one `target` or with one target inside the other, stop the load, and the error names both files. Two rows that both apply, where one has a `when`, stop the run, and the error names both targets and the input that turns the row off. So a profile cannot replace or remove a pack's copy while it applies. A pack that lets an operator turn a copy off gives it a `when` on a `bool` input, and a profile that turns it off can copy to that target itself. |
@@ -622,6 +622,17 @@ An agent pack is a pack of kind `agent`. When `box` loads it, `box` (`lang::lift
 2. Moves the keys of `[run]`, `[env]`, and `[filesystem]` into `[agent]`. Every other table
    stays where it is, such as `[storage]`, `[[mcp-servers]]`, `[egress.<name>]`, and
    `[tool.<name>]`.
+
+`tools` of `[run]` names tools whose program the agent starts itself. The key adds no tool: the profile
+picks the tools. After every check has dropped the tools that the host lacks or that a write grant
+reaches, `tool::let_the_agent_start` gives the agent the program of each one that is left, under the
+name that `PATH` found, which can be a link to a file of another name. It puts that name's folder last
+on the agent's `PATH`, so the folder's other programs replace no name that the agent resolved before. Box Core
+stops a run whose agent has one grant twice, so a grant that another one of the agent covers, such as
+an `exec` on the program's folder, is left out. A program that has a tool grammar is not opened,
+whichever tool table names it: the grammar's `Tool::<name>` rules decide each start in the box's shell,
+and nothing decides a start in the agent's own sandbox. `Tools::agent_starts` holds both kinds, and
+`box profile show` prints them.
 
 The load checks run on the moved table, so a refusal names the full key, such as `[agent]
 command`, and `Refusal::in_file` finds its line under `[run]` or the top-level table. A profile
