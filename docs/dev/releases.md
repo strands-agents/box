@@ -13,6 +13,26 @@ The [CLI macOS release guide](macos-release-cli.md) describes the CLI's package,
 
 ## Choose a version
 
+Use the [Box versioning policy](../../VERSIONING.md) to choose the next `major.minor.patch` version for both products.
+Compare the changes since the latest stable tag. Mark a breaking change with `!` before the colon in the pull request title.
+For example, `feat(cli)!: remove --policy from box profile create` would break scripts that use the flag.
+Choose `0.5.0` after `0.4.2` during preview, or `2.0.0` after `1.2.3` once Box guarantees compatibility within a major version.
+The squash merge preserves the title on `main`.
+
+Before publication, fetch the tags and review the changes on `main` since the latest stable tag.
+Set `previous_tag` to that tag (for example, `v0.4.2`) and `release_sha` to the commit you plan to publish.
+The first command lists all merged subjects. The second shows only titles marked as breaking.
+
+```sh
+git log --first-parent --format='%s' "$previous_tag..$release_sha"
+git log --first-parent --format='%s' "$previous_tag..$release_sha" | grep -E '^[a-z]+(\([^)]+\))?!:'
+```
+
+Check unmarked changes against the versioning policy, too. For each breaking change, prepare a note that names the affected users, what changes for them, and how to upgrade.
+For a security fix that closes unintended access, name the operation Box now refuses even when the fix ships in a patch.
+
+### Release tags and platforms
+
 Every release, stable or prerelease, publishes macOS Apple silicon and the Amazon Linux 2023 ARM64 archives of both products.
 The workflow also publishes the Linux x86-64 archives of both products by default. Set `publish_linux_x86=false` to omit them.
 
@@ -79,6 +99,10 @@ Box Core's signing job and the CLI's signing job both run in the protected `maco
 Approve the signing environment when requested, then approve `release-gate` after the checks pass.
 The workflow creates the tag and publishes the verified bundle from that run.
 A new run rebuilds the package. Keep the hashes from the publication run.
+
+If you prepared upgrade or security notes, open the published tag on the repository's **Releases** page and select **Edit release**.
+Add the notes above the existing installation instructions, keep the download links and checksums, and select **Update release**.
+Open the published release again and verify that users can read the notes and the installation instructions together.
 
 By default, every release publishes these files, with the selected tag in place of `<tag>`:
 

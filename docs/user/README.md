@@ -1,9 +1,10 @@
 # Box Core guide
 
 Box Core runs an agent, or another command, under an operator's policy, with operating system
-enforcement. You configure it with `box.toml` and `policy.dw`, which are Box Core's stable
-interface: programs, including the `box` CLI, build on them. To run a coding agent with profiles
-and packs instead, read the [Box CLI guide](../cli/README.md).
+enforcement. If you run Core directly, you supply the run configuration in `box.toml` and the
+policy in `policy.dw`. The `box` CLI generates `box.toml` from a profile. This internal file
+format can change between releases. To run a coding agent with profiles and packs, read the
+[Box CLI guide](../cli/README.md).
 
 - [`getting-started.md`](./getting-started.md): download Box Core, then write and run a box for an agent.
   Start here.

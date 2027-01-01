@@ -99,6 +99,7 @@ To see how it all fits together, read [How Box works](docs/cli/how-box-works.md)
   agent `Run box help agent and follow it to create a profile.`
 - [Troubleshooting](docs/cli/troubleshooting.md): what an error means, and how to fix it.
 - [Command reference](docs/cli/cli.md): every command and flag.
+- [Versioning and compatibility](VERSIONING.md) explains what major, minor, and patch releases mean for Box upgrades.
 - [Limitations](docs/cli/limitations.md): what a box doesn't protect you from. Read this before you
   trust a run with work that matters.
 - [Design guide](docs/design/README.md): how Box works inside, and why.
@@ -106,8 +107,9 @@ To see how it all fits together, read [How Box works](docs/cli/how-box-works.md)
 ## Box Core
 
 Box Core is the engine under `box`. You can run it yourself, on your own machine or a cloud host, or
-embed it in a Rust application. Instead of a profile, you describe each box in `box.toml` and its
-policy in `policy.dw`. To download Box Core into `./box-core`:
+embed it in a Rust application. The CLI reads your profile and generates `box.toml` for Core.
+If you run Core directly, you can supply this internal configuration file and its `policy.dw` file.
+The `box.toml` format can change between releases. To download Box Core into `./box-core`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/download.sh | sh
