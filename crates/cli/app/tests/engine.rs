@@ -673,6 +673,7 @@ struct RunInAShell {
     written: Vec<u8>,
     /// What the terminal answers, and when: like a slow connection, a while later and in order.
     answers: std::sync::mpsc::Sender<(Instant, String)>,
+    answers_after: Duration,
 }
 
 impl RunInAShell {
@@ -725,6 +726,7 @@ impl RunInAShell {
             screen: vt100::Parser::new(40, 200, 0),
             written: Vec::new(),
             answers,
+            answers_after: Duration::from_millis(100),
         };
         run.step("", "shell> ", false);
         let line = format!("{before} \"$BOX\" run probe -- -c \"$SCRIPT\"\n");
@@ -755,10 +757,15 @@ impl RunInAShell {
     /// Press Ctrl+Z, and wait until the shell says that the run stopped, also where it said so before. `box`
     /// drops what is typed earlier, with the answers that the terminal still owes the agent.
     fn pause(&mut self) {
+        self.step_anew("\x1a", "Stopped");
+    }
+
+    /// Type `keys` and wait for a `needle` that comes after them, also where one is on the screen already.
+    fn step_anew(&mut self, keys: &str, needle: &str) {
         let before = self.written.len();
-        self.step("\x1a", "Stopped", false);
-        self.receive("a new stop", |run| {
-            String::from_utf8_lossy(&run.written[before..]).contains("Stopped")
+        self.step(keys, needle, false);
+        self.receive(needle, |run| {
+            String::from_utf8_lossy(&run.written[before..]).contains(needle)
         });
     }
 
@@ -779,7 +786,7 @@ impl RunInAShell {
                 if self.written.ends_with(b"\x1b[6n") {
                     let (row, column) = self.screen.screen().cursor_position();
                     let answer = format!("\x1b[{};{}R", row + 1, column + 1);
-                    let at = Instant::now() + Duration::from_millis(100);
+                    let at = Instant::now() + self.answers_after;
                     self.answers.send((at, answer)).unwrap();
                 }
             }
@@ -865,6 +872,28 @@ fn a_pause_makes_an_agent_that_draws_in_line_draw_once() {
         }
         run.step("\n", "GOT typed", false);
     }
+}
+
+/// **What the agent wrote before a pause is no drawing after it**, so an agent that draws only for a change of
+/// its window still does.
+#[test]
+fn an_agent_draws_again_after_a_pause_that_cut_its_output() {
+    // it writes each second between the first pause and the second
+    let agent = r#"
+trap 'echo RESIZED' WINCH
+trap 'pauses=$((pauses + 1))' CONT
+echo READY
+while ! IFS= read -r -t 1 line; do if [ "$pauses" = 1 ]; then echo late; fi; done
+echo "GOT $line"
+"#;
+    let mut run = RunInAShell::start("", agent, false);
+    run.pause();
+    run.step("clear; fg\n", "late", false);
+    // `box` reads nothing of the agent while it waits for this
+    run.answers_after = Duration::from_millis(2500);
+    run.pause();
+    run.step_anew("clear; fg\n", "RESIZED");
+    run.step("hello!\n", "GOT hello", false);
 }
 
 /// **An agent that prints without a break can't put a pause off.**

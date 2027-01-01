@@ -46,7 +46,7 @@ const UNREAD_LIMIT: usize = 16 * 1024 * 1024;
 const POLICY_NOTICE: Duration = Duration::from_secs(2);
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
-/// The time that an agent below the shell's lines gets to draw for itself after a pause.
+/// The longest wait after a pause for what the agent wrote before it, and then for a drawing of its own.
 const REDRAW_WAIT: Duration = Duration::from_millis(300);
 
 pub(super) fn attached() -> bool {
@@ -454,6 +454,9 @@ fn relay(
     let mut nudge: Option<Instant> = None;
     // When an agent that draws nothing for itself after a pause gets a change of its window.
     let mut redraw: Option<Instant> = None;
+    // The agent since `fg`, still stopped until what it wrote before the pause is read. The rest of a write
+    // that the pause cut comes after that, and counts as a drawing.
+    let mut paused: Option<(Instant, suspend::Paused)> = None;
     let mut panel: Option<BannerFrame> = None;
     let mut pending_files = None;
     let mut pending_copy = None;
@@ -607,15 +610,13 @@ fn relay(
                 suspending.take_if(|(at, _)| may_open(&terminal.output_state, *at))
         {
             told = None;
-            if !pause(terminal, &mut output, master, signals)? {
+            redraw = None;
+            let agent = pause(terminal, &mut output, master, signals)?;
+            paused = agent.map(|agent| (Instant::now(), agent));
+            if paused.is_none() {
                 // Nothing here touches the terminal any more
                 pending_input.close();
                 finishing = true;
-            } else if terminal.output_state.alternate().is_some() {
-                nudge_child(master, terminal.size, &mut nudge)?;
-            } else {
-                // A second drawing below the shell's lines would clear them
-                redraw = Some(Instant::now() + REDRAW_WAIT);
             }
         }
         // A policy key acts only once the view shows its result. A key pressed while the view
@@ -828,6 +829,18 @@ fn relay(
         if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
             return Err(io::Error::other("terminal descriptor closed"));
         }
+        // a job of the agent in a group of its own was never stopped, and can print without an end
+        let may_continue =
+            |at: &Instant| fds[0].revents & libc::POLLIN == 0 || at.elapsed() >= REDRAW_WAIT;
+        if let Some((_, agent)) = paused.take_if(|(at, _)| may_continue(at)) {
+            drop(agent);
+            if terminal.output_state.alternate().is_some() {
+                nudge_child(master, terminal.size, &mut nudge)?;
+            } else {
+                // A second drawing below the shell's lines would clear them
+                redraw = Some(Instant::now() + REDRAW_WAIT);
+            }
+        }
         if phase == DisplayPhase::Ready && output.is_empty() && fds[2].revents == 0 {
             phase = DisplayPhase::Agent;
             diagnostics.started();
@@ -1001,14 +1014,15 @@ fn close_view(
     Ok(())
 }
 
-/// Pause the run until the shell's `fg`, and give the host back the agent's modes. Return false when the
-/// run ends instead, also by one of `signals` that came since the key, and leave the terminal to the shell.
+/// Pause the run until the shell's `fg`, give the host back the agent's modes, and return the agent, which
+/// is still stopped. Return `None` when the run ends instead, also by one of `signals` that came since the
+/// key, and leave the terminal to the shell.
 fn pause(
     terminal: &mut Terminal,
     output: &mut Vec<u8>,
     master: &File,
     signals: suspend::Signals,
-) -> io::Result<bool> {
+) -> io::Result<Option<suspend::Paused>> {
     let mut leave = terminal.output_state.leave();
     if terminal.output_state.alternate().is_none() {
         // below the agent's last lines, which can lie under its cursor
@@ -1022,7 +1036,7 @@ fn pause(
     );
     terminal.hand_back()?;
     // Last, because a program in a sandbox waits only some seconds for the agent to read what it prints
-    let _paused = suspend::Paused::stop(master);
+    let paused = suspend::Paused::stop(master);
     let resumed = suspend::wait_for_fg(signals, terminal.input.as_raw_fd())?;
     if resumed {
         terminal.original = termios::tcgetattr(&terminal.input)?;
@@ -1034,7 +1048,7 @@ fn pause(
         // SAFETY: a change of one signal's action.
         unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
     }
-    Ok(resumed)
+    Ok(resumed.then_some(paused))
 }
 
 /// Make a full-screen agent redraw, with a window one row shorter until `nudge`.
