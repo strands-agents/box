@@ -109,17 +109,15 @@ aws sts get-caller-identity
 `your-profile` is a profile in `~/.aws/config` or `~/.aws/credentials`, not the Box profile from
 step 2.
 
-If that AWS profile signs in with AWS IAM Identity Center (SSO) or `aws login`, the box can't read
-it yet. Sign in, and export its temporary keys in this terminal:
+If that AWS profile signs in with AWS IAM Identity Center (SSO) or `aws login`, sign in before you start the
+box:
 
 ```sh
 aws sso login   # or: aws login
-eval "$(aws configure export-credentials --format env)"
 ```
 
-The keys end with the sign-in session, so run this again in each new terminal and after you sign
-in again. To skip the export, keep the sign-in in
-[the credentials daemon](credentials.md#the-credentials-daemon) instead.
+The box asks the AWS CLI for the profile's keys, and the sign-in itself stays outside. When it ends, sign in
+again in any terminal, and the box goes on.
 [AWS credentials](credentials.md#aws-credentials) says which AWS profiles work. To
 sign in with a Bedrock API key instead, see
 [Sign in with a Bedrock API key](../../resources/packs/bedrock/README.md#sign-in-with-a-bedrock-api-key).
@@ -195,7 +193,7 @@ box run claude -- --continue
 
 | What you see | What to do |
 | --- | --- |
-| `AWS default credential chain resolved no credentials` | Set `AWS_PROFILE`, or export the SSO keys, in this terminal (step 3). |
+| `AWS default credential chain resolved no credentials` | Set `AWS_PROFILE` in this terminal (step 3). |
 | `credential variable AWS_BEARER_TOKEN_BEDROCK is not set` | The profile signs in with a key. Make the key in this terminal ([Sign in with a Bedrock API key](../../resources/packs/bedrock/README.md#sign-in-with-a-bedrock-api-key)). |
 | Claude Code starts, but after you give it a task it says `API error` and keeps retrying | Check the model ID from step 3. |
 | A `403` error from the model | Check the sign-in from step 3. With a key, make a new one for the profile's region. If that doesn't help, work through [Every model request fails with 403](../../resources/packs/bedrock/README.md#every-model-request-fails-with-403). |

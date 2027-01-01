@@ -55,9 +55,9 @@ where you run `box run`. So on a cloud machine, `aws://` can sign as the machine
 box prints a warning about it. Box's [credential sources](../user/egress.md#credential-sources)
 lists the profile forms and the full order.
 
-Neither form signs with an AWS SSO or `aws login` profile. To sign in that way, keep the sign-in in
-[the credentials daemon](#the-credentials-daemon), or export its temporary keys
-([AWS credentials resolve to nothing](troubleshooting.md#aws-credentials-resolve-to-nothing)).
+A profile that signs in with AWS SSO or `aws login` works too. The box asks the AWS CLI on your machine for
+the profile's keys, and asks again before they expire. The sign-in itself stays outside, so sign in with
+`aws sso login` or `aws login` first. With such a sign-in, a box that can write `~/.aws` doesn't start.
 
 Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
 can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or

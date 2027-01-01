@@ -565,19 +565,22 @@ terminal window? An `export` lasts only in the window you ran it in. Run the `ex
 AWS default credential chain resolved no credentials
 ```
 
-A route with `aws://` found no AWS credentials, or the AWS profile signs in with SSO or `aws login`,
-which the box doesn't read. Export the profile's temporary keys in the shell where you run
-`box run`. A route that names an AWS profile, such as `aws://your-profile`, also needs its
-`secret.ref` set to `aws://` with no profile name
-([`aws://` credentials](credentials.md#aws-credentials)):
+A route with `aws://` found no AWS credentials. Set `AWS_PROFILE` in the shell where you run `box run`, and
+check the profile with `aws sts get-caller-identity`.
+
+When the profile signs in with SSO or `aws login`, the message also says what the AWS CLI said, and which
+command signs you in again:
 
 ```sh
-eval "$(aws configure export-credentials --profile your-profile --format env)"
+aws sso login --profile your-profile   # or: aws login --profile your-profile
 ```
 
-The keys expire with the SSO session, so a later run needs a fresh export. To sign in with SSO
-without an export, keep the sign-in in
-[the credentials daemon](credentials.md#the-credentials-daemon).
+If it says that `aws` is not found, install the AWS CLI. If the box can write the folder that holds `aws`,
+such as a project's `.venv/bin`, install it in another folder on your `PATH`.
+
+If it says `No module named 'awscli'`, your AWS CLI came from `pip install --user`. `box` starts it without the Python
+packages of your home folder, because a box can sometimes write there. Install the AWS CLI with AWS's own
+installer, Homebrew, or `pipx`.
 
 ### The credentials daemon refuses the run
 

@@ -16,7 +16,7 @@ what `aws` lets the box do, and saves your answer in the profile, even when it's
 
 The agent never sees your AWS credentials or your key.
 [Connect to Bedrock](../../../docs/cli/getting-started.md#3-connect-to-bedrock) shows how to set
-up `aws`, including an SSO or `aws login` profile, which the box can't read directly.
+up `aws`, including an SSO or `aws login` profile.
 [Sign in with a Bedrock API key](#sign-in-with-a-bedrock-api-key) shows `api-key`.
 
 To sign with one named AWS profile, whatever `AWS_PROFILE` says, keep `aws` and add this to

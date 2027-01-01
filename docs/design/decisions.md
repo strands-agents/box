@@ -2791,7 +2791,7 @@ broken config after the box starts. Do not delete one because the other exists.
 `aws://PROFILE` and a bare `aws://` both resolve through the AWS SDK credential providers, so they
 share one capability, but through different providers so the audit never lies. `aws://PROFILE`
 resolves only the named profile, through a profile provider: it reads that profile's static keys,
-`credential_process`, assume-role, or web identity, never the ambient `AWS_*` keys or instance
+`credential_process`, assume-role, web identity, or sign-in, never the ambient `AWS_*` keys or instance
 metadata, and a missing profile is refused rather than falling through to the ambient identity. A
 bare `aws://` resolves the default credential provider chain: the environment, the profile files,
 web identity, the container endpoint, then instance metadata. A named profile records its own
@@ -2810,8 +2810,11 @@ credential path; the box crate injecting a resolver across a seam was rejected f
 ownership. The reserved tokens `aws://@instance-role` and `aws://@container-role`, and
 `aws://default`, were rejected, the last because `default` is a real profile and the overlap would
 be a silent identity substitution. The SDK's `sso` and `credentials-login` providers are compiled
-out (`default-features = false`), so neither form resolves an AWS SSO or `aws login` profile; such a
-profile is refused, and the refusal names the missing provider.
+out (`default-features = false`). For a profile that signs in with AWS SSO or `aws login`, both forms run
+`aws configure export-credentials` as the profile's helper. It starts only for a complete sign-in, because
+the CLI goes on to other sources for one that lacks a key, and a named profile must not sign as the machine.
+The SDK's own providers were rejected: they add crates, and they put a sign-in token that reaches every
+account and role of the operator into the process, where the CLI hands over the credentials of one role.
 
 The cost: the SDK, a runtime, and a TLS stack link into the one process that holds every resolved
 plaintext; and a workload with write access to `~/.aws` can name a `credential_process` program the
@@ -2823,7 +2826,8 @@ the bare form, but it does not gate a named profile that declares `credential_pr
 operator keeps `~/.aws` unwritable by the workload. Box refuses a write grant over a file that the
 `credential_process` line names. The helper finds a bare name only in the folders of the operator's `PATH`
 that no process of the box can write. Box starts no helper that the configuration gained after the box
-started.
+started. The AWS CLI reads its configuration on each call, so for a sign-in Box also refuses a write grant on
+`~/.aws` and on the profile files, where an alias or a plugin can start a program.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom

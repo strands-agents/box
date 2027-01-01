@@ -30,7 +30,7 @@ scheme determines how Box reads and uses the secret.
 
 | | `env://NAME` | `aws://PROFILE` | `aws://` (no profile) |
 |---|---|---|---|
-| The secret comes from | The variable `NAME` in the environment of `box run` | The AWS profile `PROFILE`, resolved through the SDK (static keys, `credential_process`, assume-role, or web identity) | The AWS SDK default credential provider chain (the host's ambient identity) |
+| The secret comes from | The variable `NAME` in the environment of `box run` | The AWS profile `PROFILE`, resolved through the SDK (static keys, `credential_process`, assume-role, or web identity), or a sign-in of the AWS CLI | The AWS SDK default credential provider chain (the host's ambient identity) |
 | Box reads it | Once, at startup | On each request | On each request |
 | A process in the box gets | A placeholder in `NAME` | Placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The same placeholder AWS keys |
 | The gateway | Swaps the placeholder for the secret | Signs the request with SigV4 | Signs with SigV4, with a [warning](../user/egress.md#credential-sources) that it uses the ambient identity |
@@ -415,7 +415,7 @@ gateway replaces that signature, so the placeholder keys never reach AWS.
 **Both forms resolve through the AWS SDK on a dedicated worker thread**, because the chain is async
 and the signing path is synchronous. A bare `aws://` resolves the default chain (the host's ambient
 identity). `aws://PROFILE` resolves only the named profile, through a profile-only provider: it
-reads that profile's static keys, `credential_process`, assume-role, or web identity, never the
+reads that profile's static keys, `credential_process`, assume-role, web identity, or sign-in, never the
 ambient `AWS_*` keys or instance metadata unless the profile, or a source profile of its role,
 names the environment, the container endpoint or instance metadata as its `credential_source`, and
 a missing profile is refused rather than falling through to the ambient identity. The worker owns a
@@ -425,7 +425,7 @@ expires. A credential with no expiry is not cached: each request looks it up aga
 lookup refuses the request. When the host was restored from a snapshot or cloned since a resolve,
 the cache drops that credential and resolves again, because the old one belongs to the identity of
 the machine that took the snapshot. Each resolve is bounded by a timeout, so a stuck request cannot
-wedge the worker. The identity each form signs with, the SSO exclusion, and the writable-`~/.aws`
+wedge the worker. The identity each form signs with, the sign-ins of the AWS CLI, and the writable-`~/.aws`
 cost are stated in
 [the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view
 is in [the egress guide](../user/egress.md#credential-sources).
@@ -434,7 +434,11 @@ is in [the egress guide](../user/egress.md#credential-sources).
 [declared secret source](#routes-and-their-sources), and builds the SDK without its own. The SDK would find
 `sh` on the `PATH` of `box run` and start it in the folder where `box run` started, which is often a
 project that the workload can write. Box starts `/bin/sh` in `/`, with the operator's variables and with
-the folders of the operator's `PATH` that no process of the box can write.
+the folders of the operator's `PATH` that no process of the box can write. For a profile that signs in with
+AWS SSO or `aws login`, the helper is the AWS CLI
+([why](./decisions.md#a-bare-aws-resolves-the-default-credential-chain)). `sign_in` in
+`crates/credentials/src/sources/credential_process.rs` says when it starts, and `AWS_CLI` and
+`NAMED_CLI_FILES` there name what no process of the box can write.
 
 Before the first vault opens, the box crate judges each folder of that `PATH` against the write grants of
 every process table (`HelperPath::judge`). It leaves out a folder that one meets. `deny_write` doesn't

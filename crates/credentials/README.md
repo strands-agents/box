@@ -132,7 +132,7 @@ through one. See [Declared secret sources](#declared-secret-sources).
 | `env://NAME` | A process environment variable. A nine-name denylist refuses `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SECURITY_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_PROFILE`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `LD_PRELOAD`, and `LD_LIBRARY_PATH`, case-insensitively. | soft when the variable is unset |
 | `file:///path` | File contents, trailing newline stripped. | soft when the file is missing or unreadable |
 | `op://vault/item/field` | The authenticated 1Password CLI. | hard: `op read` returns one exit code for missing, locked, and signed-out, so there is no "absent" signal to trust |
-| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own `credential_process` runner. Not a single secret, so `Backend::resolve` rejects it. | hard |
+| `aws://profile` | Structured AWS session credentials for SigV4 signing, resolved as the named profile through the AWS SDK (static keys, assume-role, or web identity) and Box's own runner of a `credential_process`, or of the AWS CLI for a profile that signs in with AWS SSO or `aws login`. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `aws://` (no profile) | Structured AWS session credentials from the AWS SDK default credential provider chain (the host's ambient identity), driven on a worker thread and cached when it has an expiry. Not a single secret, so `Backend::resolve` rejects it. | hard |
 | `SCHEME://NAME` or `SCHEME://NAME#FIELD`, for a declared `SCHEME` | The stdout of the declared program, or one string field of it. Only `Backend::declared` resolves it. | hard: a program cannot signal "absent" |
 | `credsd://credential` on `RouteSpec::signed_aws` | Structured AWS session credentials from one `credential/get` of that credential to the credsd daemon, on each request. Not a single secret, so `Backend::resolve` rejects it. | hard |
@@ -143,9 +143,10 @@ protocol version, and with one `credential/list`, that each named credential exi
 `session_credentials` for a `signed` name or `access_token` for a `tokens` one. The client
 addresses credsd by credential name, as credsd 0.2 requires; it sends no `environment` member.
 
-`aws_helper_files(reference, folders, left_out)` answers which `credential_process` helper gives an
-`aws://` reference its credentials: the name of the AWS profile and each file that the helper's line
-names, or `None` when no helper runs. The files can be missing or symbolic links. The helper runs outside
+`aws_helper_files(reference, folders, left_out)` answers which helper gives an `aws://` reference its
+credentials: the name of the AWS profile and each file that the helper's line names, or `None` when no
+helper runs. The helper is the profile's `credential_process`, or the AWS CLI for a sign-in, whose files also
+hold what the CLI reads. The files can be missing or symbolic links. The helper runs outside
 every sandbox, so call it for each `aws://` reference before the workload starts. Keep the files,
 `folders`, and each folder of the operator's `PATH` that doesn't exist from the workload. `folders`
 becomes the `PATH` of the helper, and `left_out` holds each folder of the operator's `PATH` that a

@@ -1090,6 +1090,9 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
     const OWN: &str = "[default]\ncredential_process = ~/programs/own\n";
     const FOLDER: &str = "[default]\ncredential_process = ~/programs/own {tools}\n";
     const BINARY: &str = "[default]\ncredential_process = /usr/bin/true\n";
+    const SIGN_IN: &str = "[default]\nlogin_session = arn:aws:iam::123456789012:user/u\n";
+    const TOOL: &str = "[tool.true]\ncommand = [\"/usr/bin/true\"]\n\
+         [tool.true.filesystem]\nread = [\"~/.aws/sso/cache\"]\nwrite = [\"~/.aws/sso/cache\"]\n";
     let shell = std::fs::canonicalize("/bin/sh").expect("a shell");
     let shell = shell.display().to_string();
     let policy = permit_egress_to("api.example.test", 443);
@@ -1105,8 +1108,11 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
             "/tools/bin/aws-helper",
         ),
         ("aws-file-shell", "aws://", BINARY, &shell),
+        ("aws-file-sign-in", "aws://", SIGN_IN, "/.aws, and the"),
     ] {
-        let mut it = BesideHelper::new(name, &policy, &signed_route(secret), profiles);
+        let tool = if name == "aws-file-sign-in" { TOOL } else { "" };
+        let config = signed_route(secret) + tool;
+        let mut it = BesideHelper::new(name, &policy, &config, profiles);
         let programs = it.request.operator_home().join("programs");
         std::fs::create_dir(&programs).expect("the operator's programs");
         let (own, helper) = (programs.join("own"), it.bin.join("aws-helper"));
@@ -1123,6 +1129,14 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
                 let script = format!("#!{}\n", helper.display());
                 std::fs::write(&own, script).expect("the operator's helper");
             }
+            "aws-file-sign-in" => {
+                let tokens = it.request.operator_home().join(".aws/sso/cache");
+                std::fs::create_dir_all(tokens).expect("the sign-in");
+                // the stand-in, so that no test starts the developer's own AWS CLI
+                std::fs::copy(&helper, programs.join("aws")).expect("the operator's AWS CLI");
+                let path = format!("{}:/usr/bin:/bin", programs.display());
+                it.request = it.request.env("PATH", &path);
+            }
             "aws-file-shell" => {
                 for list in ["read_file", "write_file"] {
                     it.request = it.request.agent_list(list, &["/bin/sh"]);
@@ -1136,6 +1150,52 @@ fn a_write_grant_over_a_file_of_an_aws_helper_is_refused() {
         assert!(!stderr.contains("deny_write"), "{name}: {stderr}");
         assert_eq!(it.helper.runs().len(), 0, "{name}: the helper starts");
     }
+}
+
+/// **A route signs as an SSO sign-in through the AWS CLI**, and the Shell can't change the CLI's folder,
+/// whose settings can start programs, under a policy that permits every write.
+#[test]
+fn a_sign_in_of_the_aws_cli_signs_a_route_and_the_shell_cannot_change_its_folder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let it = BesideHelper::new(
+        "aws-sign-in",
+        &permit_egress_to("api.example.test", 443),
+        &signed_route_to(&upstream),
+        "[sso-session work]\nsso_region = us-east-1\nsso_start_url = https://example.test\n\
+         [default]\nsso_session = work\nsso_account_id = 1\nsso_role_name = r\n",
+    );
+    let home = it.request.operator_home().to_path_buf();
+    let (programs, settings) = (home.join("programs"), home.join(".aws/cli"));
+    std::fs::create_dir(&programs).expect("the operator's programs");
+    std::fs::create_dir_all(&settings).expect("the folder of the CLI");
+    let cli = StandInProgram::new(&helper_that_signs_as("SIGNED_IN"));
+    std::fs::copy(cli.path(), programs.join("aws")).expect("the operator's AWS CLI");
+    let roots = it.aws.path().join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let path = format!("{}:/usr/bin:/bin", programs.display());
+    let box_ = it
+        .request
+        .env("PATH", &path)
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .expect();
+    let output = box_.bash(&format!(
+        "zsh -lc 'printf new > {settings}/alias; printf new > {home}/beside'; echo READY; \
+         zsh -lc 'curl -sS https://api.example.test/'",
+        settings = settings.display(),
+        home = home.display(),
+    ));
+    assert_ran(&output);
+    let signed = upstream.authorizations();
+    assert!(
+        signed.len() == 1 && signed[0].contains("Credential=SIGNED_IN/"),
+        "{signed:?} {output:?}"
+    );
+    assert!(!settings.join("alias").exists(), "{output:?}");
+    // the policy permits a write beside the folder
+    assert!(home.join("beside").exists(), "{output:?}");
 }
 
 /// **A helper gets the system's folders when `PATH` leaves it none**, without one where a process of the

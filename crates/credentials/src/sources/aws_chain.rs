@@ -460,9 +460,9 @@ fn resolve_within(
             CredentialError::KeystoreAccess(format!(
                 "AWS default credential chain resolved no credentials: {}",
                 // Walk the error's source chain, because the top-level `CredentialsError` message
-                // hides the real cause. An SSO default profile, which this build does not resolve,
-                // reads only as "not properly configured" at the top; the source names the missing
-                // provider.
+                // hides the real cause. An incomplete SSO sign-in in the default profile
+                // reads only as "not properly configured" at the top; the source names what is
+                // missing.
                 error_chain(&error)
             ))
         })?;
@@ -479,6 +479,9 @@ fn resolve_within(
     ))
 }
 
+/// How the SDK refuses a profile with a sign-in, which this build leaves to the AWS CLI.
+const NO_SIGN_IN: &str = "This behavior requires following cargo feature(s) enabled: ";
+
 /// The full `: `-joined message chain of `error`, so a wrapped cause is not lost.
 fn error_chain(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
@@ -488,7 +491,16 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         message.push_str(&inner.to_string());
         source = inner.source();
     }
-    message
+    match message.split_once(NO_SIGN_IN) {
+        Some((before, feature)) if !feature.starts_with("credentials-process") => format!(
+            "{before}the profile signs in with SSO or `aws login`, and Box does not ask the AWS CLI for \
+             its credentials, because the sign-in lacks a key, stands beside another source of \
+             credentials or a `role_arn`, or is one that the CLI can read in another way: a section that is there \
+             twice, a `[DEFAULT]` or `[plugins]` section, or a variable that names an AWS file by a path that holds a \
+             `$` or starts with neither `/` nor `~/`"
+        ),
+        _ => message,
+    }
 }
 
 #[cfg(test)]
@@ -1605,7 +1617,6 @@ mod tests {
             "sso_role_name",
             "sso_start_url",
             "sso_session",
-            "login_session",
         ] {
             let said = resolve("dev", &format!("{key} = other"));
             assert!(
@@ -1633,7 +1644,6 @@ mod tests {
              credential_process = {root}/tools/unused\n\
              [profile own]\n{role}\nsource_profile = own\ncredential_process = helper\n\
              [profile keys]\naws_access_key_id = KEYS\naws_secret_access_key = s\n\
-             [profile other]\nsso_session = other\ncredential_process = helper\n\
              [profile loop]\n{role}\nsource_profile = pool\n\
              [profile pool]\n{role}\nsource_profile = loop\n"
         );
@@ -1643,7 +1653,6 @@ mod tests {
             ("first", Some("full")),
             ("own", Some("own")),
             ("keys", None),
-            ("other", None),
             ("loop", None),
             ("absent", None),
         ] {
@@ -1672,6 +1681,156 @@ mod tests {
         assert!(printed.contains("files: refused "), "{printed}");
     }
 
+    /// The AWS CLI gives the credentials of a complete sign-in with SSO or `aws login`, in place of a
+    /// `credential_process` beside it, and the files that decide what the CLI does are named. When it
+    /// gives none, the error shows what it said, and how to sign in.
+    #[test]
+    fn the_aws_cli_gives_the_credentials_of_a_sign_in() {
+        let scene = Scene::new("sign-in");
+        let root = scene.root.display();
+        scene.script("tools/unused", "echo unused ran >&2; exit 3");
+        let config = format!(
+            "[sso-session work]\nsso_region = us-east-1\nsso_start_url = https://example.test\n\
+             [default]\nsso_session = work\nsso_account_id = 1\nsso_role_name = r\n\
+             credential_process = {root}/tools/unused\n\
+             [profile old/sso]\nsso_start_url = https://example.test\nsso_region = us-east-1\n\
+             sso_account_id = 1\nsso_role_name = r\n\
+             [profile login]\nlogin_session = arn:aws:iam::123456789012:user/u\n\
+             [profile role]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = login\n\
+             [login]\nregion = the SDK and the CLI pass over a section without a prefix\n"
+        );
+        let path = format!("{root}/tools:/usr/bin:/bin");
+        let variables = [
+            ("AWS_SHARED_CREDENTIALS_FILE", "~/absent"),
+            ("AWS_LOGIN_CACHE_DIRECTORY", "~/login"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:1/"),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/role"),
+            ("AWS_EC2_METADATA_DISABLED", "false"),
+            ("AWS_DATA_PATH", "/planted"),
+            ("PYTHONPATH", "/planted"),
+            ("HTTPS_PROXY", "http://proxy.test"),
+        ];
+        let resolve = |profile: &str| {
+            let printed = scene.child(&config, profile, &path, &variables);
+            let of = |label| Scene::printed(&printed, label);
+            (of("files: "), of("result: "))
+        };
+        let files = [
+            "home/.aws",
+            "home/.aws/cli",
+            "home/.aws/cli/alias",
+            "home/.aws/cli/cache",
+            "home/.aws/models",
+            "home/.aws/sso/cache",
+            "tools/aws",
+            "/bin/sh",
+            "aws-config",
+            "home/absent",
+            "home/login",
+            "home/.aws",
+        ]
+        .map(|file| scene.root.join(file));
+        scene.script(
+            "tools/aws",
+            r#"got=$(env | grep -v -e ^HOME= -e ^PATH= -e ^PWD= -e ^SHLVL= -e ^_= | cut -d= -f1 | sort | paste -sd , -)
+printf '{"Version":1,"AccessKeyId":"CLI","SecretAccessKey":"s","SessionToken":"%s"}' "$* $AWS_EC2_METADATA_DISABLED $got""#,
+        );
+        for (profile, name) in [("", "default"), ("old/sso", "old/sso"), ("login", "login")] {
+            let (named, resolved) = resolve(profile);
+            assert_eq!(named, format!("{name} {files:?}"));
+            assert_eq!(
+                resolved,
+                format!(
+                    "resolved CLI configure export-credentials --profile {name} --format process \
+                     --no-cli-auto-prompt true AWS_CONFIG_FILE,AWS_EC2_METADATA_DISABLED,\
+                     AWS_LOGIN_CACHE_DIRECTORY,AWS_REGION,AWS_SHARED_CREDENTIALS_FILE,BOTO_CONFIG,\
+                     HTTPS_PROXY,PYTHONNOUSERSITE None"
+                )
+            );
+        }
+        scene.script("tools/aws", "echo the token has expired >&2; exit 255");
+        for (profile, name, again) in [
+            ("", "default", "`aws sso login --profile default`"),
+            ("role", "login", "`aws login --profile login`"),
+        ] {
+            let (named, resolved) = resolve(profile);
+            assert_eq!(named, format!("{name} {files:?}"));
+            assert!(
+                resolved.contains("the token has expired") && resolved.contains(again),
+                "{resolved}"
+            );
+        }
+    }
+
+    /// The AWS CLI does not start for a profile where it would read another source than the sign-in, such
+    /// as a `credential_process` that Box did not check, or the machine's own role.
+    #[test]
+    fn the_aws_cli_does_not_start_for_an_incomplete_sign_in() {
+        let scene = Scene::new("no-sign-in");
+        let root = scene.root.display();
+        scene.script("tools/aws", "echo aws ran >&2; exit 3");
+        scene.script("tools/helper", "echo helper ran >&2; exit 3");
+        let path = format!("{root}/tools:/usr/bin:/bin");
+        let session =
+            "[sso-session work]\nsso_region = us-east-1\nsso_start_url = https://example.test\n";
+        let role = "sso_account_id = 1\nsso_role_name = r";
+        let login = "login_session = arn:aws:iam::123456789012:user/u";
+        let keys = "aws_access_key_id = KEYS\naws_secret_access_key = s";
+        let assumed = "role_arn = arn:aws:iam::123456789012:role/r\nsource_profile =";
+        let check = |config: &str, case: &str, credentials: &str| {
+            let variables = [
+                // no host name, so no request leaves the test
+                ("AWS_REGION", "no host"),
+                ("AWS_SHARED_CREDENTIALS_FILE", credentials),
+            ];
+            let printed = scene.child(config, "default", &path, &variables);
+            assert!(printed.contains("files: none;"), "{case}: {printed}");
+            for text in [" ran", "cargo feature"] {
+                assert!(!printed.contains(text), "{case}: {printed}");
+            }
+        };
+        for lines in [
+            "sso_account_id = 1\nsso_session = work".to_string(),
+            "sso_role_name = r\nsso_session = work".to_string(),
+            format!("{role}\nsso_session = absent"),
+            format!("{role}\nsso_region = us-east-1"),
+            format!("{role}\nsso_start_url = https://example.test"),
+            format!("{login}\nsso_session = work"),
+            format!("{login}\ncredential_process = {root}/tools/helper"),
+            format!("{login}\n{keys}"),
+            format!("{login}\n{assumed} default"),
+            // the SDK takes the keys of a source, whatever else it holds
+            format!("{assumed} base\n[profile base]\n{role}\nsso_session = work\n{keys}"),
+            // the CLI takes the later section
+            format!("{role}\nsso_session = work\n[default]\nregion = us-east-1"),
+            format!("{role}\nsso_session = work\n[profile \"default\"]\nregion = us-east-1"),
+            format!("{role}\nsso_session = work\n[profile-old default]\nregion = us-east-1"),
+            format!("{role}\nsso_session = work\n[DEFAULT]\nrole_arn = r"),
+            format!("{role}\nsso_session = work\n[sso-session \"work\"]\nsso_region = us-east-1"),
+            format!("{role}\nsso_session = work\n[sso-session-old work]\nsso_region = us-east-1"),
+            format!("{role}\nsso_session = work\n[plugins]\nendpoint = code"),
+        ] {
+            let config = format!("{session}[profile default]\n{lines}\n");
+            check(&config, &lines, "~/absent");
+        }
+        let config = format!("{session}[profile default]\n{role}\nsso_session = work\n");
+        for path in ["$HOME/absent", "absent", "~root/absent"] {
+            check(&config, path, path);
+        }
+        let credentials = scene.root.join("credentials");
+        std::fs::write(
+            &credentials,
+            format!("[DEFAULT]\n{keys}\n[default]\nregion = us-east-1\n"),
+        )
+        .expect("write the credentials file");
+        let credentials = credentials.display().to_string();
+        check(
+            &config,
+            "keys that the CLI gives to each section",
+            &credentials,
+        );
+    }
+
     /// Once the files of a helper were asked for, a helper that the config gains or changes later does
     /// not start.
     #[test]
@@ -1687,6 +1846,7 @@ mod tests {
             (&helper, &helper, Some("KEPT")),
             (&helper, &another, None),
             (&config(keys), &another, None),
+            (&config(keys), &config("login_session = arn"), None),
             (&config(keys), &config(keys), Some("KEYS")),
         ] {
             let (_, resolved) = scene.ask_then_resolve(at_the_start, later, "dev");

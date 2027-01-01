@@ -641,17 +641,38 @@ Both forms resolve through the AWS SDK, so they share one capability. A bare `aw
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
 metadata: the host's **ambient** identity. `aws://PROFILE` resolves **only** the named profile: its
-static keys, `credential_process`, assume-role, or web identity. It never reads the ambient `AWS_*`
+static keys, `credential_process`, assume-role, web identity, or sign-in. It never reads the ambient `AWS_*`
 keys, the container endpoint or instance metadata, unless the profile, or a source profile of its
 role, names the environment, the container endpoint or instance metadata as its
 `credential_source`. Like the AWS CLI's `--profile`, a missing profile is refused rather than
 signing as the ambient identity. Naming a profile pins *which* identity signs; it does not avoid
 `credential_process` (see the writable-`~/.aws` note below).
 
-This build does **not** resolve **AWS SSO** or `aws login` profiles (the SDK's `sso` provider is
-compiled out to keep the dependency surface small). Such a profile, named or default, is refused,
-and the refusal names the missing provider. If your identity is SSO, log in with a tool that writes
-static or session keys to `~/.aws/credentials`.
+A profile that signs in with **AWS SSO** or `aws login` gets its credentials from the AWS CLI, for both
+forms. Box runs `aws configure export-credentials --profile PROFILE --format process` outside the box, as
+it runs a `credential_process`, and asks again before the credentials expire. The CLI keeps the sign-in
+and renews it, so Box holds only the credentials of the profile's role. You need:
+
+- the AWS CLI on `PATH`, in a folder that no process of the box can write;
+- a sign-in, with `aws sso login --profile PROFILE` or `aws login --profile PROFILE`, before the box
+  starts. When the sign-in ends during a run, requests fail once the last credentials expire. Sign in
+  again, and the next request works in the same box;
+- no write grant in any process of the box on `~/.aws`, or on what `AWS_CONFIG_FILE`,
+  `AWS_SHARED_CREDENTIALS_FILE`, `AWS_LOGIN_CACHE_DIRECTORY` or `AWS_CA_BUNDLE` names, also through a link. Box refuses to
+  start with one, because the CLI reads the sign-in there, and settings that can start programs. The CLI
+  reads them again each time, so a change that you make there takes effect during the run.
+
+Box starts the CLI only for a complete sign-in, because the CLI goes on to other sources for a profile that
+lacks a key. An SSO profile needs `sso_account_id` and `sso_role_name`, with `sso_start_url` and
+`sso_region` in the profile or in the `[sso-session]` that it names. Box refuses `aws://PROFILE` when that
+profile holds only a part of these keys, or a `login_session` beside keys or a `credential_process` of its own. It
+also refuses a sign-in that the CLI can read in another way: a section that is in the file twice, such as
+`[default]` and `[profile default]`, a `[DEFAULT]` or `[plugins]` section, or one of the four variables above
+with a path that holds a `$` or starts with neither `/` nor `~/`. Of your other variables, the CLI gets only
+`HOME`, `LANG`, `LC_ALL`, `AWS_REGION`, `AWS_DEFAULT_REGION` and those for a proxy.
+
+To assume a role with a sign-in, put the sign-in in one profile, and name it as the `source_profile` of the
+profile with the `role_arn`.
 
 Because a bare `aws://` signs with whatever identity the host carries, the box prints a warning in
 the startup disclosure, once for each destination that signs this way:
@@ -685,6 +706,7 @@ To hold a route to one source, write a profile that states only that source, and
 |---|---|
 | Static keys | `aws_access_key_id` and `aws_secret_access_key` |
 | A helper program | `credential_process` |
+| A sign-in of the AWS CLI | The `sso_*` keys that `aws configure sso` writes, or the `login_session` that `aws login` writes |
 | The EC2 instance role | `credential_source = Ec2InstanceMetadata` |
 | The ECS task role or EKS Pod Identity (the container endpoint) | `credential_source = EcsContainer` |
 | A web identity token, such as EKS IAM Roles for Service Accounts | `role_arn` and `web_identity_token_file` |
@@ -767,7 +789,7 @@ Box runs a `credential_process` helper itself, through `/bin/sh`, outside the sa
   a module that it loads, a program that it starts through a link, or a path with a variable in its `#!`
   line, except for `${HOME}`, or a relative path after `env -C`. A startup file of a shell, such as
   for `bash -l` or `zsh`, can set another `PATH`, and Box doesn't see that. It also doesn't know what another box can write. Keep those where no box can write.
-- Box reads which helper a profile names when the box starts, and runs no other helper until the box
+- Box reads which helper a profile names when the box starts, and starts no other helper until the box
   starts again. After you add a helper to the profile or change its `credential_process` line, start the
   box again. Until then, a request keeps the last credentials until they expire, or fails. Credentials
   with no expiry are not kept.
@@ -1007,6 +1029,8 @@ itself was not measured.
 | A bare `aws://` route whose default credential chain resolves no credentials at startup (no env keys, no default profile, no IMDS), or whose `credential_process` does not finish within the resolve timeout | Configure the host's AWS credentials, or name a profile with `aws://PROFILE`. The box validates a bare `aws://` chain once at startup, so a broken one stops `box run` rather than the first request. |
 | `the credential_process of profile "<profile>" exited unsuccessfully (exit status: 127)`, with `not found` or `No such file or directory` in the text after it | The shell did not find the helper. Write its full path in the AWS profile, or add its folder to `PATH` as a full path. The folder must exist when the box starts, and no process of the box can have a write grant there. |
 | `the credential_process of profile "<profile>" names "<name>", which only <folder> holds` | A process of the box can write that folder, so Box leaves it out of the `PATH` of the helper. Install the helper in another folder of `PATH`, or remove the write grant that the message names. |
+| `the AWS CLI gives the credentials of profile "<profile>", and ...`, with the CLI's own words after it | Run the sign-in command that the message names, outside the box. With `not found` in the text, install the AWS CLI in a folder of `PATH` that no process of the box can write. |
+| ``the profile signs in with SSO or `aws login`, and Box does not ask the AWS CLI for its credentials`` | Run `aws configure sso` or `aws login` again for the profile, and keep one section for it, with no other source of credentials. See what a sign-in needs in [credential sources](#credential-sources). |
 | `Box can't tell which files the credential_process of profile "<profile>" runs` | Only a shell can read the line. Put it in a script, and write the full path of the script in the AWS profile. See what a line can't hold in [credential sources](#credential-sources). |
 | An `aws://` route sets a placement, `header`, `prefix`, `param`, `inject`, or `phantom_prefix` | Remove the key. A signed route takes none. |
 | `placement` is not `header`, `basic_auth`, or `query_param`, or is set with a key it does not take | Use one of the three, with only its own keys. |

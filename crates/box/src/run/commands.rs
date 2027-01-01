@@ -543,7 +543,7 @@ impl OnDemand {
 
     fn aws_helper(helper: &AwsHelper) -> Self {
         let program = format!(
-            "the `credential_process` helper of AWS profile {:?}, for {}",
+            "the `credential_process` or AWS CLI sign-in of AWS profile {:?}, for {}",
             helper.profile, helper.table
         );
         let starter = Starter::Unsandboxed { program };
