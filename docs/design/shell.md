@@ -150,11 +150,10 @@ refuses, and the decision log records that refusal as the check's.
 
 The Shell acts on the file it checked. The resolved path carries the identity of the file it named.
 Just before the operation, the Shell checks that identity again and refuses on a mismatch, so a
-symbolic link swapped in after the decision can't divert the operation. The Shell reaches the file's
-directory from the top of the bound directory one level at a time and refuses a symbolic link at any
-level, so a link swapped into a higher directory can't divert it either. A write keeps the file it
-opened. See [a resolved token binds the object it
-names](decisions.md#a-resolved-token-binds-the-object-it-names).
+symbolic link swapped in after the decision can't divert the operation. When the Shell opens the
+file's directory, it refuses a symbolic link at any level below the bound directory, so a link
+swapped into a higher directory can't divert it either. A write keeps the file it opened. See [a
+resolved token binds the object it names](decisions.md#a-resolved-token-binds-the-object-it-names).
 
 Listing and metadata are the exception. Listing a directory, `stat`, `cd`, reading a link, and
 checking whether a file can run look the path up again after the check, and `glob` holds no checked
