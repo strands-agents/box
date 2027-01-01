@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 use signal_hook::iterator::Signals;
 
 use super::Launch;
-use super::banner::{BANNER_ROWS, Banner, Decision, HistoryCommands, PolicyStatus};
+use super::banner::{BANNER_ROWS, Banner, ClipboardWrite, Decision, HistoryCommands, PolicyStatus};
 use super::policy::PolicyControl;
 use super::startup;
 use crate::error::Error;
@@ -238,6 +238,7 @@ struct BannerRequest {
     color: bool,
     policy: PolicyStatus,
     copied: Option<(String, Instant)>,
+    clipboard: Option<ClipboardWrite>,
 }
 
 struct BannerFrame {
@@ -272,6 +273,7 @@ impl BannerWorker {
             banner.activity = request.activity;
             banner.policy = request.policy;
             banner.copied = request.copied.clone();
+            banner.clipboard = request.clipboard;
             let mut panel = banner.view(request.columns, request.minimized);
             let available = request.host_rows.saturating_sub(request.child_rows);
             let first = request.child_rows + 1 + available.saturating_sub(panel.buffer.area.height);
@@ -399,6 +401,7 @@ fn relay(
         color: terminal.color,
         policy: PolicyStatus::default(),
         copied: None,
+        clipboard: None,
     };
     let mut worker = match (!native).then(|| start_banner(initial)) {
         Some(Ok(worker)) => Some(worker),
@@ -417,6 +420,7 @@ fn relay(
     let mut pending_copy = None;
     let mut copy_request: Option<(String, bool)> = None;
     let mut copied = None;
+    let mut clipboard = None;
     let mut drawn = None;
     let mut dirty = true;
     let mut activity = ActivityView::default();
@@ -512,6 +516,9 @@ fn relay(
             }
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
+        if screen.take_copied() {
+            clipboard = Some(ClipboardWrite::Unseen);
+        }
         if let Some(BannerWorker { requests, .. }) = &worker {
             let _ = requests.try_send(BannerRequest {
                 columns: usize::from(terminal.size.ws_col.saturating_sub(1)),
@@ -523,6 +530,7 @@ fn relay(
                 color: terminal.color,
                 policy: policy_status,
                 copied: copied.clone(),
+                clipboard,
             });
         }
         if !input.selecting {
@@ -661,7 +669,7 @@ fn relay(
                 if finishing {
                     termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
                     terminal.active = false;
-                    return Ok(());
+                    break;
                 }
                 let hidden = !visible && phase != DisplayPhase::Ready && !content_ready;
                 if hidden && (native_startup.is_some() || !native) {
@@ -683,7 +691,7 @@ fn relay(
                 diagnostics.message(
                     "box: terminal output stayed blocked; final screen was not fully written\n",
                 );
-                return Ok(());
+                break;
             }
         }
         let mut fds = [
@@ -826,6 +834,9 @@ fn relay(
             }
         }
         input.flush_escape(&mut forwarded_input);
+        if input.take_user() && matches!(clipboard, Some(ClipboardWrite::Unseen)) {
+            clipboard = Some(ClipboardWrite::SeenAt(Instant::now()));
+        }
         for action in input.actions.drain(..) {
             match action {
                 input::Action::Select(click) => {
@@ -850,6 +861,12 @@ fn relay(
             pending_input.write(master)?;
         }
     }
+    // The banner went before anyone could read it.
+    if clipboard.is_some_and(ClipboardWrite::shows) {
+        diagnostics
+            .message("box: the agent changed your clipboard, so look at it before you paste\n");
+    }
+    Ok(())
 }
 
 fn write_pending(output: &mut impl Write, bytes: &[u8], written: &mut usize) -> io::Result<bool> {
@@ -1126,6 +1143,7 @@ mod tests {
             color: false,
             policy: PolicyStatus::default(),
             copied: None,
+            clipboard: None,
         };
         let worker = BannerWorker::new(
             Banner::new("claude", "/p/profile.toml", "/p/policy.dw"),
@@ -1190,6 +1208,7 @@ mod tests {
                         color: false,
                         policy: PolicyStatus::default(),
                         copied: Some((config.into(), Instant::now())),
+                        clipboard: None,
                     };
                     let worker = BannerWorker::new(
                         Banner::new("claude", config, policy),
@@ -1442,6 +1461,113 @@ mod tests {
         terminal.start().unwrap();
         nonblocking(&terminal.output);
         (terminal, host, master, child)
+    }
+
+    /// **The notice of a clipboard write waits for the user**: it stays until five seconds after the
+    /// next key, and the report after the run names a write that nobody saw.
+    #[test]
+    fn a_clipboard_write_shows_in_the_banner_until_the_user_is_back_and_after_the_run() {
+        std::thread::scope(|arms| {
+            for user in [User::Away, User::Back, User::Quits] {
+                arms.spawn(move || clipboard_notice(true, user));
+            }
+            arms.spawn(|| clipboard_notice(false, User::Quits));
+        });
+    }
+
+    enum User {
+        /// Does nothing, while the terminal answers the agent and reports its focus.
+        Away,
+        /// Presses a key and reads the notice.
+        Back,
+        /// Presses a key, and the run ends at once.
+        Quits,
+    }
+
+    fn clipboard_notice(writes: bool, user: User) {
+        let (mut terminal, mut host, mut master, mut child) = relay_terminal(false);
+        let size = terminal.size;
+        let workload_terminal = child.try_clone().unwrap();
+        let _host_lifetime = terminal.output.try_clone().unwrap();
+        let (read, core_output) = nix::unistd::pipe().unwrap();
+        let mut diagnostics = Log::new(File::from(read), tempfile::tempfile());
+        let scene = super::super::policy::tests::Scene::new();
+        let policy = scene.start(|_| Ok(()));
+        let relay = std::thread::spawn(move || {
+            relay(
+                &mut terminal,
+                &mut master,
+                workload_terminal,
+                &mut diagnostics,
+                Some(&policy),
+                "test",
+                |initial| {
+                    let banner = Banner::new("claude", "/p/profile.toml", "/p/policy.dw");
+                    BannerWorker::new(banner, || None, initial)
+                },
+            )
+            .unwrap();
+            diagnostics.preview()
+        });
+        child.write_all(b"READY").unwrap();
+        let mut screen = vt100::Parser::new(size.ws_row, size.ws_col, 0);
+        let mut see = |host: &mut File, wanted: &str, shown: bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut bytes = [0; 8192];
+            while screen.screen().contents().contains(wanted) != shown {
+                assert!(
+                    Instant::now() < deadline,
+                    "{wanted} on the screen: {}",
+                    !shown
+                );
+                match host.read(&mut bytes) {
+                    Ok(count) => screen.process(&bytes[..count]),
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        };
+        see(&mut host, "READY", true);
+        see(&mut host, "claude", true);
+        if writes {
+            child.write_all(b"\x1b]52;c;aGVsbG8=\x07").unwrap();
+            see(&mut host, "CLIPBOARD CHANGED", true);
+            let written = Instant::now();
+            match user {
+                User::Away => {
+                    host.write_all(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1b[O")
+                        .unwrap();
+                    std::thread::sleep(Duration::from_millis(5500));
+                    child.write_all(b"LATER").unwrap();
+                    see(&mut host, "LATER", true);
+                    see(&mut host, "CLIPBOARD CHANGED", true);
+                }
+                User::Back => {
+                    host.write_all(b"x").unwrap();
+                    see(&mut host, "CLIPBOARD CHANGED", false);
+                    let shown = written.elapsed();
+                    assert!(shown > Duration::from_secs(4), "it went after {shown:?}");
+                }
+                User::Quits => {
+                    host.write_all(b"x").unwrap();
+                    let mut key = [libc::pollfd {
+                        fd: child.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }];
+                    assert!(unsafe { libc::poll(key.as_mut_ptr(), 1, 20_000) } > 0);
+                }
+            }
+        }
+        drop((child, core_output));
+        while !relay.is_finished() {
+            let _ = host.read(&mut [0; 8192]);
+        }
+        let report = relay.join().unwrap();
+        assert_eq!(
+            report.contains("changed your clipboard"),
+            writes && !matches!(user, User::Back),
+            "{report}"
+        );
     }
 
     fn exercise_worker(
@@ -1965,6 +2091,7 @@ mod tests {
             color: false,
             policy: PolicyStatus::default(),
             copied: None,
+            clipboard: None,
         };
         let mut attempt = 0;
         let (consumed, consumption) = mpsc::channel();

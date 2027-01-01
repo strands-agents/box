@@ -30,6 +30,10 @@ pub(super) struct Input {
     mouse_captured: bool,
     pub(super) selecting: bool,
     pub(super) actions: Vec<Action>,
+    /// Whether the user pressed a key, clicked or scrolled with a banner on screen, until `take_user`.
+    user: bool,
+    /// Whether the agent has the start of a terminal's reply, and its end has not come.
+    reply_cut: bool,
 }
 
 pub(super) enum Action {
@@ -63,7 +67,16 @@ impl Input {
             mouse_captured: false,
             selecting: false,
             actions: Vec::new(),
+            user: false,
+            reply_cut: false,
         }
+    }
+
+    /// Whether the user was at the terminal since the last call. A reply of the terminal does not
+    /// count, and neither does a focus report, because the agent can cause both, nor a pointer that
+    /// only moves.
+    pub(super) fn take_user(&mut self) -> bool {
+        std::mem::take(&mut self.user)
     }
 
     pub(super) fn route(&mut self, bytes: &[u8], agent: &mut Vec<u8>) {
@@ -118,8 +131,16 @@ impl Input {
                 self.selecting = false;
                 self.actions.push(Action::ClearSelection);
             }
+            // a color reply starts with its number; Alt+] is the same two bytes without one
+            self.reply_cut = matches!(bytes, [0x1b, b']', b'0'..=b'9', ..])
+                && !matches!(bytes, [.., 7] | [.., 0x1b, b'\\']);
             agent.extend(bytes);
             return;
+        }
+        if self.reply_cut {
+            self.reply_cut = !matches!(bytes, [7] | [.., b'\\']);
+        } else {
+            self.user |= self.banner_shown;
         }
         self.selecting = false;
         if !matches!(self.actions.last(), Some(Action::Scroll(Scroll::Bottom))) {
@@ -167,6 +188,8 @@ impl Input {
         if click.column == 0 || click.row == 0 {
             return;
         }
+        // Some terminals report a pointer that crosses a window in the background.
+        self.user |= self.banner_shown && !click.hover();
         let column = click.column - 1;
         self.pointer = u16::try_from(click.row)
             .ok()
@@ -283,6 +306,47 @@ mod tests {
                 _ => None,
             })
             .next_back()
+    }
+
+    /// **Only the user counts as the user**: a terminal answers a query, reports its focus, and reports
+    /// a pointer that crosses it with no one there. A reply can come in two parts.
+    #[test]
+    fn a_reply_of_the_terminal_is_not_the_user() {
+        let mut input = Input::new();
+        input.banner_shown = true;
+        let mut agent = Vec::new();
+        let mut user = |input: &mut Input, bytes: &[u8], waits: bool| {
+            input.route(bytes, &mut agent);
+            if waits {
+                input.escape_at = input.escape_at.map(|at| at - Duration::from_secs(1));
+                input.flush_escape(&mut agent);
+            }
+            input.take_user()
+        };
+        assert!(!user(&mut input, b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07", false));
+        for (start, end) in [
+            (b"\x1b]11;rgb:1e1e/".as_slice(), b"1e1e/1e1e\x07".as_slice()),
+            (b"\x1b]11;rgb:1e1e/", b"1e1e/1e1e\x1b\\"),
+            (b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b", b"\\"),
+        ] {
+            assert!(!user(&mut input, start, true));
+            assert!(!user(&mut input, end, false));
+            assert!(user(&mut input, b"x", false), "the reply ended");
+        }
+        assert!(!user(&mut input, b"\x1b[O\x1b[I", false));
+        assert!(!user(&mut input, b"\x1b[<35;4;2M\x1b[<39;5;2M", false));
+        assert!(user(&mut input, b"x", false), "the user is back");
+        for used in [
+            b"\x1b[A".as_slice(),
+            b"\x1b[<0;4;2M",
+            b"\x1b[<65;4;2M",
+            b"\x1b[200~",
+        ] {
+            assert!(user(&mut input, used, false), "{used:?}");
+            input.paste = false;
+        }
+        input.banner_shown = false;
+        assert!(!user(&mut input, b"x", false), "the user saw no banner");
     }
 
     #[test]
@@ -446,6 +510,7 @@ mod tests {
                 reload: 0..0,
                 message: 0..0,
                 policy_notice: false,
+                clipboard: 0..0,
             },
         ));
         input.mouse.tracking = 1003;
@@ -643,6 +708,7 @@ mod tests {
                     reload: 7..22,
                     message: 0..0,
                     policy_notice: false,
+                    clipboard: 0..0,
                 },
             ));
             let mut agent = Vec::new();
