@@ -1609,13 +1609,11 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
     );
     for file in &storage.files {
         if file.sync && std::fs::symlink_metadata(&file.target).is_ok() {
-            let update = storage_sync::update(
-                file,
-                record.row(&file.relative),
-                &storage.refusals,
-                &storage.root,
-                false,
-            )?;
+            let update = storage_sync::sync(file, &record, storage, false)?;
+            if let Some(edit) = file.edit.as_ref().filter(|edit| !edit.set.is_empty()) {
+                let keys = edit.set.iter().map(|setting| setting.key.clone()).collect();
+                parts.push(("sets".to_string(), file.relative.clone(), keys));
+            }
             links.extend(
                 update
                     .newly_skipped(storage)

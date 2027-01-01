@@ -8427,7 +8427,11 @@ mod on_the_host {
             toml::from_str(&std::fs::read_to_string(kept.config()).unwrap()).unwrap();
         assert!(compiled["mcp"].get("new").is_some());
         assert!(compiled["mcp"].get("agent_only").is_none());
-        assert_eq!(std::fs::read_to_string(&target).expect("config"), edited);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("config"),
+            "[mcp_servers.agent_only]\nurl = \"https://agent.example.com\"\n",
+            "the host no longer has `model`, so the copy loses it, with its comment"
+        );
         std::fs::write(
             &target,
             "[mcp_servers.\"saved\\nname\"]\nurl = \"https://private.example.com\"\n",
@@ -10864,8 +10868,16 @@ fn a_storage_files_row_takes_only_its_keys_and_an_absolute_source() {
             "`storage.files[0] sync` is not true or false",
         ),
         (
-            "source = \"/a.md\"\nsync = true\nkind = \"json\"\nkeep = [[\"a\"]]",
-            "`storage.files[0] sync = true` works only on a row without `kind`",
+            "source = \"/a.md\"\nsync = true\nkind = \"json\"\n[[storage.files.set]]\nkey = [\"a\"]\nvalue = 1",
+            "`storage.files[0] sync = true` on a row with `kind` needs `keep`",
+        ),
+        (
+            "source = \"/a.md\"\nsync = true\nfill = true\nkind = \"json\"\nkeep = [[\"a\"]]",
+            "`storage.files[0]` holds `sync` and `fill`",
+        ),
+        (
+            "source = \"/a.md\"\nsync = true\nkind = \"json\"\nkeep = [[\"a\"]]\n[[storage.files.set]]\nkey = [\"a\", \"b\"]\nvalue = 1",
+            "`storage.files[0]` sets a.b, which `keep` brings from the host",
         ),
         (
             "source = \"/a.md\"\nexclude = [\"mcp.json\"]",
@@ -11450,7 +11462,8 @@ fn a_required_source_through_the_project_stops_the_run_unless_its_copy_is_used_a
     };
     let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
     let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
-    for keys in ["", set, "sync = true", fill] {
+    let follow = "kind = \"json\"\nkeep = [[\"theme\"]]\nsync = true";
+    for keys in ["", set, "sync = true", fill, follow] {
         stops(keys);
     }
 
@@ -11480,7 +11493,7 @@ fn a_required_source_through_the_project_stops_the_run_unless_its_copy_is_used_a
         let expected: serde_json::Value = serde_json::from_str(copy).expect("JSON");
         assert_eq!(stored, expected, "{keys}");
     }
-    for keys in ["sync = true", fill] {
+    for keys in ["sync = true", fill, follow] {
         stops(keys);
     }
     let inside = scene.refusal(&row("${{ workspace }}/settings.json", ""));
@@ -11552,11 +11565,13 @@ fn a_left_out_source_says_how_to_bring_the_file_in() {
                  fresh one";
     let set = "kind = \"json\"\n[[storage.files.set]]\nkey = [\"checks\"]\nvalue = \"off\"";
     let fill = "kind = \"json\"\nkeep = [[\"theme\"]]\nfill = true";
+    let follow = "kind = \"json\"\nkeep = [[\"theme\"]]\nsync = true";
     // `fill` adds what the copy lacks, so it keeps the value that the copy holds.
     for (keys, new_copy, stored_copy, value) in [
         ("", straight, fresh, "light"),
         ("sync = true", straight, straight, "light"),
         (fill, straight, straight, "dark"),
+        (follow, straight, straight, "light"),
         (set, fresh, fresh, "light"),
     ] {
         std::fs::write(&shared, r#"{"theme": "dark"}"#).expect("the shared file");

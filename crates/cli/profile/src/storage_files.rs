@@ -450,14 +450,6 @@ pub(crate) fn leaves_out_source(file: &StorageFile, refusals: &Refusals) -> bool
     matches!(find_source(file, refusals), Ok(Source::LeftOut { .. }))
 }
 
-/// [`find_source`] for a reader that takes a source that is left out as absent.
-fn source_root(file: &StorageFile, refusals: &Refusals) -> Result<Option<PathBuf>, String> {
-    match find_source(file, refusals)? {
-        Source::Found(root) => Ok(Some(root)),
-        Source::Absent | Source::LeftOut { .. } => Ok(None),
-    }
-}
-
 /// What `file` does now: nothing when its target exists, else the copy it makes.
 pub(crate) fn state(file: &StorageFile, refusals: &Refusals) -> Result<State, String> {
     if std::fs::symlink_metadata(&file.target).is_ok() {
@@ -466,7 +458,8 @@ pub(crate) fn state(file: &StorageFile, refusals: &Refusals) -> Result<State, St
             None => Ok(State::InStorage),
         };
     }
-    let Some(root) = source_root(file, refusals)? else {
+    // A source that is left out reads as absent, so the row's `set` values still apply.
+    let Source::Found(root) = find_source(file, refusals)? else {
         return Ok(State::Absent);
     };
     if let Some(edit) = &file.edit {
@@ -627,25 +620,35 @@ impl HostFile<'_> {
 /// What a row with `fill` adds to its copy: the host file, read now and checked as for a copy. A
 /// host that lacks the file adds nothing.
 fn fill_state(file: &StorageFile, edit: &Edit, refusals: &Refusals) -> Result<State, String> {
-    let Some(root) = source_root(file, refusals)? else {
+    let Source::Found(host) = host_text(file, refusals)? else {
         return Ok(State::InStorage);
+    };
+    let (text, kept) = edit.first_copy(&host).map_err(|failure| {
+        let (row, reason) = failure_text(file, edit, "the source", failure);
+        format!("`{row}`: {reason}")
+    })?;
+    Ok(State::Fill { text, kept })
+}
+
+/// The text of the host file of a row with `kind`, read now and checked as for a copy.
+pub(crate) fn host_text(file: &StorageFile, refusals: &Refusals) -> Result<Source<String>, String> {
+    let root = match find_source(file, refusals)? {
+        Source::Found(root) => root,
+        Source::Absent => return Ok(Source::Absent),
+        Source::LeftOut { reason, absent } => return Ok(Source::LeftOut { reason, absent }),
     };
     if !std::fs::metadata(&root)
         .map_err(|error| format!("box cannot read it: {error}"))?
         .is_file()
     {
         return Err(format!(
-            "`{}`: it is a folder; `fill` needs a file",
+            "`{}`: it is a folder; `keep` needs a file",
             file.at
         ));
     }
-    let host =
-        std::fs::read_to_string(&root).map_err(|error| format!("box cannot read it: {error}"))?;
-    let (text, kept) = edit.first_copy(&host).map_err(|failure| {
-        let (row, reason) = failure_text(file, edit, "the source", failure);
-        format!("`{row}`: {reason}")
-    })?;
-    Ok(State::Fill { text, kept })
+    std::fs::read_to_string(&root)
+        .map(Source::Found)
+        .map_err(|error| format!("box cannot read it: {error}"))
 }
 
 /// The plan of a row with `kind`: one file, parsed now so that a source that is not its kind stops
@@ -665,7 +668,8 @@ fn edited_plan(file: &StorageFile, edit: &Edit, root: &Path) -> Result<State, St
         let (row, reason) = failure_text(file, edit, "the source", failure);
         format!("`{row}`: {reason}")
     })?;
-    if edit.fill && kept.kept.is_empty() {
+    let adds_to_agent_file = edit.fill || (file.sync && edit.set.is_empty());
+    if adds_to_agent_file && kept.kept.is_empty() {
         return Ok(State::NothingKept);
     }
     Ok(State::WillCopy(Plan {
@@ -682,6 +686,17 @@ fn edited_plan(file: &StorageFile, edit: &Edit, root: &Path) -> Result<State, St
         on_host: Vec::new(),
         kept: edit.keep.as_ref().map(|_| kept),
     }))
+}
+
+/// The error a run stops with when `failure` meets the copy that `subject` names.
+pub(crate) fn edit_failure(
+    file: &StorageFile,
+    edit: &Edit,
+    subject: &str,
+    failure: Failure,
+) -> Error {
+    let (at, reason) = failure_text(file, edit, subject, failure);
+    Error::Set { at, reason }
 }
 
 /// The row and the reason of `failure` on the file that `subject` names.
@@ -1059,7 +1074,7 @@ pub(crate) fn fill(file: &StorageFile, kept: &str) -> Result<Option<String>, Err
 /// Replace the copy of `file` with what `change` makes of its text, when `change` returns a text.
 /// `box` opens each directory from the storage root down and the copy without following a link,
 /// so a box that swaps a link in cannot make a run write anywhere else.
-fn edit_copy(
+pub(crate) fn edit_copy(
     file: &StorageFile,
     leave: bool,
     change: impl FnOnce(&str) -> Result<Option<String>, Error>,

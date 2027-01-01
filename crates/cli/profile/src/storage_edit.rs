@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
 use crate::mcp::Format;
+use crate::storage_sync::{Copy, Step, Update, Values, step, value_entry};
 
 /// A list of keys, one for each level of a file.
 pub type KeyPath = Vec<String>;
@@ -84,7 +85,7 @@ impl Edit {
         host.keep(keep);
         let mut added = Vec::new();
         for path in keep {
-            if copied.add_from(&host, path) {
+            if copied.put_from(&host, path, false) {
                 added.push(path.clone());
             }
         }
@@ -92,6 +93,58 @@ impl Edit {
             return Ok(None);
         }
         Ok(Some((copied.text(), added)))
+    }
+
+    /// `copy`, the file `relative` in storage, with each kept value brought up to date with `host`, as
+    /// [`step`] decides from `last`, what the host held when `box` last took each one, then each `set`
+    /// row applied, or `None` when it stays as it is. `update` gets each step and what the host holds.
+    pub(crate) fn follow(
+        &self,
+        copy: &str,
+        host: &str,
+        last: Option<&Values>,
+        relative: &str,
+        update: &mut Update,
+    ) -> Result<Option<String>, Failure> {
+        let mut copied = Document::parse(self.kind, copy)?;
+        let host = Document::parse(self.kind, host)?;
+        let (host_view, copy_view) = (host.view(), copied.view());
+        let mut changed = !self.set.is_empty();
+        for path in self.keep.iter().flatten() {
+            let name = shown(path);
+            let place = format!("{name} in {relative}");
+            let now = json_at(&host_view, path).map(value_entry);
+            let held = json_at(&copy_view, path)
+                .map_or(Copy::Missing, |value| Copy::Same(value_entry(value)));
+            let recorded = last.and_then(|last| last.get(&name)?.as_ref());
+            // With no record, the copy holds what an earlier `box` copied once, so the host wins.
+            let step = step(now.as_ref(), Some(recorded), &held);
+            if matches!(step, Step::Copied | Step::Replaced) {
+                if now.is_none() {
+                    copied.remove(path);
+                } else if !copied.put_from(&host, path, true) {
+                    let why = "a value above it in the copy is not a table";
+                    update.blocked.push((place, why.to_string()));
+                    continue;
+                }
+                changed = true;
+            }
+            update.add(step, now.is_none(), place);
+            update.values.insert(name, now);
+        }
+        copied.set(&self.set)?;
+        let text = copied.text();
+        Ok((changed && text != copy).then_some(text))
+    }
+
+    /// The name of each kept path that `copy` holds a value at.
+    pub(crate) fn held(&self, copy: &str) -> Result<Vec<String>, Failure> {
+        let view = Document::parse(self.kind, copy)?.view();
+        let paths = self.keep.iter().flatten();
+        Ok(paths
+            .filter(|path| json_at(&view, path).is_some())
+            .map(|path| shown(path))
+            .collect())
     }
 
     /// `copy` with each `set` row applied, or `None` when it already holds each value.
@@ -143,9 +196,12 @@ enum Document {
 impl Document {
     fn parse(kind: Format, text: &str) -> Result<Self, Failure> {
         match kind {
-            Format::Json => serde_json::from_str(text)
-                .map(Self::Json)
-                .map_err(|error| Failure::Parse(format!("not JSON: {error}"))),
+            Format::Json => match serde_json::from_str(text) {
+                Ok(value @ Value::Object(_)) => Ok(Self::Json(value)),
+                // else `null` or `[]` reads as a host that removed each kept value
+                Ok(_) => Err(Failure::Parse("not a JSON object".to_string())),
+                Err(error) => Err(Failure::Parse(format!("not JSON: {error}"))),
+            },
             Format::Toml => text
                 .parse::<DocumentMut>()
                 .map(Self::Toml)
@@ -181,19 +237,53 @@ impl Document {
         kept
     }
 
-    fn add_from(&mut self, source: &Self, path: &[String]) -> bool {
+    /// The document as JSON, which a TOML document becomes as `Format::parse` reads it.
+    fn view(&self) -> Value {
+        match self {
+            Self::Json(value) => value.clone(),
+            Self::Toml(document) => Format::Toml
+                .parse(&document.to_string())
+                .unwrap_or(Value::Null),
+        }
+    }
+
+    /// Put the value of `source` at `path` in this document, creating each missing table, unless a
+    /// value is there and `replace` does not hold, and whether it was put.
+    fn put_from(&mut self, source: &Self, path: &[String], replace: bool) -> bool {
         match (self, source) {
-            (Self::Json(copy), Self::Json(Value::Object(source))) => {
-                json_at(source, path).is_some_and(|value| json_add(copy, path, value))
+            (Self::Json(copy), Self::Json(source)) => {
+                json_at(source, path).is_some_and(|value| json_put(copy, path, value, replace))
             }
             (Self::Toml(copy), Self::Toml(source)) => {
                 let value = path
                     .iter()
                     .try_fold(source.as_item(), |item, key| item.get(key));
-                value.is_some_and(|value| toml_add(copy.as_item_mut(), path, value))
+                value.is_some_and(|value| toml_put(copy.as_item_mut(), path, value, replace))
             }
             _ => false,
         }
+    }
+
+    /// Remove the value at `path`, which a kept path above it may have taken already.
+    fn remove(&mut self, path: &[String]) -> Option<()> {
+        let (last, parents) = path.split_last()?;
+        match self {
+            Self::Json(value) => {
+                let mut map = value.as_object_mut()?;
+                for key in parents {
+                    map = map.get_mut(key)?.as_object_mut()?;
+                }
+                map.shift_remove(last)?;
+            }
+            Self::Toml(document) => {
+                let mut table: &mut dyn toml_edit::TableLike = document.as_table_mut();
+                for key in parents {
+                    table = table.get_mut(key)?.as_table_like_mut()?;
+                }
+                table.remove(last)?;
+            }
+        }
+        Some(())
     }
 
     fn set(&mut self, set: &[Setting]) -> Result<(), Failure> {
@@ -323,19 +413,19 @@ fn toml_bare_value(value: &mut toml_edit::Value) {
     }
 }
 
-/// The value of `map` at `path`, if each level holds it.
-fn json_at<'a>(map: &'a Map<String, Value>, path: &[String]) -> Option<&'a Value> {
+/// The value of `document` at `path`, if each level holds it.
+fn json_at<'a>(document: &'a Value, path: &[String]) -> Option<&'a Value> {
     let (last, parents) = path.split_last()?;
-    let mut map = map;
+    let mut map = document.as_object()?;
     for key in parents {
         map = map.get(key)?.as_object()?;
     }
     map.get(last)
 }
 
-/// Add `value` at `path` in `document` when the path is absent, creating each missing table, and
-/// whether it was added.
-fn json_add(document: &mut Value, path: &[String], value: &Value) -> bool {
+/// Put `value` at `path` in `document`, creating each missing table, unless a value is there and
+/// `replace` does not hold, and whether it was put.
+fn json_put(document: &mut Value, path: &[String], value: &Value, replace: bool) -> bool {
     let Some((last, parents)) = path.split_last() else {
         return false;
     };
@@ -351,14 +441,14 @@ fn json_add(document: &mut Value, path: &[String], value: &Value) -> bool {
     let Value::Object(map) = current else {
         return false;
     };
-    if map.contains_key(last) {
+    if !replace && map.contains_key(last) {
         return false;
     }
     map.insert(last.clone(), value.clone());
     true
 }
 
-fn toml_add(document: &mut Item, path: &[String], value: &Item) -> bool {
+fn toml_put(document: &mut Item, path: &[String], value: &Item, replace: bool) -> bool {
     let Some((name, rest)) = path.split_first() else {
         return false;
     };
@@ -367,7 +457,7 @@ fn toml_add(document: &mut Item, path: &[String], value: &Item) -> bool {
         return false;
     };
     if rest.is_empty() {
-        if table.contains_key(name) {
+        if !replace && table.contains_key(name) {
             return false;
         }
         let mut value = value.clone();
@@ -375,7 +465,13 @@ fn toml_add(document: &mut Item, path: &[String], value: &Item) -> bool {
         if inline {
             value.make_value();
         }
-        table.insert(name, value);
+        // In place, so the key keeps its comment and its place.
+        match table.get_mut(name) {
+            Some(held) => *held = value,
+            None => {
+                table.insert(name, value);
+            }
+        }
         return true;
     }
     if table.get(name).is_none() {
@@ -390,7 +486,7 @@ fn toml_add(document: &mut Item, path: &[String], value: &Item) -> bool {
     }
     table
         .get_mut(name)
-        .is_some_and(|child| toml_add(child, rest, value))
+        .is_some_and(|child| toml_put(child, rest, value, replace))
 }
 
 fn json_kind(value: &Value) -> &'static str {
@@ -777,6 +873,10 @@ mod tests {
             json.rewrite("// a comment\n{}"),
             Err(Failure::Parse(_))
         ));
+        assert_eq!(
+            json.rewrite("null"),
+            Err(Failure::Parse("not a JSON object".to_string()))
+        );
         let toml = edit(Format::Toml, None, &[(&["a"], "b")]);
         assert!(matches!(toml.rewrite("{\"a\": 1}"), Err(Failure::Parse(_))));
     }
