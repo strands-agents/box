@@ -154,6 +154,10 @@ The server's configured executable path remains separate from its alias name. Se
 If a declared alias has no matching command, the broker returns a distinct non-match response.
 The alias then replaces itself with the ordinary program inside the agent's sandbox.
 
+A program that starts a host shell by its absolute path, such as `/bin/sh`, does not search `PATH`,
+so the sandbox refuses the launch and the alias never runs. The
+[Shell reference](../user/shell.md#a-program-that-starts-binsh-by-its-path) lists the workarounds.
+
 Fallback searches the agent's effective `PATH`, skipping the alias directory and links to its own
 image. An absent or empty `PATH` searches `/usr/bin:/bin`, never the working directory. It retains
 the arguments, working directory, composed environment, and standard streams.
