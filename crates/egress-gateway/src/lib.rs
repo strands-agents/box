@@ -10,7 +10,6 @@ const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 mod audit;
 mod boundary;
 mod capability;
-#[cfg(any(test, feature = "tls-intercept"))]
 mod charset;
 #[cfg(feature = "tls-intercept")]
 mod client;

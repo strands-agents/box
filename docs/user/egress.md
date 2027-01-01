@@ -153,6 +153,8 @@ credential that a server:
 - encodes three or more times, or encodes once more after writing a space as `+`.
 - decodes and then writes in another notation, such as JSON (`\/`, `\u002B`) or HTML (`&#x2F;`,
   `&amp;`). This applies to every placement.
+- writes in a charset that the gateway can't read. See
+  [Response charset on a credential route](#response-charset-on-a-credential-route).
 
 The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
 whenever it takes over the request's `Cookie` header. That is a route with
@@ -284,6 +286,92 @@ What this does not cover:
   `Content-Range` names a unit other than `bytes`, or no unit. The gateway can't tell that
   response from a whole one.
 
+## Response charset on a credential route
+
+The gateway looks for a credential in the bytes of a response. It finds the credential as it is
+written in UTF-8, and also with zero bytes between its characters, which is how UTF-16 and UTF-32
+write it. Most other charsets write a letter, a digit, or a mark from ASCII as the same byte that
+UTF-8 does. A few charsets do not, and the gateway can't read a response in one of those. So on a
+credential route the gateway does not ask for another charset, and it refuses a response that
+says it is in a charset it can't read.
+
+| Request or response | What the gateway does |
+|---|---|
+| A route matches the request, and it gets a credential, an [optional credential skips it](#a-credential-that-some-requests-skip), or an `aws://` route signs it | Removes the `Accept-Charset` header before the request leaves, and signs without it. The `Accept` header leaves as sent. |
+| A response with a body whose `Content-Type` names a charset from the list below | Refuses the response with `response blocked by egress control`. The gateway reads every `Content-Type` header and what follows the `=` after every `charset` in it, up to the next `;`, without the single or double quotes around it; a name that starts with a quote is read up to the quote that closes it, whatever it holds. Where two `Content-Type` values arrive joined by a `,`, it reads the charset of each. The request has already reached the server. |
+| A response in UTF-16 or UTF-32, in either byte order, with or without a byte-order mark, whether or not it names that charset | Delivers the response, with each copy of the credential replaced. The `[REDACTED]` marker is written with the same zero bytes between its characters, so the text around it still reads. |
+| A response that names no charset, any other charset, or a name that is not a charset | Delivers the response, with each copy of the credential replaced. |
+| A response with no body, such as one to `HEAD` | Delivers the response, whatever charset it names. |
+| No route matches the request, and it goes to [a host and port whose responses are scanned](#responses-from-a-routes-host) | Treats the request and the response as the rows above do. |
+| The request goes to a host and port that no route names | Changes neither the request nor the response. |
+
+The rows about a response apply to every request that a route matches, and to every request to a
+host and port whose responses are scanned. A [partial response](#ranged-requests-on-a-credential-route)
+that is delivered is scanned the same way, in the parts the server sends.
+
+The gateway refuses these charsets. It compares only the letters and digits of a name, in any
+letter case, so `UTF-7`, `utf7`, and `utf_7` are one name. For a code page and for a whole name
+it also drops one `x` at the start of the name, so `x-IBM1025` is `IBM1025`:
+
+- UTF-7, which can write any character as base64 text: every name that holds `utf-7`, such as
+  `utf-7`, `x-utf-7`, `unicode-1-1-utf-7`, and `x-imap4-modified-utf7`, and `imap-mailbox-name`,
+  `u7`, and Windows code page 65000.
+- EBCDIC, which writes every ASCII character as another byte: every name that holds `ebcdic`, such
+  as `ebcdic-cp-us`, `ibm-thai`, `csibmthai`, `posix-bc`, and these IBM code pages after `ibm`,
+  `cp`, `cpibm`, `csibm`, or `ccsid`, or as a number alone, with or without zeros before the
+  number: 37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 300, 420,
+  423, 424, 500, 803, 833 to 838, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025,
+  1026, 1027, 1047, 1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140 to 1149,
+  1153 to 1158, 1160, 1164, 1165, 1166, 1175, 1364, 1371, 1377, 1388, 1390, 1399, 4396, 4517, 4899,
+  4930, 4933, 4971, 5026, 5035, 5123, 8482, 9030, 12712, 13121, 13124, 16684, 16804, and 28709. The
+  page is the digits that follow the prefix, and a name can go on after them: `ibm-37_P100-1995`
+  and `500V1` are pages 37 and 500. A name that starts with `osf1002` gives the page after it in
+  hex, so `OSF10020025` is page 37.
+- ISO-2022 and HZ, which can put a shift sequence between two characters: every name that holds
+  `iso-2022`, such as `iso-2022-jp`, `iso-2022-kr`, and `iso-2022-cn`, and `hz`, `hz-gb`,
+  `hz-gb-2312`, `cshzgb2312`, `replacement`, `jis`, `jis_encoding`, `csjisencoding`,
+  `jisautodetect`, `7bit-jis`, `jis7`, and `jis8`, and Windows code pages 50220, 50221, 50222,
+  50225, 50227, 50229, and 52936. A Windows code page is a name such as `windows-50220`,
+  `cp50220`, `ms50220`, or the number alone.
+- SCSU and BOCU-1, which compress text: `scsu`, `csscsu`, `bocu-1`, and `csbocu-1`.
+
+This check reads only the name a response gives for its charset. A response whose body is in one
+of these charsets, and that names another charset, a name not listed here, or no charset, is
+delivered as it is, and a credential in that body is not replaced.
+
+What this costs on a credential route:
+
+- A server that answers only in one of the refused charsets can't be read through the route. Ask
+  the server for UTF-8 where it has a setting for that.
+- A response that holds a zero byte is held back more from that byte on. The gateway then also
+  looks for each form of the credential with one and with three zero bytes between its
+  characters, so a streamed response waits for a tail about seven times as long as before: for a
+  credential of 40 characters, 273 bytes in place of 39. For a `query_param` credential and for
+  credsd tokens, whose forms are scanned together, the tail is four times as long. A response
+  with no zero byte, which is what JSON and server-sent events are, is held back as before.
+- The gateway does more work for each byte of a response that holds a zero byte, such as most
+  binary downloads.
+- Text in a response that matches the credential with zero bytes between its characters is
+  replaced, as text that matches the credential itself is.
+
+What this does not cover:
+
+- A credential with a character at or above U+0100, or one of a single character, in a body in
+  UTF-16 or UTF-32. The gateway looks for a credential with zero bytes between its characters
+  only when each of its characters is below U+0100.
+- A body in a charset the gateway can't read that names another charset or none, or that names
+  that charset by a name not listed above. The gateway delivers that body as it is.
+- A charset that only the body names, such as an HTML `<meta charset>` tag or an XML declaration,
+  or one that a part of a `multipart` body names.
+- A credential that holds a character outside ASCII, in a body in a single-byte or East Asian
+  charset. Its bytes there differ from the stored ones, so the gateway does not replace it.
+- A credential that holds `\` or `~`, in a body from a server whose Shift_JIS encoder follows the
+  older JIS tables and writes those two characters as other bytes. The `shift_jis_2004` and
+  `shift_jisx0213` codecs of Python 3.9 do that; its `shift_jis` and `cp932` codecs and the
+  `iconv` of glibc 2.34 write them as the ASCII bytes. Other encoders were not checked.
+- A national variant of ISO 646, which writes a few marks such as `#`, `$`, `[`, or `~` as other
+  characters.
+
 ## Several credentials on one route
 
 An API that takes two keys on one request gets one route with a `credential` table. Each entry is
@@ -389,7 +477,8 @@ For each such request:
   for an HTTP/1.0 request.
 - A streamed response holds back its last bytes until more bytes or the end of the response
   arrive: one byte fewer than the credential's length, for each credential the host and port are
-  scanned for, and for each of its forms under `basic_auth`. For a `query_param` credential, it is the
+  scanned for, and for each of its forms under `basic_auth`. From the first zero byte of a
+  response it holds back [more](#response-charset-on-a-credential-route). For a `query_param` credential, it is the
   amount [Placement](#placement) gives, once for all its spellings. A stream that sends one short
   event and then waits, such as a server-sent event or a long poll, delivers the end of that event
   late.
@@ -1029,7 +1118,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
-| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
+| `response blocked by egress control` | The server sent a compressed response to a credentialed request, or to any request to [a host and port that a route with an `env://` or declared-scheme credential, or a credsd token, names](#responses-from-a-routes-host), a response to such a request in [a charset the gateway can't read](#response-charset-on-a-credential-route), or a [partial response](#ranged-requests-on-a-credential-route) to a request on a credential route, or to such a host and port, that no `aws://` route alone signs. A response that names a compression but has no body, such as one to `HEAD`, is not refused. |
 | `response blocked by egress control: a header name holds a credential` | A response header name holds [a credential the response is scanned for](#a-credential-in-a-response-header-name). The request has already been sent. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The

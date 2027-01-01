@@ -11,6 +11,10 @@ use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target}
 /// The `accept-encoding` every credentialed request carries.
 pub(super) const IDENTITY_ENCODING: &str = "identity";
 
+/// The request field that asks for a response in a named charset, which no credentialed request
+/// carries.
+pub(super) const CHARSET_FIELD: &str = "Accept-Charset";
+
 /// The request fields that ask for part of a response: `Range` and `If-Range`, Apache httpd's
 /// `Request-Range`, and Azure Blob's `x-ms-range`.
 pub(super) const RANGE_FIELDS: [&str; 4] = ["Range", "If-Range", "Request-Range", "x-ms-range"];
@@ -246,6 +250,11 @@ impl CredentialCapability {
                     name: "accept-encoding".to_string(),
                     value: Zeroizing::new(IDENTITY_ENCODING.to_string()),
                 });
+                // For the same reason the request does not ask for a charset: the origin then
+                // answers in its default one.
+                mutations.push(Mutation::StripHeader {
+                    name: CHARSET_FIELD.to_string(),
+                });
                 Ok(RequestEdits {
                     mutations,
                     advisory,
@@ -306,6 +315,9 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
+        if !res.body.is_empty() && unread_charset(&res.headers).is_some() {
+            return Err(UNREAD_CHARSET_REASON.to_string());
+        }
         // A partial response on this credential's route is refused, unless the request was signed.
         // A signed route's response is scanned below in the parts the server sends. The set
         // refuses a partial response from another path of a scanned host and port, where no
@@ -344,8 +356,9 @@ pub(super) fn forces_identity(mutation: &Mutation) -> bool {
     )
 }
 
-/// The request headers to sign over: every header except `accept-encoding` and `content-length`,
-/// then `identity` forced. The signer gets each header that leaves, with its wire value, and signs
+/// The request headers to sign over: every header except `accept-encoding`, `accept-charset` and
+/// `content-length`, then `identity` forced. `accept-charset` is dropped because the request
+/// leaves without it. The signer gets each header that leaves, with its wire value, and signs
 /// all but the headers that botocore does not sign. `accept-encoding` is re-added as `identity`
 /// (the scrub needs an unencoded response). `content-length` is dropped because the forwarding
 /// layer owns it — `write_request` refreshes it, and omits it entirely on a bodyless request — so
@@ -357,6 +370,7 @@ pub(super) fn headers_for_signing<'a>(
     let mut out: Vec<(String, String)> = headers
         .filter(|(name, _)| {
             !name.eq_ignore_ascii_case("accept-encoding")
+                && !name.eq_ignore_ascii_case(CHARSET_FIELD)
                 && !name.eq_ignore_ascii_case("content-length")
         })
         .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -400,6 +414,21 @@ pub(crate) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&
         })
         .map(str::trim)
 }
+
+/// The first charset, over every `Content-Type` header, that the response scan cannot read.
+pub(super) fn unread_charset(headers: &crate::boundary::HeaderMap) -> Option<&str> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .flat_map(|(_, value)| crate::charset::named_in(value))
+        .find(|charset| crate::charset::hides_ascii(charset))
+}
+
+/// Why a response with a body in a charset the scan cannot read is refused, in fixed words: the
+/// name a `Content-Type` gives is the server's text, and stays out of the reason.
+pub(super) const UNREAD_CHARSET_REASON: &str = "the response to a credentialed request arrived \
+     with a Content-Type charset that the response scan cannot read; it is refused rather than \
+     delivered unscanned";
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -1055,6 +1084,240 @@ pub(super) mod tests {
         let outcome = capability.on_request(&req, RequestMode::Unpaired).unwrap();
 
         assert!(outcome.mutations.is_empty());
+    }
+
+    /// A request that gets a credential leaves without `Accept-Charset`, and one off the route
+    /// keeps it.
+    #[test]
+    fn a_credentialed_request_leaves_without_accept_charset() {
+        let (capability, phantom) = header_capability("api.github.com", "real-secret");
+        let removes = |mutations: &[Mutation]| {
+            mutations.iter().any(
+                |m| matches!(m, Mutation::StripHeader { name } if name.eq_ignore_ascii_case("accept-charset")),
+            )
+        };
+        let mut headers = HeaderMap::new();
+        headers.append("Authorization", format!("Bearer {phantom}"));
+        headers.append("accept-charset", "utf-16");
+        let on_route = capability
+            .on_request(&request("api.github.com", headers), RequestMode::Unpaired)
+            .unwrap();
+        assert!(removes(&on_route.mutations));
+
+        let mut headers = HeaderMap::new();
+        headers.append("Accept-Charset", "utf-16");
+        let off_route = capability
+            .on_request(&request("example.com", headers), RequestMode::Unpaired)
+            .unwrap();
+        assert!(!removes(&off_route.mutations));
+    }
+
+    /// A signature covers neither `Accept-Charset`, which the request leaves without, nor the
+    /// workload's `Accept-Encoding`, and it covers every other header.
+    #[test]
+    fn the_headers_to_sign_leave_out_accept_charset() {
+        let headers = headers_of(&[
+            ("Host", "example.com"),
+            ("ACCEPT-CHARSET", "utf-16"),
+            ("Accept-Encoding", "gzip"),
+            ("Accept", "text/plain;charset=utf-16"),
+        ]);
+        let signed = headers_for_signing(headers.iter());
+        let names: Vec<&str> = signed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Host", "Accept", "accept-encoding"]);
+    }
+
+    /// The table of cases for [`unread_charset`]: the first name, over every `Content-Type`
+    /// header, of a charset the scan cannot read.
+    #[test]
+    fn a_charset_the_scan_does_not_read_is_found_in_every_content_type() {
+        for (pairs, unread) in [
+            (vec![], None),
+            (vec![("Content-Type", "application/json")], None),
+            (
+                vec![("Content-Type", "application/json; charset=utf-8")],
+                None,
+            ),
+            (
+                vec![("Content-Type", "text/html; charset=ISO-8859-1")],
+                None,
+            ),
+            (
+                vec![("Content-Type", "application/json; charset=utf-16")],
+                None,
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=some-new-name")],
+                None,
+            ),
+            (vec![("X-Other", "text/plain; charset=utf-7")], None),
+            (
+                vec![("Content-Type", "application/json; charset=utf-7")],
+                Some("utf-7"),
+            ),
+            (
+                vec![("content-type", "application/json;charset=\"IBM037\"")],
+                Some("IBM037"),
+            ),
+            (
+                vec![(
+                    "CONTENT-TYPE",
+                    "text/plain; charset=utf-8; charset=iso-2022-kr",
+                )],
+                Some("iso-2022-kr"),
+            ),
+            (
+                vec![
+                    ("Content-Type", "text/plain; charset=utf-8"),
+                    ("Content-Type", "text/plain; charset=utf-7"),
+                ],
+                Some("utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset*=iso-8859-1'en'utf-7")],
+                Some("iso-8859-1'en'utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=\";utf-7\"")],
+                Some(";utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=';utf-7'")],
+                Some(";utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=\"utf-7")],
+                Some("\"utf-7"),
+            ),
+            (
+                vec![("Content-Type", "text/plain; charset=\"utf-8\"utf-7")],
+                Some("\"utf-8\"utf-7"),
+            ),
+            (vec![("Content-Type", "text/plain; charset=\"utf-8")], None),
+        ] {
+            assert_eq!(unread_charset(&headers_of(&pairs)), unread, "{pairs:?}");
+        }
+    }
+
+    /// The unpaired response path refuses a body in a charset the scan cannot read, and leaves
+    /// one off the route alone.
+    #[test]
+    fn a_response_in_a_charset_the_scan_does_not_read_is_refused() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        let other_hosts = crate::capability::CapabilitySet::new(vec![
+            header_capability("api.github.com", "fake-value-0001").0,
+        ]);
+        let body = b"+AGYAYQBrAGU-";
+        for charset in ["utf-7", "ibm037", "iso-2022-jp", "hz-gb-2312"] {
+            let pairs = [("Content-Type", &*format!("text/plain; charset={charset}"))];
+            let mut res = InterceptedResponse::http(200, headers_of(&pairs), body.to_vec());
+            assert_eq!(
+                capability.on_response(&mut res, &on_route).unwrap_err(),
+                UNREAD_CHARSET_REASON,
+                "{charset}"
+            );
+            // A host that no route names is not checked: the set calls no credential for it.
+            let mut res = InterceptedResponse::http(200, headers_of(&pairs), body.to_vec());
+            other_hosts
+                .apply_to_response(&mut res, &Target::new("example.com", 443))
+                .unwrap();
+            assert_eq!(res.body, body);
+            // A response with no body is delivered whatever charset it names.
+            let mut empty = InterceptedResponse::http(200, headers_of(&pairs), Vec::new());
+            capability.on_response(&mut empty, &on_route).unwrap();
+        }
+    }
+
+    /// The unpaired response path delivers a body in a charset the scan reads, or in one it does
+    /// not know, with the value replaced.
+    #[test]
+    fn a_response_in_a_charset_the_scan_reads_is_delivered_with_the_value_replaced() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        for charset in ["utf-8", "ISO-8859-1", "windows-1252", "cp949", "undefined"] {
+            let mut read = InterceptedResponse::http(
+                200,
+                headers_of(&[("Content-Type", &format!("text/plain; charset={charset}"))]),
+                b"Bearer fake-value-0001".to_vec(),
+            );
+            capability.on_response(&mut read, &on_route).unwrap();
+            assert_eq!(read.body, b"Bearer [REDACTED]", "{charset}");
+        }
+    }
+
+    /// The unpaired response path replaces a value written in UTF-16 or UTF-32, in either byte
+    /// order, with or without a byte-order mark or a `Content-Type` that names the charset.
+    #[test]
+    fn a_value_between_zero_bytes_is_replaced_in_a_response() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        let wide = |charset: &str, text: &str| -> Vec<u8> {
+            let units = text.chars().map(u32::from);
+            match charset {
+                "utf-16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                "utf-16be" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                "utf-32le" => units.flat_map(u32::to_le_bytes).collect(),
+                _ => units.flat_map(u32::to_be_bytes).collect(),
+            }
+        };
+        for charset in ["utf-16le", "utf-16be", "utf-32le", "utf-32be"] {
+            for mark in ["", "\u{feff}"] {
+                for label in [None, Some(charset), Some("utf-8")] {
+                    let named = label.map(|label| format!("text/plain; charset={label}"));
+                    let pairs: Vec<(&str, &str)> = named
+                        .iter()
+                        .map(|value| ("Content-Type", value.as_str()))
+                        .collect();
+                    let body = wide(charset, &format!("{mark}Bearer fake-value-0001\n"));
+                    let mut res = InterceptedResponse::http(200, headers_of(&pairs), body);
+                    capability.on_response(&mut res, &on_route).unwrap();
+                    assert_eq!(
+                        res.body,
+                        wide(charset, &format!("{mark}Bearer [REDACTED]\n")),
+                        "{charset} {mark:?} {label:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reason a charset is refused is the same fixed words whatever the `Content-Type` holds.
+    #[test]
+    fn the_reason_a_charset_is_refused_holds_no_text_of_the_reply() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        for value in [
+            "text/plain; charset=utf-7-fake-value-0001",
+            "text/plain; charset=utf-7 and some text a server wrote here",
+            "text/plain; charset=utf-7",
+        ] {
+            let mut res = InterceptedResponse::http(
+                200,
+                headers_of(&[("Content-Type", value)]),
+                b"body".to_vec(),
+            );
+            let reason = capability.on_response(&mut res, &on_route).unwrap_err();
+            assert_eq!(reason, UNREAD_CHARSET_REASON, "{value}");
+            assert!(!reason.contains("fake-value-0001"), "{value}");
+        }
+    }
+
+    /// A part of a body on a credential route is refused as a part, whatever bytes it starts
+    /// with, and a whole body that starts with a byte-order mark is delivered.
+    #[test]
+    fn a_part_of_a_body_is_refused_as_a_part_whatever_it_starts_with() {
+        let (capability, _phantom) = header_capability("api.github.com", "fake-value-0001");
+        let on_route = Target::new("api.github.com", 443);
+        let part = vec![0xff, 0xfe, 0x10, 0x20];
+        for pairs in [vec![("Content-Range", "bytes 8-11/100")], vec![]] {
+            let mut res = InterceptedResponse::http(206, headers_of(&pairs), part.clone());
+            let reason = capability.on_response(&mut res, &on_route).unwrap_err();
+            assert!(reason.contains("is partial"), "{pairs:?}: {reason}");
+        }
+        let mut whole = InterceptedResponse::http(200, headers_of(&[]), part.clone());
+        capability.on_response(&mut whole, &on_route).unwrap();
+        assert_eq!(whole.body, part);
     }
 
     /// A compressed body on a credentialed route is refused, because the scrub cannot read it.
