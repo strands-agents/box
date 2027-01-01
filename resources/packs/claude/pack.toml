@@ -176,7 +176,9 @@ optional = true
 sync = true
 
 # Your display preferences, Claude Code's behavior variables, your model, and your permission mode
-# and rules. No key that holds a command, a credential, or a folder the box would have to grant.
+# and rules. Each rule comes in as you wrote it, so a credential typed in a rule comes in with it.
+# No other kept key is a place for a command, a credential, or a folder the box would have to
+# grant.
 [[storage.files]]
 source = "${{ home }}/.claude/settings.json"
 target = "config/settings.json"
