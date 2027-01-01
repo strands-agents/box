@@ -34,7 +34,7 @@ cedar-policy-core = "=4.11.0"
 # Generates typed Cedar action schemas from raw MCP tools/list responses.
 cedar-policy-mcp-schema-generator = "=0.6.1"
 # Parses raw MCP tools/list responses into the generator's server description.
-mcp-tools-sdk = "=0.4.1"
+mcp-tools-sdk = "=0.5.0"
 # Read an MCP `date-time` or `duration` argument that Cedar's constructor rejects, so it can be
 # rewritten in a spelling Cedar accepts.
 chrono = { version = "0.4.42", default-features = false, features = ["std"] }
