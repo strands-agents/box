@@ -151,9 +151,10 @@ otherwise, because a process that can write the program, such as one in a projec
 [configured command integrity](config.md#configured-command-integrity).
 
 Box checks only the first element of `command`. It doesn't check a script that a later element names,
-the interpreter in a `#!` line, a module, or a package that `npx` finds in its cache or in
-`node_modules` of the server's `workspace` or of a directory above it. The server shares the agent's
-`workspace` unless you set one. If the agent can write the server's code, do one of these:
+the interpreter in a `#!` line, a module, or a package that a launcher such as `npx` finds in its
+cache or in `node_modules` of the server's `workspace` or of a directory above it. A server in
+`box.toml` shares the agent's `workspace` unless its table sets one. If the agent can write the
+server's code, do one of these:
 
 - Add the directory that holds the code to `deny_write` of each table that can write it.
 - When the server finds its code through its `workspace`, as with a relative script or a package in
@@ -161,7 +162,7 @@ the interpreter in a `#!` line, a module, or a package that `npx` finds in its c
   `node_modules` there or above it links back into one, as in a monorepo.
 
 Strands Shell and Monty follow your policy, not these filesystem lists. If your policy lets them write
-that directory or that `workspace`, add the two
+or move that directory, that `workspace`, or a directory above it, add the two
 [`forbid` rules](config.md#agentfilesystem-and-toolnamefilesystem) that keep it.
 
 ### Share a launcher

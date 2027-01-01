@@ -372,7 +372,7 @@ credential, in three cases:
 In those cases it also refuses an encoded `%`, `;`, `?`, `#`, or control character, a segment that
 starts with `..`, and an escape that isn't UTF-8. Host-wide rules and host-wide credentials still
 support names that include these forms, except on a route whose [backend](egress.md#backends) adds a
-path prefix.
+path prefix. A path rule that names no host applies to every host, so name the host in the rule too.
 
 A permit can't name one of these forms. With `context.input.path like "/projects/a%2Fb/*"` as the
 only permit, Box refuses `/projects/a%2Fb/issues`. npm needs such names: it asks the registry for

@@ -951,9 +951,11 @@ entry as `deny_write  <path>  (read-only)`. A `[tool.<name>] command` below a `d
 directory is still refused, as every tool command inside a write grant is. The program of a local
 MCP server is [accepted there](#configured-command-integrity).
 
-These rules keep Strands Shell and Monty from changing the directory of the example. The second rule
-names each directory above it. A request that moves one takes the protected directory along, and the
-agent can then make a new directory at the old path.
+These rules keep Strands Shell and Monty from changing the directory of the example, or moving
+another one onto it. The second rule names each directory above it. A request that moves one takes
+the protected directory along, and the agent can then make a new directory at the old path. Write a
+path in your home with `~`: for `~/project/.venv`, the directories above it are `~/project` and `~`.
+Box [refuses the full spelling](policy.md#a-literal-that-nothing-can-match).
 
 ```text
 @id("keep_venv")
