@@ -64,6 +64,7 @@ as `~/.claude` from it. A run protects both the box home and `~/.strands/box`
         |-- policy.dw        written by box run
         |-- profile-name     written by box run: the full profile name
         |-- records.jsonl    written by Box Core
+        |-- code/            while the run lasts: what the agent unpacks and runs
         `-- box/             box_dir: Box Core's state for this run
 ```
 
@@ -424,6 +425,7 @@ Compared with the merged profile and packs, `box run` made these changes:
 | Replaced each placeholder with its value, each existing filesystem access entry with its real path, dropped each `optional` entry that does not exist, dropped each entry, table, and `{ value, when }` value whose `when` does not hold, and put `value` in place of each other `{ value, when }` table. | Every template field. |
 | Replaced `program`, `helpers`, and `hosts` with the real file as `command`, set the base `PATH` and `TMPDIR` that the table does not set (with read and write on the default `TMPDIR`, the tool's own folder `tool-tmp/<tool>` in the run's directory), added the interpreter's reads and deny entries and the helpers, added the variables, filesystem, and program folder of each kept tool that the tool's tool pack extends, left out each tool that only a tool pack's `extend` brings in, and put the workspace first in `read`, and in `write`, as far as `[project] access` allows. | Each `[tool.<name>]` that names a `program`. |
 | Set the workspace, put it first in `read` and `write` as far as `[project] access` allows, and added each storage directory. | `[agent]`, `[agent.filesystem]`. |
+| When the agent's `env` names [`run.code`](profile-language.md#built-in-names), added a new folder in the run's `code` folder. | `read`, `write`, and `exec` of `[agent.filesystem]`, and `deny` of each `[tool.<name>.filesystem]` and each `type = "stdio"` `[mcp.<name>.filesystem]`. |
 | Added an `[mcp.<name>]` table for each server that the packs' `[[mcp-servers]]` rows name and the box can run. | `[mcp]`. |
 | Added a deny of `<workspace>/.box`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`. A detected stdio server gets every `deny` entry of the agent. |
 | Added each entry of the profile's `[filesystem] deny_write` to each process's `deny_write`, then dropped each `deny_write` entry that no write grant of that process holds. Added each entry of its `[filesystem] deny` to each process's `deny`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`, detected servers included. |
@@ -699,12 +701,13 @@ program search. It also refuses a workspace that holds the run directory or lies
 
 - A `write` or `write_file` entry holds or lies inside a protected directory (`~/.strands/box`, the
   directory of the `box` binary, or the resources directory), and is not inside the run's own
-  storage.
+  storage or the agent's own [`run.code`](profile-language.md#built-in-names) folder.
 - A program lies under a write grant of a table (`agent`, `tool.<name>`, or `mcp.<name>`), and
   that table's `deny_write`, after the profile's `[filesystem] deny_write` joins it, holds no
   folder that holds the program. A program here is element 0 of a
   `command`, an existing argument file (absolute for an authored process; also relative or in a
-  flag value for an extended detected MCP server), an `exec` entry, or a directory on a process's
+  flag value for an extended detected MCP server), an `exec` entry other than the agent's `run.code`
+  folder, or a directory on a process's
   `env.PATH`, or on the operator's `PATH` for a process with no `env.PATH` and for each stdio MCP
   server. An unextended detected server's arguments are exempt. The message names the table.
 
@@ -766,7 +769,7 @@ while it removes it.
 | `resources/editing-box-profile.md` | The standalone editing guide, beside the shipped packs. `box help agent` prints its path. |
 | `~/.strands/box/packs/<name>/pack.toml` | A pack the operator adds. |
 | `~/.strands/box/storage/<profile>/default/` | The storage of one profile, which every workspace it runs in shares. |
-| `~/.strands/box/r/<id>/` | One run: `box.toml`, `policy.dw`, `profile-name`, `records.jsonl`, and `box/` (its `box_dir`). |
+| `~/.strands/box/r/<id>/` | One run: `box.toml`, `policy.dw`, `profile-name`, `records.jsonl`, `box/` (its `box_dir`), and, while an agent whose `env` names `run.code` runs, `code/`. |
 | `<workspace>/.box` | The project configuration directory. Every run denies the workload a write there. |
 | `BOX_RESOURCES` | The directory that holds `packs/<name>/pack.toml`. Default: `resources/` beside the `box` binary, then, in a debug build, the source tree's `resources/`. |
 

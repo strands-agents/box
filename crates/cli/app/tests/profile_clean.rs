@@ -133,12 +133,12 @@ fn a_profile_clean_without_a_terminal_asks_and_removes_nothing() {
 }
 
 #[test]
-fn a_profile_clean_reports_what_it_removed_before_a_failure() {
+fn a_profile_clean_goes_on_after_a_failure_and_reports_what_it_removed() {
     use std::os::unix::fs::PermissionsExt as _;
     let home = Home::new();
     home.saved(CLAUDE_A, "claude");
     home.saved(CLAUDE_B, "claude");
-    let stuck = home.runs().join(CLAUDE_B).join("box");
+    let stuck = home.runs().join(CLAUDE_A).join("box");
     std::fs::write(stuck.join("state"), "").expect("a file");
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).expect("read-only");
 
@@ -264,6 +264,7 @@ fn a_profile_clean_of_all_removes_a_linked_run_folder_but_keeps_its_target_and_f
     let elsewhere = home.path.join("elsewhere");
     std::fs::create_dir_all(elsewhere.join("box")).expect("a folder");
     std::fs::write(elsewhere.join("profile-name"), "claude\n").expect("a record");
+    std::fs::create_dir_all(elsewhere.join("code/src")).expect("a folder named like a run's");
     std::os::unix::fs::symlink(&elsewhere, home.runs().join(CLAUDE_B)).expect("a link");
     std::fs::write(home.runs().join("notes.txt"), "kept\n").expect("a file");
 
@@ -274,7 +275,7 @@ fn a_profile_clean_of_all_removes_a_linked_run_folder_but_keeps_its_target_and_f
         "the link is removed"
     );
     assert!(
-        elsewhere.join("profile-name").exists(),
+        elsewhere.join("profile-name").exists() && elsewhere.join("code/src").exists(),
         "the link's target stays"
     );
     assert!(

@@ -257,6 +257,34 @@ its variables, and why it declares none for some, and
 [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
 has the fixes.
 
+## Let the agent run what it unpacks
+
+The agent can't run a program, or load a library, from a folder that it can write. Some agents are
+one program file that holds native libraries: at each start, the program writes them to a folder and
+loads them. In the agent pack, set the variable that picks this folder to `${{ run.code }}`:
+
+```toml
+[env]
+BUN_TMPDIR = "${{ run.code }}"     # where a program built with Bun unpacks its libraries
+```
+
+`box run` then makes a new, empty folder in `~/.strands/box/r/<box-id>/code` that the agent can read,
+write, and run from. A pack that doesn't name it gets no such folder. A profile can set such a
+variable too, in `[agent.env]`.
+
+- What the agent starts from the folder runs in the agent's own sandbox. No policy rule decides that
+  start, and the history doesn't show it, as for each program in the agent's `exec` list.
+- No tool or MCP server of this box, and neither the box's shell nor its Python, can open a file in the
+  folder or start a program there. A program in the agent's `exec` list that the shell starts can: it
+  reaches the agent's files and can run any program there, and on macOS any other program too.
+- The folder is new at each start, also when you
+  [run in the same box again](cli.md#run-in-the-same-box-again), and `box` removes it when the run
+  ends. So the agent unpacks its libraries on every start. Point nothing there that must last.
+- Box warns at each start that the folder `is both writable and executable`. That is what the pack
+  asks for.
+- On Linux, a library also needs each system library that it links. Let the agent read the folder
+  that holds them, such as `/usr/lib64` or `/usr/lib/x86_64-linux-gnu`.
+
 ## Storage
 
 Storage is where an agent keeps its settings, sessions, and temporary files between runs, outside

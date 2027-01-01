@@ -1,10 +1,11 @@
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path};
 
 use nix::libc;
+use nix::sys::stat::{FchmodatFlags, Mode, fchmodat};
 
 use crate::error::Error;
 
@@ -133,6 +134,61 @@ pub fn remove_if_present(path: &Path) -> Result<bool, Error> {
     }
 }
 
+/// [`remove_if_present`] for a folder that a box wrote. It can hold folders closed to their owner, and
+/// more levels of them than this process has stack or open files for.
+pub fn remove_box_written(path: &Path) -> Result<bool, Error> {
+    // the removal reports what stays
+    let _ = flatten(path);
+    remove_if_present(path)
+}
+
+/// Move each folder below `path` up into it, open to its owner, so that a removal goes down one level.
+fn flatten(path: &Path) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    let top = open_closed(&open_directory(parent)?, name)?;
+    let mut waiting = folders_in(&top)?;
+    let mut number = 0_u64;
+    while let Some(name) = waiting.pop() {
+        let Ok(folder) = open_closed(&top, &name) else {
+            continue;
+        };
+        for child in folders_in(&folder)? {
+            // Linux moves a folder only when its owner may write it
+            let _ = open_closed(&folder, &child);
+            loop {
+                number += 1;
+                let unused = OsString::from(number.to_string());
+                match move_new_at(&folder, &child, &top, &unused) {
+                    Ok(false) => continue, // the name is taken
+                    Ok(true) => waiting.push(unused),
+                    Err(_) => {}
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Open the folder `name` in `directory` after its owner may read and change it, never through a link.
+fn open_closed(directory: &OwnedFd, name: &OsStr) -> std::io::Result<OwnedFd> {
+    let parent = Some(directory.as_raw_fd());
+    fchmodat(parent, name, Mode::S_IRWXU, FchmodatFlags::NoFollowSymlink)?;
+    open_at(directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
+
+/// The name of each folder in `directory`.
+fn folders_in(directory: &OwnedFd) -> std::io::Result<Vec<OsString>> {
+    let mut names = list_at(directory, usize::MAX)?.unwrap_or_default();
+    names.retain(|name| {
+        let found = metadata_at(directory, name);
+        found.is_ok_and(|found| found.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    });
+    Ok(names)
+}
+
 /// The result of a call that returns zero on success and sets `errno` on failure.
 fn zero_or_errno(status: impl Into<i64>) -> std::io::Result<()> {
     if status.into() == 0 {
@@ -188,7 +244,7 @@ pub fn metadata_at(directory: &OwnedFd, name: impl AsRef<OsStr>) -> std::io::Res
 }
 
 /// The names in `directory`, other than `.` and `..`, or none when it holds over `limit`.
-pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<String>>> {
+pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<OsString>>> {
     let copy = directory.try_clone()?;
     let fd = std::os::fd::IntoRawFd::into_raw_fd(copy);
     // SAFETY: `fd` is an open descriptor that `fdopendir` takes ownership of.
@@ -210,7 +266,7 @@ pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<
         }
         // SAFETY: `readdir` returned a valid entry whose name is a C string.
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let name = name.to_string_lossy().into_owned();
+        let name = OsStr::from_bytes(name.to_bytes()).to_os_string();
         if name == "." || name == ".." {
             continue;
         }
@@ -429,6 +485,56 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let root = directory.path().canonicalize().expect("canonical");
         (directory, root)
+    }
+
+    #[test]
+    fn a_folder_that_a_box_closed_is_removed_and_a_links_target_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_directory, root) = root();
+        let close = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("a mode");
+        };
+        let (left, outside) = (root.join("left"), root.join("outside"));
+        std::fs::create_dir_all(left.join("a/b")).expect("folders");
+        std::fs::write(left.join("a/b/file"), "").expect("a file");
+        std::fs::create_dir(&outside).expect("a folder");
+        symlink(&outside, left.join("a/link")).expect("a link");
+        close(&outside, 0o500);
+        // macOS makes no such name
+        #[cfg(target_os = "linux")]
+        {
+            let raw = left.join(OsStr::from_bytes(b"\xff"));
+            std::fs::create_dir_all(raw.join("x")).expect("a name that is not UTF-8");
+            close(&raw, 0);
+        }
+        close(&left.join("a/b"), 0);
+        close(&left.join("a"), 0o500);
+        close(&left, 0);
+        assert!(remove_box_written(&left).expect("a removal"));
+        assert!(!left.exists());
+        let mode = std::fs::metadata(&outside).expect("the target").mode();
+        close(&outside, 0o700);
+        assert_eq!(mode & 0o777, 0o500);
+    }
+
+    #[test]
+    fn a_box_written_folder_with_more_levels_than_the_stack_holds_is_removed() {
+        let (_directory, root) = root();
+        let left = root.join("left");
+        std::fs::create_dir(&left).expect("a folder");
+        let mut folder = open_directory(&left).expect("the folder");
+        for _ in 0..600 {
+            make_directory_at(&folder, "x", 0o700).expect("a level");
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+            folder = open_at(&folder, "x", flags, 0).expect("the level");
+        }
+        drop(folder);
+        let removal = std::thread::Builder::new().stack_size(256 * 1024);
+        let path = left.clone();
+        let removal = removal.spawn(move || remove_box_written(&path));
+        let removed = removal.expect("a thread").join().expect("its end");
+        assert!(removed.expect("a removal"));
+        assert!(!left.exists());
     }
 
     #[test]

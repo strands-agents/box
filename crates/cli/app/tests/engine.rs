@@ -1720,6 +1720,136 @@ fn a_profile_deny_folder_is_out_of_reach() {
     );
 }
 
+/// **An agent runs a program that it writes in its `run.code` folder, which each start of a run
+/// makes new and each end removes**, and the box's Shell neither reads it nor runs from it, nor does
+/// git, whatever policy permits.
+#[test]
+fn an_agent_runs_what_it_writes_in_a_folder_that_no_later_start_sees() {
+    let scene = Scene::new();
+    let programs = scene.home().join("programs");
+    std::fs::create_dir_all(&programs).expect("a folder");
+    // a copy of macOS's bash is killed, and on Linux only bash is sure to find its libraries here
+    let program = if cfg!(target_os = "macos") {
+        "/usr/bin/true"
+    } else {
+        "/bin/bash"
+    };
+    for folder in [&programs, &scene.workspace()] {
+        std::fs::copy(program, folder.join("program")).expect("a program");
+    }
+    let cp = Path::new("/bin/cp").canonicalize().expect("cp");
+    scene.pack(
+        "unpacks",
+        &format!(
+            r#"
+[pack]
+name = "unpacks"
+version = 1
+kind = "agent"
+
+[run]
+command = ["/bin/bash", "--noprofile", "--norc"]
+
+[env]
+PATH = "/usr/bin:/bin"
+CODE = "${{{{ run.code }}}}"
+
+[filesystem]
+read = [{programs:?}]
+exec = [{cp:?}]
+"#
+        ),
+    );
+    scene.profile(
+        "unpacks",
+        "packs = [\"unpacks\", \"@box/base\", \"@box/git\"]\n",
+        r#"@id("all") permit (principal, action, resource);"#,
+    );
+    // on Linux git's sandbox has no libraries for the copied program
+    let (git, git_said) = if cfg!(target_os = "macos") {
+        let run = |folder| format!(r#"bash -c "git -c alias.x='!{folder}/program' x""#);
+        let checks = [
+            check("git runs from the project", &run("$PWD")),
+            check("git runs", &run("$CODE")),
+        ];
+        let said = "git runs from the project: yes\ngit runs: no\n";
+        (checks.concat(), said)
+    } else {
+        Default::default()
+    };
+    let script = [
+        // the test makes `left` in the folder of another start meanwhile
+        ": > ready; until [ -e made ]; do :; done\n".to_string(),
+        check("empty", r#"! compgen -G "$CODE/*" >/dev/null"#),
+        check(
+            "runs",
+            &format!(
+                r#"{} {}/program "$CODE" && "$CODE/program" -c true"#,
+                cp.display(),
+                programs.display()
+            ),
+        ),
+        check("shell reads", r#"bash -c "cat $CODE/program >/dev/null""#),
+        check("shell runs", r#"bash -c "$CODE/program -c true""#),
+        check(
+            "shell reads a left one",
+            r#"bash -c "cat $CODE/../1/left >/dev/null""#,
+        ),
+        git,
+    ]
+    .concat();
+    let run = |flags: &[&str]| {
+        let [ready, made] = ["ready", "made"].map(|name| scene.workspace().join(name));
+        let started = scene
+            .command_with(&scene.workspace(), "unpacks", flags, &["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("box starts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let [directory] = scene.runs().try_into().expect("one run");
+        let left = directory.join("code/1");
+        let stayed = left.exists();
+        std::fs::create_dir_all(&left).expect("a folder");
+        std::fs::write(left.join("left"), "").expect("a file");
+        std::fs::write(&made, "").expect("a file");
+        let output = started.wait_with_output().expect("box runs");
+        assert!(
+            !stayed,
+            "{flags:?}: the start removes what a killed run left"
+        );
+        for file in [&ready, &made] {
+            std::fs::remove_file(file).expect("a file");
+        }
+        succeeded(&output);
+        assert_eq!(
+            stdout(&output),
+            format!(
+                "empty: yes\nruns: yes\nshell reads: no\nshell runs: no\nshell reads a left one: no\n{git_said}"
+            ),
+            "{flags:?}: {}",
+            stderr(&output)
+        );
+        assert!(!directory.join("code").exists(), "{flags:?}: it is removed");
+        directory
+    };
+    let directory = run(&[]);
+    let config = directory.join("box.toml");
+    let first = std::fs::read_to_string(&config).expect("a config");
+    // A killed run leaves its folder, which its agent can close.
+    let code = directory.join("code/1");
+    std::fs::create_dir_all(&code).expect("a folder");
+    std::fs::write(code.join("left"), "").expect("a file");
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+    std::fs::set_permissions(&code, closed).expect("a mode");
+    run(&["--box-id", &box_id(&directory)]);
+    // A process that the first start left has a grant on the folder of that start only.
+    assert_ne!(std::fs::read_to_string(&config).expect("a config"), first);
+}
+
 /// `[tool.git.network] contain_egress = false` reaches Box Core, which runs git with native egress.
 #[test]
 fn a_tool_with_native_egress_runs_and_box_core_records_it() {

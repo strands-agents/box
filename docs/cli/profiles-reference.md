@@ -266,6 +266,7 @@ written.
 | `profile` | The folder of the profile you run: `~/.strands/box/profiles/<name>`, or the folder of a profile file. |
 | `profile.file` | The profile's own file: `~/.strands/box/profiles/<name>/profile.toml`, or the profile file you ran. |
 | `box` | The run's own box folder. The box's shell is in `${{ box }}/bin`. |
+| `run.code` | A new, empty folder of this run that the agent can write to and run from, and no tool or MCP server can. Only in the agent's `env`, which is `[env]` in an agent pack and `[agent.env]` in a profile, and naming it there makes the folder. Anywhere else, it is an error. See [Let the agent run what it unpacks](packs-reference.md#let-the-agent-run-what-it-unpacks). |
 | `storage.<dir>` | A storage directory that `[storage] directories` names. In a tool table, a directory of the tool's [own storage](packs-reference.md#give-a-tool-its-own-storage) comes first. |
 | `inputs.<name>` | The value of an [input](packs-reference.md#inputs). |
 | `root` | The folder that holds the real file of a program, after links. In a tool pack, it is the pack's own tool, the same as `tool.<name>.root`. In an `[agent]` table, it is the program that `[agent] command` runs. Anywhere else, it is an error. See [Root and its steps](packs-reference.md#root-and-its-steps). |
@@ -699,6 +700,10 @@ storage. With this feature on, your policy would decide those writes, and the
 policy can't tell the server from the agent. So `box` doesn't start such a server, and prints
 `no permit to start MCP server <name>` with the fix: `native-filesystem-policy = false` in its
 `[mcp.<name>]` table.
+
+An agent whose `env` names [`${{ run.code }}`](packs-reference.md#let-the-agent-run-what-it-unpacks)
+doesn't start with native filesystem policy, which would refuse it that folder. Set
+`native-filesystem-policy = false` in `[agent]`.
 
 The box refuses to start a run that turns it on when it cannot check, so a `box` without support
 never runs the profile unchecked. `box profile show --full` prints each process's setting, but it

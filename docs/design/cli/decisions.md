@@ -96,6 +96,7 @@ pull request that changes what an entry says fixes that entry.
   - [The packs decide what is copied and what changes in the copy, and a copy never reads a place a box can write or a path that a secret source protects](#the-packs-decide-what-is-copied)
   - [A hook is a command, so each run writes the imported hooks from the host file and permits each script](#imported-hooks-are-rebuilt-on-each-run)
   - [A run refuses write grants over `box`'s trusted directories](#a-run-cannot-write-what-a-later-run-trusts)
+  - [An agent runs code that it writes only in a folder of one run](#an-agent-runs-what-it-writes-only-in-a-folder-of-one-run)
   - [A profile's `deny` and `deny_write` reach every process, and the Shell and Monty](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)
   - [A run does not check the arguments of a detected server that no profile extends as programs](#a-detected-servers-arguments-are-not-programs)
   - [`box` guards what it runs and reads, and warns about a host tool that trusts what a box writes](#a-host-tool-that-trusts-the-workspace-gets-a-warning)
@@ -1738,8 +1739,8 @@ It sits in Kiro's own data folder, beside the sign-in, so this is the one part o
 that a pack grants, read and run only.
 
 A planted program in that folder is no new risk. The grant is read and run, so the box cannot
-write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
-storage fails. Only the operator, or a program that runs as the operator, can change the folder,
+write the folder, and it does not run a file from storage, which is why Kiro CLI's own unpack there
+fails. Only the operator, or a program that runs as the operator, can change the folder,
 and such a program can already replace the agent's own program, which the box runs too. A link in
 the folder to the sign-in would need the same access, and the box opens a link's target only when
 a grant covers that target.
@@ -1881,12 +1882,13 @@ the box home, `~/.local/bin`, and the directories of `box` and its shipped packs
 protected because `install.sh` keeps the installed `box` in `~/.strands/box/packages`, and a later run of
 that `box` trusts it.
 `box run` resolves links and refuses overlapping write grants, except within the run's storage
-directories and each tool's storage, and within a launcher cache on the servers that its launcher
-starts. A write grant over `~/.strands` covers the protected box home
+directories and each tool's storage, on the agent's
+[folder for code of one run](#an-agent-runs-what-it-writes-only-in-a-folder-of-one-run), and within a
+launcher cache on the servers that its launcher starts. A write grant over `~/.strands` covers the protected box home
 and is refused. Other Strands tools can receive write grants for their own subfolders.
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
-`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+`exec` entries other than that folder, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
 **Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so only
@@ -1899,6 +1901,39 @@ put code in the cache that a later run's server runs with its keys.
 can replace a checked directory with a link between the check and containment. The target of a
 link in `~/.strands/box/packs/` or inside a collection remains unprotected. The operator keeps it outside locations a
 workload can modify, because each run reads it again.
+
+<a id="an-agent-runs-what-it-writes-only-in-a-folder-of-one-run"></a>
+### An agent runs code that it writes only in a folder of one run
+
+Some agents are one program file that holds native libraries. At each start, the program writes them
+to a folder and loads them, but [a write grant holds no program](#a-run-cannot-write-what-a-later-run-trusts).
+A value of the agent's `env` names `${{ run.code }}`, and `box run` gives that agent one new, empty
+folder in the run's directory to write and run from. What runs there has the agent's own sandbox.
+The folder has another name at each start, because on macOS a process of a killed run can live on, with
+its grants.
+Every tool and MCP server gets a `deny` on the folder, forbids that policy off keeps close it to the
+Shell and Monty, and the folder goes when the run ends. So no tool and no server of the box starts what
+the agent wrote there, and a later run finds nothing. A run that is killed leaves its folder until the
+next run of the same box starts or `box profile clean`, and so does a program on macOS that outlives the
+run and still writes there. An agent on macOS can also give its folder an access list that denies the
+removal. Then the end of the run says so, until you clear it with `chmod -RN`. The `deny` and the
+forbids cover the folder of each start of the same box. In the folder of another box, running or killed,
+a program on macOS that can start any other, such as git, can start one in its own sandbox, as it can
+from the project.
+
+**Rejected.** A storage folder that the agent can run from: what one run leaves there, each later run
+can start, in every project of the profile. A folder that a first start fills and later runs only
+read: that first start can leave any code there for them, and after an update the agent can't add its
+new libraries, so it stops. A clone or a hard link of libraries that `box` keeps, to save their first
+load: macOS checks each new library file once, so a clone is checked again, and through a hard link the
+agent could write the kept file.
+
+**Cost.** The agent unpacks its libraries on each start. On a Mac, the first screen of an agent with
+17 MB of them came after 2.3 s instead of 0.4 s, as the median. A helper that an agent installs in its
+storage still does not run. A program that the Shell starts under the agent's `exec` list has the
+agent's file grants and [a tool's execution rules](../containment.md#side-by-side): it can start any
+program in those grants, and on macOS any program at all. So it runs what is in the folder, as it runs
+what is in the agent's storage.
 
 <a id="an-agents-deny-write-folder-is-closed-to-the-shell-and-monty"></a>
 ### A profile's `deny` and `deny_write` reach every process, and the Shell and Monty

@@ -3387,6 +3387,70 @@ fn an_exec_folder_that_holds_a_write_grant_is_refused() {
     }
 }
 
+/// **An agent pack that names `run.code` closes that folder to each tool and each local server, and,
+/// also while policy is off, to the box's Shell and Python.**
+#[test]
+fn only_the_agent_reaches_the_folder_for_its_code() {
+    let scene = Scene::new();
+    let compiled = |variable: &str| {
+        scene.share(
+            "agent",
+            &format!("[run]\ncommand = [\"/bin/agent\"]\n[env]\nLIBRARIES = {variable}"),
+        );
+        let text = "packs = [\"@box/agent\"]\n[tool.t]\ncommand = [\"/usr/bin/true\"]\n\
+                    [mcp.m]\ntype = \"stdio\"\ncommand = [\"/usr/bin/true\"]";
+        scene.compile(&profile(text), None).expect("a config")
+    };
+    let folder = crate::lang::run_code(&scene.instance().box_directory);
+    // each start's folder lies in it
+    let folder = folder.parent().and_then(Path::to_str).expect("UTF-8");
+
+    let run = compiled("\"${{ run.code }}\"");
+    for id in ["run_code_read", "run_code_spawn"] {
+        assert!(run.box_forbids.contains(id), "policy off keeps {id}");
+    }
+    let config = table(&run);
+    for process in [&config["tool"]["t"], &config["mcp"]["m"]] {
+        let deny = process["filesystem"]["deny"].as_array().expect("a list");
+        assert!(deny.contains(&folder.into()), "{process}");
+    }
+
+    let config = compiled("{ value = \"${{ run.code }}\", when = \"linux\" }").box_toml;
+    assert!(!config.contains(folder), "{config}");
+}
+
+#[test]
+fn an_agent_under_native_filesystem_policy_gets_no_folder_for_its_code() {
+    let scene = Scene::new();
+    let native = "[experimental-features]\nnative-filesystem-policy = true";
+    let compile = |agent: &str| {
+        let text = format!("{AGENT}\nenv.X = \"${{{{ run.code }}}}\"\n{agent}\n{native}");
+        scene.compile(&profile(&text), None)
+    };
+    let error = compile("").expect_err("a refusal").to_string();
+    assert!(
+        error.contains("native-filesystem-policy = false"),
+        "{error}"
+    );
+    compile("native-filesystem-policy = false").expect("a config");
+}
+
+#[test]
+fn run_code_is_refused_outside_the_agents_env() {
+    let scene = Scene::new();
+    let name = "\"${{ run.code }}\"";
+    for more in [
+        format!("filesystem.read = [{name}]"),
+        format!("[tool.t]\ncommand = [\"/bin/x\"]\nenv.X = {name}"),
+        "env.X = { value = \"1\", when = { variable = \"run.code\", equals = \"\" } }".into(),
+        format!("env.X = {{ value = \"1\", when = {name} }}"),
+    ] {
+        let reason = scene.resolve_refusal(&format!("{AGENT}\n{more}"));
+        let refused = reason.contains("valid only in the agent's `env`");
+        assert!(refused, "{more}: {reason}");
+    }
+}
+
 #[test]
 fn a_write_grant_over_box_state_is_refused() {
     let scene = Scene::new();
@@ -3863,6 +3927,13 @@ fn a_profile_clean_holds_each_box_until_it_removes_it() {
     for id in ["b-0123456789abcdef", "b-fedcba9876543210"] {
         std::fs::create_dir_all(runs.join(id).join("box")).expect("a run");
         std::fs::write(runs.join(id).join("profile-name"), "claude\n").expect("a record");
+    }
+    // a killed run leaves what its agent and its tools wrote, in folders that they can close
+    for written in ["code", "tool-tmp/git"] {
+        let folder = runs.join("b-0123456789abcdef").join(written);
+        std::fs::create_dir_all(folder.join("library")).expect("a folder");
+        let closed = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+        std::fs::set_permissions(&folder, closed).expect("a mode");
     }
     let ids = launcher
         .profile_boxes(Some(&["claude".to_string()]))
@@ -6317,26 +6388,61 @@ mod on_the_host {
         let left = run.join("tool-tmp/git");
         std::fs::create_dir_all(left.join("sub")).expect("a folder from the earlier run");
         std::fs::write(left.join("sub/left.txt"), "an earlier run").expect("a file");
+        let open = run.join("tool-tmp/node");
+        std::fs::write(open.join("left.txt"), "an earlier run").expect("a file");
         let outside = host.home().join("kept");
         std::fs::create_dir_all(&outside).expect("a folder outside the run");
         std::fs::write(outside.join("kept.txt"), "not box's").expect("a file");
         std::os::unix::fs::symlink(&outside, left.join("link")).expect("a link");
+        let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+        std::fs::set_permissions(&left, closed).expect("git closed its folder");
         let again = host
             .launcher()
             .prepare("claude", &host.project(), Some(&name))
             .expect("the same run again");
         assert_eq!(run_directory(&again), run);
-        assert_eq!(
-            std::fs::read_dir(&left).expect("list").count(),
-            0,
-            "git's folder starts empty"
-        );
+        for folder in [&left, &open] {
+            let kept = std::fs::read_dir(folder).expect("list").count();
+            assert_eq!(kept, 0, "{} starts empty", folder.display());
+        }
         assert!(
             outside.join("kept.txt").is_file(),
             "nothing is removed through a link"
         );
         assert!(!host.project().join(".tmp").exists());
         assert!(!host.project().join("tool-tmp").exists());
+    }
+
+    /// **A program of a killed run that still writes in its tool's folder does not stop the next start.**
+    #[test]
+    fn a_run_starts_while_a_left_program_writes_in_its_tools_folder() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let host = FakeHost::new();
+        created_claude(&host);
+        let prepare = |id: Option<&str>| {
+            let launcher = host.launcher();
+            launcher.prepare("claude", &host.project(), id)
+        };
+        let first = prepare(None).expect("a launch");
+        let (run, name) = (run_directory(&first), first.name().to_string());
+        drop(first);
+        let done = AtomicBool::new(false);
+        let left = run.join("tool-tmp/git");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 0.. {
+                    if done.load(Relaxed) {
+                        break;
+                    }
+                    let _ = std::fs::write(left.join(number.to_string()), "");
+                }
+            });
+            let starts: Vec<_> = (0..5).map(|_| prepare(Some(&name)).map(drop)).collect();
+            done.store(true, Relaxed);
+            for start in starts {
+                start.expect("the same box starts again");
+            }
+        });
     }
 
     #[test]

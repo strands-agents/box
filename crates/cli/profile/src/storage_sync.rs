@@ -1051,6 +1051,7 @@ mod tests {
                 links: Vec::new(),
                 hooks: Vec::new(),
                 hook_scripts: Vec::new(),
+                run_code: None,
                 refusals: Refusals {
                     home: self.home.clone(),
                     roots: vec![

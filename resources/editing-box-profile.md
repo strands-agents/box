@@ -657,6 +657,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | `profile` | The profile folder |
 | `profile.file` | The profile's own file, such as `profile.toml` in the profile folder or the profile file that `box run` named |
 | `box` | This run's Box Core folder; its shell is in `${{ box }}/bin` |
+| `run.code` | Only in the agent's `env` (`[env]` in an agent pack, `[agent.env]` in a profile): a new, empty folder that the agent can read, write, and run from, closed to each tool, MCP server, the Shell, and Monty, for an agent that unpacks native libraries and loads them, such as `BUN_TMPDIR = "${{ run.code }}"`. Naming it makes the folder and its grants, for one run. |
 | `storage.<dir>` | A directory declared in `[storage] directories`; in a tool table, the tool's own storage directory of that name comes first |
 | `inputs.<name>` | An input's resolved value |
 | `root`, `root.parent`, repeated `.parent` | Folder of the real executable, or its ancestors. In a tool pack it refers to that tool; inside `[agent]` it refers to the agent program. No other step is supported. |

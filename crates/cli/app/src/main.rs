@@ -1618,14 +1618,13 @@ fn profile_delete(names: &[String], all: bool, no_ask: bool) -> Result<(), Error
     ask(no_ask, &format!("Delete {what}?"))?;
     let late = hold_late_boxes(&launcher, (!all).then_some(&targets), &ids, "delete")?;
     let mut removed = 0;
-    if let Err(error) = held
-        .remove(&mut removed)
-        .and_then(|()| late.remove(&mut removed))
-    {
+    let found = held.len() + late.len();
+    let gone = held.remove(&mut removed);
+    if let Err(error) = gone.and(late.remove(&mut removed)) {
         eprintln!(
-            "box: deleted {} of {} before the error; the profiles and their storage are kept",
+            "box: deleted {} of {}; the profiles and their storage are kept",
             removed,
-            boxes(ids.len())
+            boxes(found)
         );
         return Err(error);
     }
