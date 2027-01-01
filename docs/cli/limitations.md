@@ -568,7 +568,14 @@ What is different from a Mac:
   it under your home, for example with `rustup` for `cargo`.
 - If a run stops with an error from `strands-box-contain-trampoline`, such as `denying setgroups`,
   your system doesn't let `box` build the box. Ubuntu 24.04 does this by default through AppArmor.
-  See
+  On Ubuntu, this command lets boxes start until you restart the machine:
+
+  ```sh
+  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+  ```
+
+  It turns that protection off for every program on the machine, not only for `box`. For other
+  systems, see
   [Operating system and container permissions](../user/linux-requirements.md#operating-system-and-container-permissions)
   in Box's guide, which lists each error.
 
