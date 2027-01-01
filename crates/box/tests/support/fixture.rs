@@ -494,16 +494,6 @@ impl Request {
         let mut command = configured.run_command();
         command.current_dir(&workspace);
         let output = command.output().expect("spawn strands-box run");
-
-        // Leave the box created-but-UNLOADED. The creating run loaded it (it ran `true(1)`); a
-        // test that then asserts `rm`/`reset`/`ls` behaviour expects an unloaded box, and a test
-        // that runs a workload reloads on demand.
-        if output.status.success() {
-            let _ = Command::new(box_binary())
-                .args(["stop", "--name", &configured.name])
-                .env("HOME", &configured.operator_home)
-                .output();
-        }
         (configured, output)
     }
 
