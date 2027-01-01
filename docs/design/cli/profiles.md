@@ -298,6 +298,9 @@ answer has come by then, and the agent can't ask a question with the same answer
 it goes as well. `box` doesn't look for questions in the agent's output to skip this: each terminal answers
 some that the others don't.
 
+iTerm2 is an exception to the order. It can ask the user before it gives a program the clipboard, and it
+holds all later answers until the user has chosen.
+
 A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
 this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
 starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
@@ -308,7 +311,7 @@ So `box` also stops the questions whose answer is text that the agent chose, bec
 could be a command. It writes CAN in place of the character that completes one:
 
 - The reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), of xterm's font
-  (`OSC 50 ; ?`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
+  (`OSC 50`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
 - An image that the agent names by its file or its shared memory. The terminal would open it outside the box,
   and WezTerm repeats the name of shared memory that it can't open. An image that the agent sends itself
   passes.
@@ -320,6 +323,19 @@ tmux's passthrough is such a string. What is inside goes to the terminal around 
 where the cursor is, and tmux reads it in its own way. Its own setting for it, `allow-passthrough`, is off
 unless the user turns it on.
 
+The agent's output could also take the view, its key, or the line about policy off from the user: a terminal
+can lock its keyboard, send what follows to a printer, or read `box`'s own sequences as text. So of the
+control sequences (`CSI`) only those pass that programs draw with, ask with, or set a mode with
+(`OutputState::control`), and the others end with CAN. Of the window operations (`CSI t`), the reports of place
+and size and a saved title pass, so an agent can't resize, move or minimize the window. Programs set many
+modes, so the modes are a list of what is stopped (`OutputState::mode`): the keyboard lock, local echo, 132
+columns, the VT52 and Tektronix terminals, clicks that wait for the program, keys in the form of Windows, and
+no alternate screen. After an ESC, only the sequences of `ESCAPES` pass.
+
+What the user does with the window reaches the agent as before. Of the 1,617 control strings in the terminfo
+entries of 12 terminals, such as xterm, VTE, Alacritty, foot and tmux, the filter stops those for a printer,
+for xterm's memory lock, and for PuTTY's reset of its own state.
+
 A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
 (`OutputState::process`). It gets only whole characters of UTF-8. A control character passes inside an
 image or another string that no terminal answers, and in no other sequence, because some terminals skip one
@@ -327,7 +343,8 @@ there and others end the sequence. Where the number in a question is too large, 
 longer than 256 characters or has a letter that is not ASCII, `box` can't read it, and it ends with CAN too.
 Where the agent leaves a string without ending it, `box` ends it, because Kitty reads on past a CAN and past
 the start of another sequence. The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences
-that turn them on are stopped.
+that turn them on are stopped. A terminal that doesn't read UTF-8 can take a byte inside a character for
+such a control, and `box` can't see which terminal does.
 
 The other answers are numbers, names that the terminal knows, Base64, or the letters and digits that name a
 notification of Kitty, and pass. One of those can still spell a path: the clipboard, where the terminal lets

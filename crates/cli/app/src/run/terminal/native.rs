@@ -11,6 +11,10 @@ const LONGEST: usize = 256;
 const CAN: char = '\x18';
 const ESC: char = '\x1b';
 
+/// What may follow an ESC: the start of another sequence, the cursor and tabs, the keypad, character sets, a
+/// reset, a flash, and the name of a window of tmux, but no guarded text, which `box` could not erase.
+const ESCAPES: &str = r"[]PX^_\78DEHM=>NOno|}~cgk";
+
 /// The agent's output state that `box` needs before it writes its own bytes between the agent's.
 #[derive(Default)]
 pub(super) struct OutputState {
@@ -93,21 +97,22 @@ impl OutputState {
             }
             (Sequence::String, '\x07') => false,
             (Sequence::String, '\0'..='\x1f' | '\x7f') if command => return None,
-            // Kitty's colors and xterm's font
-            (Sequence::String, '?') if command => {
-                self.number().is_none_or(|number| matches!(number, 21 | 50))
-            }
+            // xterm's font, which can also be one that nobody can read
+            (Sequence::String, ';') if command => self.number().is_none_or(|number| number == 50),
+            // Kitty's colors
+            (Sequence::String, '?') if command => self.number().is_none_or(|number| number == 21),
             // An image that the terminal would open outside the box, and whose name WezTerm repeats
             (Sequence::String, ';') if self.parameters.starts_with(b"_G") => {
                 let mut keys = self.parameters[2..].split(|byte| matches!(byte, b',' | b';'));
                 self.parameters.len() == LONGEST && !self.parameters.contains(&b';')
-                    || keys.any(|key| key.starts_with(b"t=") && key != b"t=d")
+                    || keys.any(|key| key.trim_ascii().starts_with(b"t=") && key != b"t=d")
             }
             (Sequence::String, _) => false,
             // Some terminals drop a control inside a sequence, and others the sequence
             (_, '\0'..='\x1f' | '\x7f') => return None,
             (_, '\u{80}'..) => true,
-            (Sequence::Escape | Sequence::StringEnd, _) => false,
+            (Sequence::Escape | Sequence::StringEnd, ' '..='/') => false,
+            (Sequence::Escape | Sequence::StringEnd, _) => !ESCAPES.contains(character),
             // Only character sets, line sizes, UTF-8 and controls of 7 bits
             (Sequence::EscapeIntermediate, _) => !matches!(
                 (self.parameters.as_slice(), character),
@@ -117,11 +122,9 @@ impl OutputState {
                 ) | ([b'%'], 'G')
                     | ([b' '], 'F')
             ),
-            // The title of the window or its icon
-            (Sequence::Csi, 't') => self.number().is_none_or(|number| matches!(number, 20 | 21)),
-            // Controls of 8 bits
-            (Sequence::Csi, 'p') => self.parameters.ends_with(b"\""),
-            (Sequence::Csi, _) => self.parameters.len() == LONGEST,
+            (Sequence::Csi, _) => {
+                self.parameters.len() == LONGEST || character >= '@' && !self.control(character)
+            }
         };
         Some(if stop { CAN } else { character })
     }
@@ -145,16 +148,53 @@ impl OutputState {
         Some(if fits { character } else { CAN })
     }
 
-    /// The number that a sequence starts with, or `None` for one that a terminal can take for another.
+    /// Whether the control sequence that `action` ends is one that programs draw with, set a mode with or ask
+    /// with, and not one that changes the window, reads the screen or sends what follows elsewhere.
+    fn control(&self, action: char) -> bool {
+        let (mark, rest) = match self.parameters.as_slice() {
+            [mark @ b'<'..=b'?', rest @ ..] => (*mark, rest),
+            rest => (b' ', rest),
+        };
+        let end = rest.iter().position(|byte| *byte < b'0');
+        let (numbers, between) = rest.split_at(end.unwrap_or(rest.len()));
+        plain(numbers)
+            && match (mark, between, action) {
+                (b' ' | b'?', b"", 'h' | 'l') => self.mode(mark == b'?', action == 'h', numbers),
+                // Reports of the window's place and size, and a saved title. Not the title
+                (b' ', b"", 't') => matches!(self.number(), Some(11..=19 | 22 | 23)),
+                (b' ', b"", '@'..='M' | 'P' | 'S' | 'T' | 'X' | 'Z' | '`'..='g') => true,
+                (b' ', b"", 'm' | 'n' | 'r' | 's' | 'u') => true,
+                (b' ', b" ", 'q') | (b' ', b"!", 'p') | (b' ' | b'?', b"$", 'p') => true,
+                (b'?', b"", 'J' | 'K' | 'S' | 'c' | 'm' | 'n' | 'u') => true,
+                (b'>', b"", 'c' | 'm' | 'n' | 'q' | 'u') => true,
+                (b'=', b"", 'c' | 'u') | (b'<', b"", 'u') => true,
+                _ => false,
+            }
+    }
+
+    /// Whether the agent may set these `modes`: all but those that take the view or its key from the user.
+    fn mode(&self, private: bool, on: bool, modes: &[u8]) -> bool {
+        modes.split(|byte| *byte == b';').map(number).all(|mode| {
+            mode.is_some_and(|mode| match (private, on) {
+                // The keyboard lock, and keys that the terminal shows itself
+                (false, _) => !matches!(mode, 2 | 12),
+                // 132 columns, the Tektronix terminal, a click that waits for the agent, and keys as Windows has them
+                (true, true) => !matches!(mode, 3 | 38 | 1001 | 9001),
+                // The VT52, which reads what `box` writes as text, and no alternate screen
+                (true, false) => !matches!(mode, 2 | 1046),
+            })
+        })
+    }
+
+    /// The number that a sequence starts with.
     fn number(&self) -> Option<u16> {
         let parameters = self.parameters.strip_prefix(b"]");
-        let parameters = parameters.unwrap_or(&self.parameters);
-        let digits = parameters.split(|byte| *byte == b';').next()?;
-        // Digits up to the limit could go on
-        if digits.is_empty() || digits.len() + 1 >= LONGEST {
-            return digits.is_empty().then_some(0);
-        }
-        std::str::from_utf8(digits).ok()?.parse().ok()
+        number(
+            parameters
+                .unwrap_or(&self.parameters)
+                .split(|byte| *byte == b';')
+                .next()?,
+        )
     }
 
     /// Whether `box` can write here without splitting an escape sequence.
@@ -300,6 +340,15 @@ impl OutputState {
         self.synchronized = false;
         self.modes = Default::default();
     }
+}
+
+/// The number that `digits` hold, or `None` for one that a terminal can take for another.
+fn number(digits: &[u8]) -> Option<u16> {
+    // Digits up to the limit could go on
+    if digits.is_empty() || digits.len() + 1 >= LONGEST {
+        return digits.is_empty().then_some(0);
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Whether `parameters` are only numbers.
@@ -484,7 +533,7 @@ mod tests {
     }
 
     /// **No question reaches the host that text of the agent is the answer to**, in no form that a terminal
-    /// reads, and the bytes around it do.
+    /// reads, nothing does that takes the view from the user, and the bytes around both do.
     #[test]
     fn output_state_stops_a_question_for_the_agents_own_text() {
         let zeros = "0".repeat(300);
@@ -496,8 +545,8 @@ mod tests {
             ("\x1b[é21t", "\x1b[\x1821t"),
             ("\x1b[65557t", "\x1b[65557\x18"),
             ("\u{9b}21t", "\u{a0}21t"),
-            ("\x1b]\r50;#?\x07", "\x1b]50;#\x18\x1b\\"),
-            ("\x1b]65586;?\x07", "\x1b]65586;\x18\x1b\\"),
+            ("\x1b]\r50;#1\x07", "\x1b]50\x18\x1b\\"),
+            ("\x1b]65586;?\x07", "\x1b]65586\x18\x1b\\"),
             ("\x1b]21;ls=?\x07", "\x1b]21;ls=\x18\x1b\\"),
             ("\x1bP1;1|17/YQ==", "\x1bP1;1\x18\x1b\\"),
             ("\x1bP\x07|17/YQ==", "\x1bP\x18\x1b\\"),
@@ -511,11 +560,31 @@ mod tests {
             // tmux reads what is inside in its own way
             (
                 "\x1bPtmux;\x1b\x1b[2\x1b1t",
-                "\x1bP\x18\x1b\\\x1b\x1b[2\x1b1t",
+                "\x1bP\x18\x1b\\\x1b\x1b[2\x1b\x18t",
             ),
             // An image that is not in the string itself
             ("\x1b_Ga=q,t=s;bHM=", "\x1b_Ga=q,t=s\x18\x1b\\"),
             ("\x1b_Gt=f;bHM=", "\x1b_Gt=f\x18\x1b\\"),
+            ("\x1b_Ga=T, t=f;bHM=", "\x1b_Ga=T, t=f\x18\x1b\\"),
+            // A window that is too small or gone, and terminals that show what `box` writes as text
+            ("\x1b[8;1;1t\x1b[2t", "\x1b[8;1;1\x18\x1b[2\x18"),
+            ("\x1b[?2l\x1b[?25;2l", "\x1b[?2\x18\x1b[?25;2\x18"),
+            ("\x1b[?38h\x1b[4;2h", "\x1b[?38\x18\x1b[4;2\x18"),
+            ("\x1b[?3h\x1b[?1001h", "\x1b[?3\x18\x1b[?1001\x18"),
+            // A mark that is not at the start
+            ("\x1b[1>2m", "\x1b[1>2\x18"),
+            ("\x1b[?65538l\x1b[?2:1l", "\x1b[?65538\x18\x1b[?2:1\x18"),
+            (
+                "\x1b[?9001h\x1b[?1046l\x1b[12l",
+                "\x1b[?9001\x18\x1b[?1046\x18\x1b[12\x18",
+            ),
+            // To the printer, to the status line, and text that cannot be erased
+            ("\x1b[5i\x1b[1$}\x1bVa", "\x1b[5\x18\x1b[1$\x18\x1b\x18a"),
+            // What is on the screen, and what box does not follow
+            (
+                "\x1b[1;1;1;1;9;9*y\x1b[?1049r",
+                "\x1b[1;1;1;1;9;9*\x18\x1b[?1049\x18",
+            ),
             (
                 &format!("\x1b_Gi={zeros},t=s;bHM="),
                 &format!("\x1b_Gi={zeros},t=s\x18\x1b\\"),
@@ -527,7 +596,7 @@ mod tests {
             ("\x1b%@\x1b G\x1b[62\"p", "\x1b%\x18\x1b \x18\x1b[62\"\x18"),
             (
                 &format!("\x1b]{zeros}50;?\x07"),
-                &format!("\x1b]{zeros}50;\x18\x1b\\"),
+                &format!("\x1b]{zeros}50\x18\x1b\\"),
             ),
             (
                 &format!("\x1b[{zeros}21t"),
@@ -547,8 +616,8 @@ mod tests {
             "\u{fffd}21t\u{fffd}\u{fffd}[21t".as_bytes()
         );
         for agent in [
-            "\x1b[22;0;0t\x1b[18t\x1b[8;21;80t\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
-            "\x1b]2;50;a title?\x07\x1b]50;font\x07\x1b]150;?\x07é",
+            "\x1b[22;0;0t\x1b[18t\x1b[23t\x1b[?2h\x1b[?25;38l\x1b[4h\x1b[2;1H\x1b(0\x1b%G\x1b[!p\x1b[0 q",
+            "\x1b]2;50;a title?\x07\x1b]150;?\x07é",
             "\x1bP$q q\x1b\\\x1bP$qm\x1b\\\x1bP+q4d73;524742\x1b\\\x1b_Gt=d,f=100;aQ==;t=s\x1b\\",
             "\x1bP0;1;0q\"1;1;6;6#0;2;0;0;0\n#0!6~-\x1b\\\x1b_Gi=1,a=q;\x1b\\",
         ] {
