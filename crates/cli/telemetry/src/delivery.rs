@@ -27,21 +27,28 @@ pub(crate) fn configured_endpoint() -> Option<String> {
     destination(cfg!(feature = "test-transport"), configured.as_deref())
 }
 
+/// Whether `url` is plain `http` to a loopback IP address with no user name or password, the only
+/// plain address that `box` sends to.
+pub fn is_loopback_http(url: &reqwest::Url) -> bool {
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    url.scheme() == "http"
+        && host
+            .parse()
+            .is_ok_and(|address: IpAddr| address.is_loopback())
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 fn destination(test_transport: bool, configured: Option<&OsStr>) -> Option<String> {
     let Some(configured) = configured else {
         return (!test_transport).then(|| ENDPOINT.to_owned());
     };
     let url = reqwest::Url::parse(configured.to_str()?).ok()?;
-    let host = url
-        .host_str()?
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let address: IpAddr = host.parse().ok()?;
-    (url.scheme() == "http"
-        && address.is_loopback()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| url.to_string())
+    is_loopback_http(&url).then(|| url.to_string())
 }
 
 impl Delivery {

@@ -19,6 +19,7 @@ members = [
     "crates/telemetry",
     # The box CLI. Its rules are in crates/cli/AGENTS.md.
     "crates/cli/app",
+    "crates/cli/feedback",
     "crates/cli/pack-tests",
     "crates/cli/profile",
     "crates/cli/telemetry",

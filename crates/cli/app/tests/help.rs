@@ -144,3 +144,17 @@ fn history_replaces_the_top_level_records_command_without_an_alias() {
     }
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn the_feedback_help_says_where_to_report_a_problem_yourself() {
+    let output = Command::new(env!("CARGO_BIN_EXE_box"))
+        .args(["feedback", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains("https://github.com/strands-agents/box/issues/new/choose"),
+        "{help}"
+    );
+}

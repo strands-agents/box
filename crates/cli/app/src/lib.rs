@@ -55,7 +55,8 @@ pub use profile::{Listed, Profile, Profiles, Project, ProjectAccess, validate_na
 pub use records::RecordsOptions;
 pub use report::Report;
 pub use run::{
-    HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm, is_profile_path,
+    FeedbackAction, HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm,
+    is_profile_path,
 };
 pub use shared::SharedFiles;
 pub use starter::Terminal;

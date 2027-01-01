@@ -16,6 +16,7 @@ mod source;
 pub use collect::ContextBuilder;
 pub use consent::{Consent, ConsentSource};
 pub use context::RunContext;
+pub use delivery::is_loopback_http;
 pub use events::{CoreOutcome, Event, ExitOutcome, FailureReason, Invocation, LaunchOutcome};
 pub use installation::{InstallationId, save_telemetry_choice};
 pub use journal::{Decision, Journal, Record, Verdict};
