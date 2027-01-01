@@ -34,6 +34,7 @@ TEAM = "ABCDE12345"
 KEY = "-----BEGIN PRIVATE KEY-----\nMIGT\n-----END PRIVATE KEY-----\n"
 INSTALLER_SUBMISSION = "178eeaf4-4684-407b-87f5-492f9c59350b"
 SUBMISSION = "2efe2717-52ef-43a5-96dc-0797e4ca1041"
+IMAGE_SUBMISSION = "014b723b-91ce-4174-a565-353772c7f94c"
 # The files the release build packs beside the programs. Signing must keep them unchanged.
 BUILD_FILES = {
     "release.json": b'{"box_version": "0.1.0"}\n',
@@ -233,11 +234,96 @@ class MacOSReleaseTests(unittest.TestCase):
             release.unpack_signed(self.zip("EXECUTABLES_TO_SIGN/box"), self.root / "out", release.SIGNED)
         release.unpack_signed(self.zip("EXECUTABLES_TO_SIGN/box"), self.root / "ok", release.SIGNED)
 
+    def test_disk_image_files_match_the_archive(self):
+        root = self.root / "image"
+        root.mkdir()
+        (root / ".fseventsd").mkdir()
+        (root / ".fseventsd" / "journal").touch()
+        program = root / "box"
+        program.write_bytes(b"cli")
+        program.chmod(0o755)
+        (root / "helper").symlink_to("box")
+        (root / "resources").mkdir()
+        (root / "resources").chmod(0o755)
+        expected = {"box": {"sha256": release.digest(program), "mode": 0o755}, "helper": {"link": "box"},
+                    "resources": {"directory": True, "mode": 0o755}}
+        release.verify_image_contents(root, expected)
+        for change in ("mode", "directory mode", "metadata link", "nested metadata", "contents", "missing", "extra", "link"):
+            with self.subTest(change=change):
+                changed = self.root / change
+                shutil.copytree(root, changed, symlinks=True)
+                if change == "mode":
+                    (changed / "box").chmod(0o644)
+                elif change == "directory mode":
+                    (changed / "resources").chmod(0o700)
+                elif change == "nested metadata":
+                    (changed / "resources/.fseventsd").mkdir()
+                elif change == "metadata link":
+                    (changed / ".Trashes").symlink_to("resources")
+                elif change == "contents":
+                    (changed / "box").write_bytes(b"other")
+                elif change == "missing":
+                    (changed / "box").unlink()
+                elif change == "extra":
+                    (changed / "extra").touch()
+                else:
+                    (changed / "helper").unlink()
+                    (changed / "helper").symlink_to("other")
+                with self.assertRaises(ValueError):
+                    release.verify_image_contents(changed, expected)
+
     def test_signed_archive_preserves_executable_mode(self):
         release.unpack_signed(self.zip("EXECUTABLES_TO_SIGN/box"), self.root / "out", release.SIGNED)
         target = self.root / "out/EXECUTABLES_TO_SIGN/box"
         self.assertEqual(target.read_bytes(), b"code")
         self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+
+    def test_image_verification_requires_the_signature_ticket_and_matching_payload(self):
+        image = self.root / "box.dmg"
+        archive = self.root / "box.tar.gz"
+        with tarfile.open(archive, "w:gz") as package:
+            resources = tarfile.TarInfo("resources")
+            resources.type, resources.mode = tarfile.DIRTYPE, 0o755
+            package.addfile(resources)
+            package.addfile(tarfile.TarInfo("box"), io.BytesIO())
+        for failure in (None, "signature", "ticket", "assessment", "payload"):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def run(command, *, check):
+                    self.assertTrue(check)
+                    if command[0] == "codesign":
+                        step = "signature"
+                        self.assertIn(TEAM, command[-2])
+                    elif command[0] == "xcrun":
+                        step = "ticket"
+                        self.assertEqual(command, ["xcrun", "stapler", "validate", image])
+                    elif command[0] == "spctl":
+                        step = "assessment"
+                        self.assertEqual(command[-3:], ["--context", "context:primary-signature", image])
+                    elif command[:2] == ["hdiutil", "attach"]:
+                        step = "mount"
+                        self.assertIn("-readonly", command)
+                        program = Path(command[command.index("-mountpoint") + 1]) / "box"
+                        (program.parent / "resources").mkdir()
+                        (program.parent / "resources").chmod(0o755)
+                        program.write_bytes(b"changed" if failure == "payload" else b"")
+                        program.chmod(0o644)
+                    else:
+                        self.assertEqual(command[:2], ["hdiutil", "detach"])
+                        step = "detach"
+                    calls.append(step)
+                    if step == failure:
+                        raise subprocess.CalledProcessError(1, command)
+
+                with patch.object(release.subprocess, "run", side_effect=run):
+                    if failure:
+                        with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+                            release.verify_disk_image(image, archive, TEAM)
+                    else:
+                        release.verify_disk_image(image, archive, TEAM)
+                steps = ["signature", "ticket", "assessment", "mount", "detach"]
+                self.assertEqual(calls, steps[:steps.index(failure) + 1] if failure in steps else steps)
 
     def test_manifest_signs_the_executables_with_developer_id(self):
         self.assertEqual(release.manifest(TEAM), {
@@ -597,6 +683,15 @@ class MacOSReleaseTests(unittest.TestCase):
                     self.assertEqual([c.args[0] for c in runner.call_args_list],
                                      commands if failure is None else commands[:failure + 1])
 
+    def test_installer_stops_when_apple_never_returns_a_ticket(self):
+        installer = self.root / "signed.pkg"
+        command = ["xcrun", "stapler", "staple", str(installer)]
+        pending = subprocess.CompletedProcess(command, 1, "", "ticket pending")
+        with patch.object(release.time, "sleep"), patch.object(release.subprocess, "run", return_value=pending) as run:
+            with self.assertRaisesRegex(ValueError, "ticket pending"):
+                release.staple_installer(installer)
+        self.assertEqual([attempt.args[0] for attempt in run.call_args_list], [command] * 5)
+
     def test_installer_requires_the_release_teams_installer_certificate(self):
         for cert, team, expected in (("Installer", TEAM, True), ("Application", TEAM, False),
                                      ("Installer", "OTHER12345", False)):
@@ -647,7 +742,7 @@ class MacOSReleaseTests(unittest.TestCase):
                 else:
                     self.assertEqual(release.sign_installer(signer, self.root, "0.6.0-preview.3", work, pkg), pkg)
 
-    def run_release(self, refused=False, missing=None, installer=False, reject_staple=False):
+    def run_release(self, refused=False, missing=None, image=None, installer=False, reject_staple=False):
         signed, created = [], []
 
         class Signer:
@@ -658,6 +753,13 @@ class MacOSReleaseTests(unittest.TestCase):
 
             def sign(self, artifact, configuration, work, phase):
                 signed.append((artifact, configuration, phase))
+                if phase == "disk-image-signing":
+                    if sorted(p.name for p in artifact.iterdir()) != [image.name]:
+                        raise AssertionError("Signing input must contain only the disk image")
+                    output = work / "signed-image"
+                    shutil.copytree(artifact, output)
+                    (output / image.name).write_bytes(b"signed image")
+                    return output
                 # Like the service, return new copies of the programs in a folder of their own.
                 output = work / "signer-output"
                 shutil.copytree(artifact, output)
@@ -666,8 +768,21 @@ class MacOSReleaseTests(unittest.TestCase):
                 return output
 
         def run(command, **options):
-            self.assertEqual(command[:2], ["gtar", "-czf"])
-            Path(command[2]).write_bytes(b"package")
+            if command[:2] == ["gtar", "-czf"]:
+                Path(command[2]).write_bytes(b"package")
+            elif command[:2] == ["hdiutil", "create"]:
+                stage = command[command.index("-srcfolder") + 1]
+                self.assertEqual(stage, self.args.work / "package")
+                self.assertEqual((stage / "box").read_bytes(), b"signed code")
+                command[-1].write_bytes(b"disk image")
+            elif command[:2] == ["codesign", "--verify"]:
+                self.assertIn(TEAM, command[-2])
+                self.assertEqual(command[-1].read_bytes(), b"signed image")
+            elif command[:3] == ["xcrun", "stapler", "staple"]:
+                self.assertIn(("notarize disk image", Path(command[-1]).resolve()), self.checks)
+                Path(command[-1]).write_bytes(b"signed image and ticket")
+            else:
+                self.fail(f"Unexpected command: {command}")
             return subprocess.CompletedProcess(command, 0, "", "")
 
         self.signed, self.created, self.checks = signed, created, []
@@ -681,13 +796,19 @@ class MacOSReleaseTests(unittest.TestCase):
         self.args = argparse.Namespace(
             input=self.build(missing=missing),
             output=self.root / "dist/box.tar.gz", work=self.root / "work", version="0.1.0",
-            source_sha="a" * 40, notary_secret=None, notary_keychain_profile="local")
+            source_sha="a" * 40, notary_secret=None, notary_keychain_profile="local", disk_image=image)
         history = subprocess.CompletedProcess(
             [], int(refused), "", "Error: HTTP status code: 401" if refused else "")
         installer_source = self.root / "signed.pkg"
         if installer:
             self.args.installer_output = self.root / "dist/box.pkg"
             installer_source.write_bytes(b"signed")
+        def notarize_artifact(path, auth, evidence):
+            if evidence == self.args.work / "disk-image-notarization":
+                return check("notarize disk image", IMAGE_SUBMISSION)(path)
+            self.assertEqual(evidence, self.args.work / "installer-notarization")
+            return check("notarize installer", INSTALLER_SUBMISSION)(path)
+
         def staple(path):
             self.assertIn(("notarize installer", path.resolve()), self.checks)
             self.assertEqual(path, installer_source)
@@ -696,7 +817,7 @@ class MacOSReleaseTests(unittest.TestCase):
             path.write_bytes(b"stapled")
         with patch.object(release, "Signer", Signer), \
                 patch.object(release, "sign_installer", return_value=installer_source) as sign_pkg, \
-                patch.object(release, "notarize_file", side_effect=check("notarize installer", INSTALLER_SUBMISSION)), \
+                patch.object(release, "notarize_file", side_effect=notarize_artifact), \
                 patch.object(release, "staple_installer", side_effect=staple), \
                 patch.object(release, "notarytool", return_value=history) as tool, \
                 patch.object(release, "verify", side_effect=check("verify")), \
@@ -705,6 +826,8 @@ class MacOSReleaseTests(unittest.TestCase):
                 patch.object(release.subprocess, "run", side_effect=run):
             self.tool = tool
             release.release(self.args)
+            if image:
+                release.release_disk_image(self.args)
             if installer:
                 sign_pkg.assert_called_once_with(created[0], self.args.work / "package", self.args.version,
                                                  self.args.work, self.args.installer_output)
@@ -722,6 +845,98 @@ class MacOSReleaseTests(unittest.TestCase):
             self.run_release(installer=True, reject_staple=True)
         self.assertFalse(self.args.installer_output.exists())
         self.assertFalse(self.args.output.exists())
+
+    def test_release_records_the_signed_stapled_image(self):
+        image = self.root / "dist/box.dmg"
+        self.run_release(image=image, installer=True)
+        _, configuration, phase = self.signed[-1]
+        self.assertEqual(phase, "disk-image-signing")
+        self.assertEqual(configuration["outputs"], [{"label": "macos", "path": image.name}])
+        self.assertEqual(configuration["app"], release.manifest(TEAM)["app"])
+        self.assertIn(("notarize disk image", self.args.work / "signed-image" / image.name), self.checks)
+        self.assertEqual(image.read_bytes(), b"signed image and ticket")
+        receipt = json.loads((self.args.work / "receipt.json").read_text())
+        self.assertEqual(receipt["disk_image_sha256"], release.digest(image))
+        self.assertEqual(receipt["disk_image_notarization_id"], IMAGE_SUBMISSION)
+        self.assertEqual(receipt["installer_notarization_id"], INSTALLER_SUBMISSION)
+
+    def test_image_creation_retries_only_when_the_volume_is_busy(self):
+        busy = subprocess.CompletedProcess([], 1, "", "hdiutil: create failed - Resource busy")
+        full = subprocess.CompletedProcess([], 1, "", "No space left on device")
+        success = subprocess.CompletedProcess([], 0, "", "")
+        for responses in ([busy, success], [busy] * 3, [full]):
+            image = self.root / "box.dmg"
+            with self.subTest(responses=responses), patch.object(release.time, "sleep") as sleep, \
+                    patch.object(release.subprocess, "run", side_effect=responses) as run:
+                if responses[-1].returncode:
+                    with self.assertRaisesRegex(ValueError, responses[-1].stderr):
+                        release.create_disk_image(self.root / "package", image)
+                else:
+                    release.create_disk_image(self.root / "package", image)
+                self.assertEqual(run.call_count, len(responses))
+                for attempt in run.call_args_list:
+                    self.assertEqual(attempt.kwargs["env"]["LC_ALL"], "C")
+                    self.assertIn("-ov", attempt.args[0])
+                    self.assertEqual(attempt.args[0][-1], image)
+                self.assertEqual(sleep.call_count, len(responses) - 1)
+
+    def test_image_creation_can_restart_in_the_same_signing_work_directory(self):
+        image = self.root / "release/box.dmg"
+        signed = self.root / "signed"
+        signed.mkdir()
+        (signed / image.name).write_bytes(b"signed and stapled")
+        signer = Mock(team=TEAM)
+        signer.sign.return_value = signed
+
+        def fail_with_partial_image(package, path):
+            path.write_bytes(b"partial")
+            raise ValueError("Resource busy")
+
+        with patch.object(release, "create_disk_image", side_effect=fail_with_partial_image), \
+                self.assertRaisesRegex(ValueError, "Resource busy"):
+            release.sign_disk_image(signer, self.root / "package", image, self.root, None)
+        signer.sign.assert_not_called()
+        self.assertFalse(image.exists())
+
+        def create(package, path):
+            self.assertFalse(path.exists())
+            path.write_bytes(b"complete")
+
+        with patch.object(release, "create_disk_image", side_effect=create), \
+                patch.object(release, "verify_image_signature"), \
+                patch.object(release, "notarize_file", return_value=IMAGE_SUBMISSION), \
+                patch.object(release, "staple_ticket"):
+            self.assertEqual(release.sign_disk_image(signer, self.root / "package", image, self.root, None),
+                             IMAGE_SUBMISSION)
+        self.assertEqual(image.read_bytes(), (signed / image.name).read_bytes())
+
+    def test_image_commands_reject_missing_receipt_and_invalid_signing_team(self):
+        image = str(self.root / "box.dmg")
+        for command, error in [
+            (["sign-image", "--work", str(self.root), "--notary-keychain-profile", "test"], "receipt.json"),
+            (["verify-image", "--archive", str(self.root / "box.tar.gz")], "Invalid Apple team ID"),
+        ]:
+            with self.subTest(command=command[0]):
+                result = subprocess.run([sys.executable, release.__file__, *command, "--disk-image", image],
+                                        capture_output=True, text=True, env={**os.environ, "CD_SIGNER_TEAM_ID": "bad"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
+    def test_staple_retries_while_the_ticket_is_unavailable(self):
+        image = self.root / "box.dmg"
+        unavailable = subprocess.CompletedProcess([], 1, "", "ticket pending")
+        success = subprocess.CompletedProcess([], 0, "", "")
+        for responses in ([unavailable, success], [unavailable] * 5):
+            with self.subTest(attempts=len(responses)), \
+                    patch.object(release.subprocess, "run", side_effect=responses) as run, \
+                    patch.object(release.time, "sleep") as sleep:
+                if responses[-1].returncode:
+                    with self.assertRaisesRegex(ValueError, "ticket pending"):
+                        release.staple_ticket(image)
+                else:
+                    release.staple_ticket(image)
+                self.assertEqual(run.call_count, len(responses))
+                self.assertEqual(sleep.call_args_list, [call(30)] * (len(responses) - 1))
 
     def test_release_signs_notarizes_and_records_the_package(self):
         self.run_release()
@@ -1420,6 +1635,7 @@ class WorkflowGateTests(unittest.TestCase):
         self.assertLess(bundle.index("- name: Download the signed macOS package\n"),
                         bundle.index("- name: Collect the CLI tarballs\n"))
         self.assertIn("          SIGNED: ${{ needs.verify-macos.result == 'success' }}\n"
+                      "          IMAGE_SHA256: ${{ needs.sign-macos.outputs.image_sha256 }}\n"
                       "          SIGNED_SHA256: ${{ needs.sign-macos.outputs.package_sha256 }}\n",
                       workflow_step("bundle", "Collect the CLI tarballs"))
         self.assertIn("      package_sha256: ${{ steps.package.outputs.sha256 }}\n", sign)
@@ -1439,7 +1655,8 @@ class WorkflowGateTests(unittest.TestCase):
         check = workflow_command("Assert the expected tarballs, each carrying box")
         # download-artifact puts one matched artifact straight into assets/, and several into folders.
         for layout in (name, f"cli-{tag}-aarch64-apple-darwin/{name}"):
-            for case in ("signed", "wrong hash", "no hash", "wrong installer", "missing installer", "unsigned dry run"):
+            for case in ("signed", "wrong hash", "no hash", "wrong image", "missing image",
+                         "wrong installer", "missing installer", "signed native dry run", "unsigned dry run"):
                 with self.subTest(
                     layout=layout, case=case
                 ), tempfile.TemporaryDirectory() as directory:
@@ -1457,6 +1674,13 @@ class WorkflowGateTests(unittest.TestCase):
                             member = tarfile.TarInfo("./box")
                             member.size = len(kind)
                             output.addfile(member, io.BytesIO(kind.encode()))
+                    image = paths["signed"].with_suffix("").with_suffix(".dmg")
+                    image.write_bytes(b"signed disk image")
+                    image_hash = release.digest(image)
+                    if case == "wrong image":
+                        image.write_bytes(b"different disk image")
+                    if case == "missing image":
+                        image.unlink()
                     installer = name.removesuffix(".tar.gz") + ".pkg"
                     pkg = root / "signed" / installer
                     pkg.write_bytes(b"stapled installer")
@@ -1465,22 +1689,26 @@ class WorkflowGateTests(unittest.TestCase):
                         pkg.write_bytes(b"other installer")
                     if case == "missing installer":
                         pkg.unlink()
-                    recorded = {"signed": release.digest(paths["signed"]),
-                                "wrong installer": release.digest(paths["signed"]),
-                                "missing installer": release.digest(paths["signed"]),
-                                "wrong hash": release.digest(paths["unsigned"])}.get(case, "")
+                    recorded = release.digest(paths["signed"])
+                    if case == "wrong hash":
+                        recorded = release.digest(paths["unsigned"])
+                    elif case == "no hash":
+                        recorded = ""
                     environment = {**os.environ, "NEW_TAG": tag, "SIGNED_SHA256": recorded,
-                                   "INSTALLER_SHA256": pkg_hash,
-                                   "INCLUDE_INSTALLER": str(case != "unsigned dry run").lower(),
+                                   "IMAGE_SHA256": image_hash, "INSTALLER_SHA256": pkg_hash,
+                                   "INCLUDE_MACOS_PACKAGES": str(case not in ("unsigned dry run", "signed native dry run")).lower(),
                                    "LINUX_PREVIEW": "false", "PUBLISH_LINUX_X86": "false",
                                    "SIGNED": "false" if case == "unsigned dry run" else "true"}
                     result = subprocess.run(["bash", "-c", collect], cwd=root, env=environment,
                                             capture_output=True, text=True)
-                    if case in ("wrong hash", "no hash", "wrong installer", "missing installer"):
+                    if case not in ("signed", "unsigned dry run", "signed native dry run"):
                         self.assertNotEqual(result.returncode, 0, result.stdout)
                         self.assertFalse((root / "release" / name).exists())
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / "release" / image.name).exists(), case == "signed")
+                    if case == "signed":
+                        self.assertEqual((root / "release" / image.name).read_bytes(), image.read_bytes())
                     self.assertEqual((root / "release" / installer).is_file(), case == "signed")
                     published = paths["unsigned" if case == "unsigned dry run" else "signed"]
                     self.assertEqual((root / "release" / name).read_bytes(), published.read_bytes())
@@ -1565,6 +1793,40 @@ class WorkflowGateTests(unittest.TestCase):
         command = workflow_command("Sign and notarize the executables")
         self.assertIn('--notary-secret "$NOTARY_CREDENTIAL_SECRET"', command)
         self.assertNotIn("--notary-keychain-profile", command)
+        sign = workflow_job("sign-macos")
+        refresh = "- name: Refresh signing credentials for the disk image"
+        self.assertLess(sign.index("- name: Sign and notarize the executables"), sign.index(refresh))
+        self.assertLess(sign.index(refresh), sign.index("- name: Sign and notarize the disk image"))
+        image = workflow_command("Sign and notarize the disk image")
+        self.assertIn("scripts/macos-release-cli.py sign-image", image)
+        self.assertIn('--disk-image "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg"', image)
+        self.assertIn('--notary-secret "$NOTARY_CREDENTIAL_SECRET"', image)
+        verification = workflow_step("verify-macos", "Verify the disk image ticket, signature, and contents")
+        self.assertIn('verify-image --disk-image "$package.dmg" --archive "$package.tar.gz"', verification)
+
+    def test_disk_image_steps_and_hash_outputs_for_standard_and_native_builds(self):
+        for job, name in [("sign-macos", "Refresh signing credentials for the disk image"),
+                          ("sign-macos", "Sign and notarize the disk image"),
+                          ("verify-macos", "Verify the disk image ticket, signature, and contents")]:
+            self.assertIn("        if: inputs.native_filesystem_policy != true\n", workflow_step(job, name))
+        record = "Record the signed package's hash"
+        self.assertIn("BUILD_MACOS_PACKAGES: ${{ inputs.native_filesystem_policy != true }}", workflow_step("sign-macos", record))
+        self.assertIn("image_sha256: ${{ steps.package.outputs.image_sha256 }}", workflow_job("sign-macos"))
+        for standard in (False, True):
+            with self.subTest(standard=standard), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "signed").mkdir()
+                hashes = {}
+                for suffix, field in [("tar.gz", "sha256"), ("pkg", "installer_sha256"), ("dmg", "image_sha256")]:
+                    if standard or suffix == "tar.gz":
+                        asset = root / "signed" / f"box-cli-v1.0.0-aarch64-apple-darwin.{suffix}"
+                        asset.write_bytes(suffix.encode())
+                        hashes[field] = release.digest(asset)
+                output = root / "outputs"
+                subprocess.run(["bash", "-c", workflow_command(record)], cwd=root, check=True,
+                               env={**os.environ, "BUILD_MACOS_PACKAGES": str(standard).lower(),
+                                    "NEW_TAG": "v1.0.0", "GITHUB_OUTPUT": str(output)})
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), hashes)
 
     def test_the_package_check_reads_the_packs_and_runs_a_box_with_the_signed_box(self):
         command = workflow_command("Verify the package and run a box with it")
@@ -1589,10 +1851,10 @@ class WorkflowGateTests(unittest.TestCase):
 
     def test_installer_gates_use_the_signed_standard_build(self):
         for name in ("Collect the CLI tarballs", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_MACOS_PACKAGES: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
                           workflow_step("bundle", name))
         for name in ("Collect tarballs and compute SHA256SUMS.txt", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_MACOS_PACKAGES: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
                           workflow_step("inspect", name))
         install = workflow_step("verify-macos", "Install the stapled package on a clean runner")
         self.assertIn("INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}", install)
@@ -1650,9 +1912,11 @@ esac
             found = re.search(r"(?m)^    timeout-minutes: (\d+)$", workflow_job(name))
             self.assertIsNotNone(found, f"{name} has no time limit")
             return int(found.group(1))
-        # The script waits up to 15 minutes for the signer, NOTARY_TIMEOUT for Apple, and 4 x 30 s per ticket.
+        # The native dry run signs the helpers and app, then submits the app to Apple.
         tickets = len(release.BINARIES) * 4 * 30 / 60
-        self.assertGreaterEqual(limit("sign-macos"), 15 + int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
+        self.assertGreaterEqual(limit("sign-macos"), 2 * 15 + int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
+        # The standard build signs and notarizes the binaries, installer, and disk image separately.
+        self.assertGreaterEqual(limit("sign-macos"), 3 * 15 + 3 * int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
         self.assertGreaterEqual(limit("verify-macos"), tickets + 5)
 
     def test_the_signing_jobs_run_pinned_tools_from_the_dispatched_commit(self):

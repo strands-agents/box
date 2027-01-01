@@ -92,6 +92,8 @@ and MCP routing diagnostics.
 `include` keeps them out. The word `logs` selects Box's MCP routing diagnostics; the workload's own
 logs arrive even without it. The word `metrics` is optional. The file `include = ["deny"]` writes
 therefore holds the denials, plus whatever log records and metrics the workload itself exported.
+At startup, Box prints one line on stderr for each endpoint target that receives the workload's
+spans, log records, or metrics, naming which of them it receives and where they go.
 
 `trace` names two things at once. A target that omits `trace` receives no control-plane record, so this
 box's `box_started`, `policy_installed`, and `box_stopped` records are absent from it.
@@ -102,7 +104,10 @@ An empty list is refused, and so is a repeated word.
 
 An endpoint target sends each batch from the box itself, over OTLP/HTTP with protobuf. The batch
 does not go through the egress gateway, and policy makes no decision for it. The workload never
-holds the target's credential.
+holds the target's credential. A `forbid` on `net:connect` and `http:request` therefore does not
+stop it: the endpoint still receives the workload's own spans, log records, or metrics, whichever it
+takes, as the workload exports them. Box sends no batch over the network for a box that declares only
+`file` targets, or no target.
 
 Write the vendor's kind, and Box sets the vendor's path, headers, and credential placement:
 
@@ -367,6 +372,35 @@ file on disk even when the subject names one. A digest list longer than 4 KiB is
 
 The first run of a box directory installs the policy in the history before it opens the collector. When that run stops before the collector opens, no `policy_installed` record names the install. The next run records `policy_installed` for the policy that it installs.
 
+A `schema_installed` record is about one MCP server's tool list, and its subject is the server's name
+in `box.toml`. For a stdio server, Box writes one when it accepts a list and when the policy refuses
+one. The detail of an accepted list counts its tools: `2 tools`, or `1 tools, 1 left out` when Box
+left out a tool whose schema it can't read. For an http server, Box writes one each time it accepts,
+replaces, or refuses a list, and the detail starts with `http source`:
+
+| Detail | Outcome | What happened |
+|---|---|---|
+| `http source 1, first list, 1 tools` | `ok` | The source had no accepted tools, and now has these |
+| `http source 1, replaced list, 2 tools, 1 left out` | `ok` | The list replaced the source's accepted tools |
+| `http source 1, accepted tools kept` | `refused` | The tools accepted before the list stay |
+| `http source 1, accepted tools withdrawn` | `refused` | Calls to the source's tools are refused until it lists them again |
+| `http source 1, none accepted` | `refused` | The source had no accepted tools, and still has none |
+
+A source is one address of the server and one `Mcp-Session-Id`. Box numbers the sources of a run,
+and the record holds neither the address nor the session. The same address and session has a new
+number when it lists again after a `withdrawn` record, or after Box dropped it to
+[make room for another source](../design/mcp-discovery.md#separate-http-catalog-sources), which
+writes no record. After a `none accepted` record it has a new number too, unless Box could not
+finish staging the list, such as when it can't save the policy history. The reason for an http
+server's refusal starts with the step that failed, such as `catalog capture` for a reply that holds
+no tool list.
+
+A list equal to the accepted one writes no record. Neither does a page that more pages follow, or a
+readable page that [continues no list Box
+captures](../design/mcp-discovery.md#pages-limits-and-failures). A `tools/list` that the policy
+denies has its decision record instead. Box writes the record just after the list takes effect, so
+the record of an http server's list can come after `discovery_complete`.
+
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the
 entry that names the secret, such as `[egress.github] secret.ref`, or
@@ -456,7 +490,7 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | ``needs `region`, an AWS region such as `us-west-2` `` | A CloudWatch target names no region, or an invalid one. |
 | `` `secret.ref` names no scheme this box reads `` | The reference is a literal value, or its scheme is not `env://`, `secret://`, `aws://`, `credsd://`, or a [declared scheme](config.md#secret-sourcescheme). A declared scheme with nothing after `://` is refused in the same way. |
 | `its destination is neither https nor loopback` | A credential would cross the network in the clear. |
-| `` the `aws://` credential cannot sign `` | The profile is missing, or holds no static keys. The run stops before the workload starts. |
+| `` the `aws://` credential cannot sign `` | The profile is missing, or its source gives no credentials. The run stops before the workload starts. |
 | `` `[telemetry.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return `` | The program of a declared secret source returned no secret for this target. The line before it on stderr holds the reason. No record holds this failure, because Box reads the secret before it opens its records. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
 
 Each message names the table it came from.

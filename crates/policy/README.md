@@ -18,7 +18,7 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **67 names with `--all-features`, and 60 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
@@ -40,6 +40,7 @@ which add seven names.
 | `SchemaStage`, `PolicyDiagnostic`, `PolicyStagingError` | Runtime MCP schema staging results and errors. |
 | `generate_mcp_schema`, `validate_mcp_schema_composition`, `compose_action_schema`, `McpSchemaError` | MCP schema generation, validation, composition, and errors. |
 | `generate_mcp_schema_with_omissions`, `OmittedTool` | MCP schema generation that leaves out each tool whose own schema does not generate or compose with the Box schema, and the tool it left out. `ToolCatalogs::take_omitted` returns the tools that staging left out, for the box to report. |
+| `RemoteListOutcome` | What one remote MCP server's tool list did: accepted, replaced, or refused. `ToolCatalogs::take_remote_outcomes` returns each one once, for the box to record. |
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |

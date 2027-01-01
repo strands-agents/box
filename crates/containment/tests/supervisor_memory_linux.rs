@@ -9,7 +9,11 @@ use std::path::Path;
 use std::process::Command;
 
 use containment::{ContainmentConfig, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 #[test]
 fn workload_cannot_write_namespace_supervisor_memory() {
@@ -36,7 +40,6 @@ fn proc_mem_cannot_write_executable_memory() {
 
 fn run_memory_probe(mode: &str, marker: &str) {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
 
@@ -117,47 +120,4 @@ fn root_memory_proof_requires_a_verified_permissive_host() {
             "root prerequisite for {scope:?}"
         );
     }
-}
-
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child uses syscalls only and calls `_exit`.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return true;
-    }
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                if libc::mount(
-                    c"proc".as_ptr(),
-                    c"/proc".as_ptr(),
-                    c"proc".as_ptr(),
-                    0,
-                    std::ptr::null(),
-                ) != 0
-                {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: wait for this process's child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }

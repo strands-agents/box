@@ -324,6 +324,10 @@ a folder that holds the file, such as `~/.team-cli`: always on Linux, and on mac
 is absent, or any other optional entry in that folder is ([A pack's `deny` entry stops a run](troubleshooting.md#a-packs-deny-entry-stops-a-run)). The
 shipped tool packs do this for their own tools, in packs named `@box/<tool>-denials`.
 
+The author of a pack is responsible for what it grants and what it refuses. `box` and Box Core don't
+know which of your tool's files are sensitive, so these entries are the only place that says it.
+For a tool with no pack, write one, with a shipped tool pack as the reference.
+
 List two kinds of file, and say where each path comes from in a comment:
 
 - A file where the tool saves a login, or reads one from, such as the file its sign-in command

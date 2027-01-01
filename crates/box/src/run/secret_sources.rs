@@ -20,6 +20,7 @@ use crate::record::config::secret_source::{
 };
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{canonical, operator_home_directory};
+use crate::run::aws_helpers::AwsHelpers;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::judge_lists;
 use crate::run::telemetry::{ControlOperation, ControlRecord};
@@ -98,14 +99,22 @@ impl SecretSources {
     /// each path that no sandbox of this run denies.
     pub(crate) fn check(
         record: &Record,
+        aws_helpers: &AwsHelpers,
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
     ) -> Result<Self, BoxError> {
         let entries = &record.secret_source;
         let declared = DeclaredSources::check(entries)?;
         let tables = record.process_tables();
-        Self::checked(entries, declared, &tables, protected_sources, disclosure)
-            .map(|sources| sources.reading(record))
+        Self::checked(
+            entries,
+            declared,
+            aws_helpers,
+            &tables,
+            protected_sources,
+            disclosure,
+        )
+        .map(|sources| sources.reading(record))
     }
 
     /// [`check`](Self::check) for a caller that reads `references` alone and holds no record:
@@ -122,7 +131,9 @@ impl SecretSources {
         let none = BTreeMap::new();
         let entries = if read { entries } else { &none };
         let declared = DeclaredSources::check(entries)?;
-        Self::checked(entries, declared, tables, &[], disclosure).map(SchemaSecrets)
+        // schema discovery refuses an `aws://` secret
+        let no_helper = AwsHelpers::default();
+        Self::checked(entries, declared, &no_helper, tables, &[], disclosure).map(SchemaSecrets)
     }
 
     /// The one order of the check, which each constructor follows: the protected paths, the
@@ -130,6 +141,7 @@ impl SecretSources {
     fn checked(
         entries: &BTreeMap<String, SecretSourceEntry>,
         declared: DeclaredSources,
+        aws_helpers: &AwsHelpers,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
@@ -154,6 +166,7 @@ impl SecretSources {
         }
         let mut sources = Self::open(entries, declared)?;
         sources.skipped = skipped;
+        sources.commands.add_aws_helpers(aws_helpers)?;
         sources.refuse_exposure(tables, protected_sources)?;
         sources
             .disclose(disclosure)
@@ -219,15 +232,15 @@ impl SecretSources {
 
     /// Refuse each process table in `tables` that lets a workload go around a source, so that
     /// no source program starts in that configuration: a grant that reaches a path that a
-    /// source protects, and a write grant that can change the program of a source, or which
-    /// program answers for the `credential_process` of an AWS profile.
+    /// source protects, and a write grant that can change the program of a source or a file of an AWS
+    /// `credential_process` helper.
     fn refuse_exposure(
         &self,
         tables: &ProcessTables,
         protected_sources: &[AuthoritySource],
     ) -> Result<(), BoxError> {
-        // Nothing to judge a table against: no source program, and no AWS profile to sign with.
-        if !self.commands.has_sources() && tables.aws_tables.is_empty() {
+        // Nothing to judge a table against: no source program, and no AWS helper.
+        if !self.commands.run_outside() {
             return Ok(());
         }
         for table in &tables.tables {

@@ -18,7 +18,7 @@ pub(crate) fn namespace_launcher_is_usable() -> bool {
     }
     use std::sync::OnceLock;
     static USABLE: OnceLock<bool> = OnceLock::new();
-    *USABLE.get_or_init(|| {
+    let usable = *USABLE.get_or_init(|| {
         // SAFETY: the child only makes syscalls and `_exit`s.
         let child = unsafe { libc::fork() };
         if child < 0 {
@@ -52,13 +52,14 @@ pub(crate) fn namespace_launcher_is_usable() -> bool {
         let mut status = 0;
         // SAFETY: waiting on this process's own child.
         unsafe { libc::waitpid(child, &mut status, 0) };
-        let usable = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        if !usable {
-            println!(
-                "skipping: this host cannot run the namespace launcher (unshare or a nested \
-                 procfs mount is refused); a box cannot be constructed here"
-            );
-        }
-        usable
-    })
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    });
+    // Each skipped test says so, not only the first
+    if !usable {
+        println!(
+            "skipping: this host cannot run the namespace launcher (unshare or a nested procfs \
+             mount is refused); a box cannot be constructed here"
+        );
+    }
+    usable
 }

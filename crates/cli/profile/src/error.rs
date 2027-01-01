@@ -363,6 +363,17 @@ pub enum Error {
         /// `mcp.<name>`.
         writer: String,
     },
+    /// The run uses a file that an earlier box could write, or a profile file by its path, and the
+    /// operator has not answered for its contents.
+    #[error(
+        "{}\nCheck each file first, then run this{} at a terminal{}, where box asks{}{}",
+        .0.text,
+        if .0.once.is_empty() { " once" } else { "" },
+        if .0.no_ask_runs { "" } else { " without `--no-ask`" },
+        if .0.once.is_empty() { " and keeps the answer until the file changes" } else { "" },
+        if .0.no_ask_runs { ". In a script or CI, `--no-ask` runs it without the question" } else { "" }
+    )]
+    SharedFiles(crate::shared::SharedFiles),
     /// The program of a secret source, its `#!` interpreter, or a path in its `command`, lies under
     /// a write grant, where the workload can replace it, or holds one, where the workload can change
     /// what is in it. The path can be a file, a folder, or absent. A `deny_write` does not keep it,

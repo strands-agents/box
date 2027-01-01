@@ -8,10 +8,11 @@ use serde_json::{Map, Value};
 use strands_box::ReservedEnv;
 
 use crate::compile::authority;
-use crate::host::{canonical, is_executable_file, tilde, unique, utf8};
+use crate::host::{canonical, is_executable_file, resolved, tilde, unique, utf8};
 use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
+use crate::npx;
 use crate::reference::{Credentials, Sources};
 use crate::storage_files::Refusals;
 
@@ -101,6 +102,115 @@ fn named_as_path(name: &str) -> bool {
         .any(|ending| upper.ends_with(ending))
 }
 
+/// The variables that tell `uv` where to get a package or what to run it with: a folder, a file,
+/// or a URL, or a list of them.
+const PACKAGE_SOURCES: [&str; 11] = [
+    "UV_BUILD_CONSTRAINT",
+    "UV_CONFIG_FILE",
+    "UV_CONSTRAINT",
+    "UV_DEFAULT_INDEX",
+    "UV_ENV_FILE",
+    "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_OVERRIDE",
+    "UV_PYTHON",
+];
+
+/// The variables of `PACKAGE_SOURCES` in which a part can open with the name of an index and `=`.
+const NAMED_SOURCES: [&str; 2] = ["UV_DEFAULT_INDEX", "UV_INDEX"];
+
+/// The variables of `PACKAGE_SOURCES` that `uv` reads as the path of a file and never as a URL.
+const FILE_SOURCES: [&str; 2] = ["UV_CONFIG_FILE", "UV_ENV_FILE"];
+
+/// Whether `name` is in `PACKAGE_SOURCES` and a part of `value`, between white space or `,` and
+/// after the name of an index, is neither a full path nor an `http`, `https`, or `file` URL.
+fn relative_source(name: &str, value: &str) -> bool {
+    if !PACKAGE_SOURCES.contains(&name) || value.is_empty() {
+        return false;
+    }
+    if name == "UV_PYTHON" {
+        return !Path::new(value).is_absolute() && !names_version(value);
+    }
+    value
+        .split(|separator: char| separator.is_whitespace() || separator == ',')
+        .any(|part| {
+            let source = match part.split_once('=') {
+                Some((index, source)) if NAMED_SOURCES.contains(&name) && names_index(index) => {
+                    source
+                }
+                _ => part,
+            };
+            let url = !FILE_SOURCES.contains(&name)
+                && ["http://", "https://", "file:/"]
+                    .iter()
+                    .any(|scheme| source.starts_with(scheme));
+            !url && !Path::new(source).is_absolute()
+        })
+}
+
+/// Whether `text` is written as a version of Python: one to three numbers of one or two digits
+/// with `.` between them.
+fn names_version(text: &str) -> bool {
+    let numbers: Vec<&str> = text.split('.').collect();
+    numbers.len() <= 3
+        && numbers.iter().all(|number| {
+            (1..=2).contains(&number.len()) && number.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
+
+/// Whether `text` is written as the name of an index: letters, digits, `-`, `_`, and `.`.
+fn names_index(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter))
+}
+
+/// The signs that end a `file:` URL in a value, or the path in it.
+const URL_ENDS: [char; 6] = [',', ';', '"', '\'', '?', '#'];
+
+/// The path of each `file:` URL in `value`, in either case: the text after the host, if the URL
+/// names one, whole and to each place where the URL can end, with each `%XX` read as its byte.
+fn file_url_paths(value: &str) -> Vec<String> {
+    const SCHEME: &str = "file:";
+    let lower = value.to_ascii_lowercase();
+    lower
+        .match_indices(SCHEME)
+        .filter_map(|(at, _)| {
+            let rest = &value[at + SCHEME.len()..];
+            match rest.strip_prefix("//") {
+                Some(after) => Some(&after[after.find('/')?..]),
+                None => Some(rest),
+            }
+        })
+        .flat_map(|path| {
+            let ends = path
+                .match_indices(|end: char| end.is_whitespace() || URL_ENDS.contains(&end))
+                .map(|(end, _)| end);
+            ends.chain([path.len()])
+                .map(|end| percent_unescaped(&path[..end]))
+        })
+        .collect()
+}
+
+/// `path` with each `.` taken out and each `..` taken out with the name before it, as a URL and
+/// some programs read a path, whether or not the folders exist.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
+}
+
 /// Whether `value` is a number or a word for on or off, which names no path.
 fn is_switch(value: &str) -> bool {
     value.parse::<f64>().is_ok_and(f64::is_finite)
@@ -136,13 +246,15 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         .iter()
         .all(|part| matches!(*part, "" | "." | "..") || written_as_path(part))
         && listed.iter().any(|part| written_as_path(part));
-    if !value.is_empty()
-        && !options
-        && !url
-        && (named || written)
-        && listed.iter().any(|part| !Path::new(part).is_absolute())
+    let sourced = relative_source(name, value);
+    if sourced
+        || !value.is_empty()
+            && !options
+            && !url
+            && (named || written)
+            && listed.iter().any(|part| !Path::new(part).is_absolute())
     {
-        let read = if written {
+        let read = if written && !sourced {
             ""
         } else {
             ", which box reads as a path by its name,"
@@ -153,10 +265,12 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
              automatically"
         ));
     }
+    let urls = file_url_paths(value);
     let parts = value
         .split(|separator: char| separator.is_whitespace() || PART_SEPARATORS.contains(&separator))
         .chain(listed.iter().copied())
-        .chain([value]);
+        .chain([value])
+        .chain(urls.iter().map(String::as_str));
     for part in parts {
         if ["./", "../", "~/"]
             .iter()
@@ -171,7 +285,11 @@ fn writable_path(name: &str, value: &str, context: &Context<'_>) -> Option<Strin
         if !path.is_absolute() {
             continue;
         }
-        if let Some(reason) = context.refusals.inside(path) {
+        let inside = context
+            .refusals
+            .inside(path)
+            .or_else(|| context.refusals.inside(&without_dots(path)));
+        if let Some(reason) = inside {
             return Some(format!(
                 "sets {name} to a place the box can write ({reason}), so box does not declare \
                  this server automatically"
@@ -437,7 +555,8 @@ pub(crate) struct Source {
     pub(crate) env_var_locations: BTreeMap<String, Role>,
     /// How the harness writes a variable in a string, such as `${NAME}`.
     pub(crate) env_var_syntax: Option<Syntax>,
-    /// Why `box` does not read the file, when it lies where a box can write.
+    /// Why `box` does not read the file, when a box can write it or a step on the way to it, or when
+    /// a secret source protects it.
     pub(crate) refused: Option<String>,
 }
 
@@ -522,6 +641,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
+    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
     /// Each grant left out of a remote server that the profile declares, as
@@ -941,11 +1062,19 @@ pub(crate) fn detect(
                 withheld: false,
             });
         }
-        let entry = (row.file.clone(), read(row, &mut documents, &mut found));
+        let entry = (
+            row.file.clone(),
+            read(row, sources, &mut documents, &mut found),
+        );
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }
+        if row.refused.is_none() {
+            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
+            servers.settings.extend(links.chain([resolved(&row.file)]));
+        }
     }
+    servers.settings = unique(servers.settings);
     let path_reach = sources
         .search_path()
         .into_iter()
@@ -968,7 +1097,22 @@ pub(crate) fn detect(
             path_reach.as_deref(),
             launchers,
         );
-        if let Some(target) = target {
+        let own = mcp.get(&name).and_then(toml::Value::as_table);
+        let own = own.cloned().unwrap_or_default();
+        let declared = own.contains_key("type");
+        let unclear = converted
+            .as_ref()
+            .ok()
+            .filter(|_| !declared)
+            .and_then(|server| {
+                let mut table = server.table.clone();
+                lang::merge_table(&mut table, own, &mut vec!["mcp".into(), name.clone()]);
+                npx::unclear_package(&table, context.home)
+            });
+        // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
+        if let Some(target) = target
+            && unclear.is_none()
+        {
             imports.insert(
                 name.clone(),
                 Import {
@@ -985,7 +1129,7 @@ pub(crate) fn detect(
                 },
             );
         }
-        match converted {
+        match unclear.map_or(converted, Err) {
             Ok(Converted {
                 installations,
                 table,
@@ -1586,11 +1730,15 @@ struct Found(
 /// file is read and parsed once, in `documents`.
 fn read(
     row: &Source,
+    sources: &mut impl Sources,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, Found>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
+    }
+    if let Err(reason) = sources.check_settings(&row.file) {
+        return Reading::NotRead(reason);
     }
     let document = documents
         .entry((row.file.clone(), row.kind))
@@ -2944,6 +3092,19 @@ fn stdio(
         }
     }
     let chain = interpreters(&real, sources)?;
+    for path in std::iter::once(&real)
+        .chain(&chain.interpreters)
+        .flat_map(|script| crate::program::line_paths(script))
+    {
+        let path = context.workspace.join(path);
+        let mut roots = context.refusals.roots.iter();
+        if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
+            return Err(format!(
+                "its `#!` line names {}, which lies in {what}; box runs no program from there",
+                tilde(context.home, &path)
+            ));
+        }
+    }
     for env in chain.envs {
         if let Some(reason) = refuse("its interpreter", &env) {
             return Err(reason);
@@ -2952,7 +3113,8 @@ fn stdio(
         helper_files.push(env);
     }
     let interpreters = chain.spellings;
-    for interpreter in chain.interpreters {
+    for (path, interpreter) in interpreters.iter().zip(chain.interpreters) {
+        stays(path, &interpreter, "its interpreter", context)?;
         if let Some(reason) = refuse("its interpreter", &interpreter) {
             return Err(reason);
         }
@@ -3098,11 +3260,18 @@ fn stdio(
         .collect();
     names.extend(env.keys().cloned());
     let mut env = env;
+    let mut start = None;
     if let Some(launcher) = &launcher {
-        writes.push(toml::Value::from(
-            utf8(&launcher.cache).map_err(|error| error.to_string())?,
-        ));
+        let cache = utf8(&launcher.cache).map_err(|error| error.to_string())?;
+        writes.push(toml::Value::from(cache.clone()));
         env.extend(launcher.env.clone());
+        // npm takes a package, `node`, and its settings from the folder it starts in before its own.
+        if name == npx::PROGRAM && context.project.reads() {
+            let script_shell = npx::script_shell(&launcher.cache);
+            env.extend(npx::env(&script_shell, context.workspace)?);
+            helper_files.push(script_shell);
+            start = Some(cache);
+        }
     }
     let mut filesystem = toml::Table::from_iter(
         [("read", entries), ("write", writes)]
@@ -3158,6 +3327,9 @@ fn stdio(
     if argument_wildcards {
         table.insert("argument_wildcards".to_string(), toml::Value::Boolean(true));
     }
+    if let Some(start) = start {
+        table.insert("workspace".to_string(), toml::Value::from(start));
+    }
     let names: Vec<String> = names.into_iter().collect();
     if !env.is_empty() {
         table.insert(
@@ -3199,7 +3371,12 @@ fn stays(path: &Path, real: &Path, what: &str, context: &Context<'_>) -> Result<
     check_links(path, real, what, context.home, &roots)
 }
 
-/// Check each link that selects an MCP executable, script, or project.
+/// Check each link on the way to a program, a script, a project, or a filesystem entry.
+///
+/// [`Refusals::check_steps`] has another rule on purpose. It refuses each step in a refused root,
+/// because a box can replace a plain folder there with a link. This one refuses only a link there,
+/// because its callers decide on their own whether the path may lie there. It also checks that no
+/// step changes during the walk.
 pub(crate) fn check_links(
     path: &Path,
     real: &Path,
@@ -3380,6 +3557,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+    use crate::fixtures::pipe;
 
     /// A home, a workspace below it, and programs on a search path outside both.
     struct Host {
@@ -3393,6 +3571,7 @@ mod tests {
         credentials: Credentials,
         read_grants: BTreeMap<PathBuf, (strands_box::GrantRefusal, String)>,
         launchers: BTreeMap<String, Result<Launcher, String>>,
+        project: crate::profile::ProjectAccess,
     }
 
     impl Host {
@@ -3410,12 +3589,53 @@ mod tests {
                 credentials: Credentials::default(),
                 read_grants: BTreeMap::new(),
                 launchers: BTreeMap::new(),
+                project: crate::profile::ProjectAccess::Write,
                 root,
             }
         }
 
         fn home(&self) -> PathBuf {
             self.root.join("home")
+        }
+
+        /// Put `npx` and its launcher on the host, and give its cache.
+        fn npx(&mut self) -> PathBuf {
+            let npx = self.program("npm/npx", "/bin/sh");
+            self.link("npx", &npx);
+            let cache = self.home().join(".strands/box/storage/p/w/mcp-cache/npx");
+            self.launchers.insert(
+                "npx".into(),
+                Ok(Launcher {
+                    pack: "@box/npx".into(),
+                    hosts: Vec::new(),
+                    env: BTreeMap::new(),
+                    read: Vec::new(),
+                    list: Vec::new(),
+                    deny: Vec::new(),
+                    cache: cache.clone(),
+                }),
+            );
+            cache
+        }
+
+        /// Why the run declares no server for `entry`, with `own` in the profile: then the agent's
+        /// settings get no entry either.
+        fn unclear(&self, entry: &Value, own: &str) -> Option<String> {
+            let settings = serde_json::json!({"s": {"t": entry}}).to_string();
+            let mut source = row(&self.file(".claude.json", &settings), &["s"]);
+            source.target = Some(Target {
+                path: self.home().join(".strands/box/storage/agent.json"),
+                kind: Format::Json,
+                key: vec!["s".into()],
+            });
+            let mut mcp = toml::from_str(own).expect("a profile's servers");
+            let servers = self.detect(&[source], &mut mcp);
+            let imported = servers.configs[0].servers.contains_key("t");
+            assert_eq!(imported, mcp.contains_key("t"), "{entry}: {mcp:?}");
+            let reason = reasons(&servers)
+                .first()
+                .map(|(_, reason)| reason.to_string());
+            reason.filter(|_| !imported)
         }
 
         fn workspace(&self) -> PathBuf {
@@ -3448,6 +3668,7 @@ mod tests {
                 ],
                 shipped: None,
                 protected: Vec::new(),
+                cloned: None,
             }
         }
 
@@ -3475,7 +3696,7 @@ mod tests {
                     os: std::env::consts::OS,
                     home: &home,
                     workspace: &workspace,
-                    project: crate::profile::ProjectAccess::Write,
+                    project: self.project,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
                     grant_sources: &BTreeMap::new(),
@@ -5018,25 +5239,45 @@ mod tests {
     #[test]
     fn a_program_deeper_in_the_chain_that_a_box_can_write_skips_the_server() {
         let host = Host::new();
-        let planted = host.root.join("home/shared/interp");
-        std::fs::create_dir_all(planted.parent().expect("a parent")).expect("a folder");
-        std::fs::write(&planted, "#!/bin/sh\n").expect("a program");
-        let mid = host.program("bin/mid", &planted.display().to_string());
-        host.program("bin/server", &mid.display().to_string());
-        let file = host.file(
-            ".claude.json",
-            r#"{"s": {"server": {"command": "server"}}}"#,
-        );
-        let mut mcp = toml::Table::new();
-        let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
-        assert!(!mcp.contains_key("server"), "{mcp:?}");
-        let skipped = reasons(&servers);
-        assert!(
-            skipped
-                .iter()
-                .any(|(name, reason)| *name == "server" && reason.contains("its interpreter")),
-            "{skipped:?}"
-        );
+        let shared = host.root.join("home/shared");
+        host.program("home/shared/interp", "/bin/sh");
+        let real = host.program("bin/real", "/bin/sh");
+        symlink(&real, shared.join("linked")).expect("a link");
+        symlink("/usr/bin/env", shared.join("env")).expect("a link");
+        host.link("outside", &shared.join("linked"));
+        let argument = format!("{} {}/interp", real.display(), shared.display());
+        host.program("bin/argument", &argument);
+        let shared = shared.display();
+        let outside = host.root.join("bin/outside");
+        for line in [
+            format!("{shared}/interp"),
+            format!("{shared}/linked"),
+            format!("{shared}/env real"),
+            outside.display().to_string(),
+            "/usr/bin/env outside".to_string(),
+            format!("/usr/bin/env -S{shared}/interp real"),
+            format!("/usr/bin/env PATH=/usr/bin:{shared} real"),
+            argument,
+            "/usr/bin/env argument".to_string(),
+        ] {
+            let mid = host.program("bin/mid", &line);
+            host.program("bin/server", &mid.display().to_string());
+            host.program("bin/direct", &line);
+            let file = host.file(
+                ".claude.json",
+                r#"{"s": {"server": {"command": "server"}, "direct": {"command": "direct"}}}"#,
+            );
+            let mut mcp = toml::Table::new();
+            let servers = host.detect(&[row(&file, &["s"])], &mut mcp);
+            assert!(mcp.is_empty(), "{line}: {mcp:?}");
+            let of_line = ["its interpreter", "its `#!` line names"];
+            for (name, reason) in reasons(&servers) {
+                assert!(
+                    of_line.iter().any(|part| reason.contains(part)),
+                    "{name} {line}: {reason}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8072,6 +8313,432 @@ mod tests {
         );
     }
 
+    /// **`npx` runs no package of the project, and doesn't download a stranger's in its place**: a
+    /// command that names a local package, by its name or its path, or a program from a package of
+    /// another name, or that has a word `box` can't read, skips the server, and its key stays out of
+    /// the agent's settings. A version, or an installed package, starts it.
+    #[test]
+    fn an_npx_server_that_the_project_holds_itself_is_skipped_without_its_key() {
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Write;
+        let packages = host.workspace().join("node_modules");
+        for made in [".bin", "listed"] {
+            std::fs::create_dir_all(packages.join(made)).expect("the project's packages");
+        }
+        for made in [
+            ".bin/tickets",
+            ".bin/tickets@1",
+            ".bin/-p",
+            ".bin/listed",
+            "listed/package.json",
+        ] {
+            std::fs::write(packages.join(made), "").expect("a file");
+        }
+        let pnpm = ".pnpm/linked@1/node_modules/linked";
+        let outside = "../../outside/tickets";
+        for made in [
+            "../packages/own",
+            "../packages/server",
+            outside,
+            pnpm,
+            "@acme",
+        ] {
+            std::fs::create_dir_all(packages.join(made)).expect("a package");
+        }
+        for (target, link) in [
+            ("../packages/own", "own"),
+            (outside, "outside"),
+            ("../project/packages/own", "../../outside/own"),
+            ("../../packages/server", "@acme/server"),
+            (pnpm, "linked"),
+        ] {
+            symlink(target, packages.join(link)).expect("a link");
+        }
+        const LOCAL: Option<&str> = Some("has a local package of that name");
+        const PROGRAM: Option<&str> = Some("has a program of that name");
+        const VARIABLE: Option<&str> = Some("lets the agent choose what");
+        const OPTION: Option<&str> = Some("doesn't know, so it can't tell what runs");
+        const PREFIX: Option<&str> = Some("takes only with a full path outside the project");
+        const REGISTRY: Option<&str> = Some("takes only with `=` and an address");
+        const NODE: Option<&str> = Some("takes only with a limit");
+        const NOTHING: Option<&str> = Some("nothing to run");
+        const FORM: Option<&str> = Some("in a way that box doesn't know");
+        const NAME: Option<&str> = Some("needs the name of a program after");
+        let full = |below: &str| host.home().join(below).display().to_string();
+        for (args, declared, skipped) in [
+            (&["-y", "tickets"][..], false, PROGRAM),
+            (&["tickets", "-p", "1"], false, PROGRAM),
+            (&["-y", "-p", "tickets", "tickets"], false, None),
+            (&["--package=@acme/tools", "tickets"], false, None),
+            (&["-y", "tickets@1"], false, None),
+            (&["-y", "listed"], false, None),
+            (&["-y", "other"], false, None),
+            (&["-y", "tickets"], true, None),
+            (
+                &["--registry", "https://npm.example.com", "tickets"],
+                false,
+                PROGRAM,
+            ),
+            (&["--loglevel=error", "tickets"], false, PROGRAM),
+            (&["-p=own", "tickets"], false, LOCAL),
+            (&["-y", "${PACKAGE}"], false, VARIABLE),
+            (&["--registry", "${REGISTRY}", "other@1"], false, VARIABLE),
+            (&["-y", "@acme/server@1", "${WORKSPACE}"], false, None),
+            (&["-y", "own"], false, LOCAL),
+            (&["-y", "outside"], false, LOCAL),
+            (&["-y", "@acme/server"], false, LOCAL),
+            (&["-p", "@acme/server", "tickets"], false, LOCAL),
+            (&["--package=own", "tickets"], false, LOCAL),
+            (&["-y", "own@1.2.3"], false, None),
+            (&["-y", "@acme/server@1.2.3"], false, None),
+            (&["-y", "linked"], false, None),
+            (&["-y", "./packages/own"], false, FORM),
+            (&["-y", "./node_modules/outside"], false, FORM),
+            (&["-y", "../packages/own"], false, FORM),
+            (&["-p", "own@file:packages/own", "own"], false, FORM),
+            (&["-y", "~/project/packages/own"], false, FORM),
+            (&["-y", &full("outside/own")], false, FORM),
+            // npm reads each of these as another path
+            (
+                &["-y", &full("absent/../project/packages/own")],
+                false,
+                FORM,
+            ),
+            (&["-y", "/~/project/packages/own"], false, FORM),
+            (&["-y", "/srv/other#/own"], false, FORM),
+            (&["-y", "~/outside/tickets"], false, None),
+            (&["-y", "~/outside/tickets.tgz"], false, None),
+            // npm takes each of these for a path, or for a repository on this machine
+            (&["-y", "packages/own/src"], false, FORM),
+            (&["-y", "other-1.0.TGZ"], false, FORM),
+            (&["-y", "other@1.tar.gz"], false, FORM),
+            (&["-y", "packages/own.tgz"], false, FORM),
+            (&["-y", "FILE:packages/own"], false, FORM),
+            (
+                &["file:packages/own:registry=https://a.test", "other"],
+                false,
+                FORM,
+            ),
+            (&["-y", "git+file:///srv/other"], false, FORM),
+            // a file of the project, or text for a shell
+            (&["-p", "other", "./run.sh"], false, NAME),
+            (&["-p", "other", "@acme/run"], false, NAME),
+            (&["-p", "other", "run@1; node x.js"], false, NAME),
+            // an address whose password no reason prints
+            (&["-y", "git+http://me:key@a.test/other"], false, FORM),
+            (&["-p", "other", "https://me:key@a.test/x"], false, NAME),
+            (&["-c", "node ./server.js"], false, OPTION),
+            // an option, or the value of one, that `box` doesn't know
+            (&["--before", "2026-01-01", "other"], false, OPTION),
+            // each turns off the check that the script shell makes
+            (&["--script-shell=/bin/sh", "other"], false, OPTION),
+            (&["--cache=/srv/cache", "other"], false, OPTION),
+            // npm runs a package called `0` here
+            (&["--audit=0", "other"], false, OPTION),
+            (&["--@acme:scope=https://a.test", "other"], false, OPTION),
+            (&["--", "-p", "other", "run"], false, FORM),
+            (&["--loglevel", "-y", "other"], false, OPTION),
+            (&["--registry", "a.test", "other"], false, REGISTRY),
+            (
+                &["--@acme:registry", "https://a.test", "@acme/x"],
+                false,
+                REGISTRY,
+            ),
+            (&["--prefix", "packages", "other"], false, PREFIX),
+            (&["--prefix", "~/project", "other"], false, PREFIX),
+            (&["--node-options=--import=./x.js", "other"], false, NODE),
+            (
+                &["--node-options", "--report-uncaught-exception", "other"],
+                false,
+                NODE,
+            ),
+            (&["-y"], false, NOTHING),
+            (&["-y", "-p", "other"], false, NOTHING),
+            // what people write
+            (&["@acme/other@latest", "--port", "1"], false, None),
+            (&["-y", "@acme/build.targets"], false, None),
+            (&["-y", &full("outside (Bob's, R&D)/tickets")], false, None),
+            (&["-y", "other@^1.2 || ~2", "./src"], false, None),
+            (&["-y", "https://a.test/other.tgz"], false, None),
+            (&["-y", "git+https://a.test/other.git"], false, None),
+            (&["-y", "github:acme/other"], false, None),
+            (&["-y", "gitlab:acme/other"], false, None),
+            (&["-y", "bitbucket:acme/other"], false, None),
+            (&["-y", "acme/other#v1"], false, None),
+            (&["-y", "-p", "other@2", "--", "run"], false, None),
+            (&["--prefix=~/", "--prefix", "/", "other"], false, None),
+            (
+                &["--node-options", "--max-old-space-size=4096", "other"],
+                false,
+                None,
+            ),
+            (
+                &["-q", "--quiet", "-s", "--silent", "--verbose", "other"],
+                false,
+                None,
+            ),
+            (
+                &["--yes", "--prefer-online", "--prefer-offline", "other"],
+                false,
+                None,
+            ),
+            (&["--ignore-scripts", "other"], false, None),
+            (
+                &[
+                    "--legacy-peer-deps",
+                    "--audit=false",
+                    "--fund=true",
+                    "other",
+                ],
+                false,
+                None,
+            ),
+            (&["-y", "root"], false, LOCAL),
+            (&["-y", "root@1.2.3"], false, None),
+            (&["-p", "root", "root"], false, None),
+            (&["-y", "@acme/root"], false, LOCAL),
+            (&["-p", "@acme/root", "tickets"], false, LOCAL),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": {"KEY": "k"}});
+            let own = match declared {
+                true => "[t]\ntype = \"stdio\"\ncommand = [\"npx\", \"tickets\"]",
+                false => "",
+            };
+            for bin in ["\"cli.js\"", "{\"root\": \"cli.js\"}"] {
+                let manifest = format!("{{\"name\": \"@acme/root\", \"bin\": {bin}}}");
+                std::fs::write(host.workspace().join("package.json"), manifest).expect("a file");
+                let reason = host.unclear(&entry, own);
+                match (&reason, skipped) {
+                    (Some(reason), Some(why)) => {
+                        assert!(reason.contains(why), "{args:?}: {reason}");
+                        assert!(!reason.contains(":key@"), "{args:?}: {reason}");
+                    }
+                    _ => assert_eq!(reason.as_deref(), skipped, "{args:?} {bin}"),
+                }
+            }
+        }
+        // npm reads `~` from the server's own home, and these variables as options
+        let project = host.workspace().display().to_string();
+        for (env, word, skipped) in [
+            (serde_json::json!({"HOME": project}), "~/packages/own", FORM),
+            (
+                serde_json::json!({"Home": "/var/empty"}),
+                "~/project/packages/own",
+                FORM,
+            ),
+            (
+                serde_json::json!({"npm_config_package": "other@1\n\nown"}),
+                "run",
+                FORM,
+            ),
+            // the last one wins for npm
+            (
+                serde_json::json!({"NPM_CONFIG_PACKAGE": "other@1", "npm_config_package": "own"}),
+                "run",
+                LOCAL,
+            ),
+            (
+                serde_json::json!({"NPM_CONFIG_NODE_OPTIONS": "--import=tsx"}),
+                "other",
+                NODE,
+            ),
+            (
+                serde_json::json!({"npm_config_node_options": "--max-old-space-size=4096"}),
+                "other",
+                None,
+            ),
+        ] {
+            let entry = serde_json::json!({"command": "npx", "args": [word], "env": env});
+            let reason = host.unclear(&entry, "");
+            let named = reason.as_deref().zip(skipped);
+            assert!(
+                named.is_none_or(|(reason, why)| reason.contains(why)),
+                "{entry}: {reason:?}"
+            );
+            assert_eq!(reason.is_some(), skipped.is_some(), "{entry}: {reason:?}");
+        }
+        // the agent also picks the package of a server that can't reach the project
+        host.project = crate::profile::ProjectAccess::None;
+        let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});
+        let reason = host.unclear(&entry, "").unwrap_or_default();
+        assert!(reason.contains(VARIABLE.unwrap()), "{reason:?}");
+    }
+
+    /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a
+    /// private name**: when only the project's `.npmrc` names it, the server is skipped without its key.
+    #[test]
+    fn an_npx_server_whose_registry_only_the_project_names_is_skipped_without_its_key() {
+        const PRIVATE: &str = "https://npm.example.com/";
+        const PUBLIC: &str = "https://registry.npmjs.org/";
+        const GRANT: &str = "[t.filesystem]\nread_file = [\"~/.npmrc\"]";
+        let mut host = Host::new();
+        host.npx();
+        host.project = crate::profile::ProjectAccess::Read;
+        let scope = format!("//npm.example.com/:_authToken=x\n@acme:registry = \"{PRIVATE}\"\n");
+        let all = format!("registry={PRIVATE}");
+        let public = format!("registry={PUBLIC} # npm\n");
+        let both = format!("@acme:registry={PUBLIC}\n{all}");
+        let comment = format!("#@acme:registry={PRIVATE}\n;registry={PRIVATE}\n");
+        let large = format!("{scope}#{}", "x".repeat(1 << 20));
+        let set = |name: &str, value: &str| serde_json::json!({"KEY": "k", name: value});
+        let key = serde_json::json!({"KEY": "k"});
+        let named = ["-y", "@acme/server@1"];
+        for (project, user, args, env, own, skipped) in [
+            (&*scope, "", &named[..], &key, "", true),
+            (&scope, "", &["-p", "@acme/server", "serve"], &key, "", true),
+            (&scope, "", &["-y", "server", "@acme/x"], &key, "", false),
+            (
+                &scope,
+                "",
+                &["-y", "serve"],
+                &set("npm_config_package", "@acme/server"),
+                "",
+                true,
+            ),
+            (
+                &scope,
+                "",
+                &["--registry", PRIVATE, "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@other:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                true,
+            ),
+            // a registry for each package is no answer to one for the scope
+            (
+                &scope,
+                "",
+                &["--registry", PUBLIC, "@acme/server"],
+                &key,
+                "",
+                true,
+            ),
+            (
+                &scope,
+                "",
+                &[
+                    "--@acme:registry=https://registry.npmjs.org",
+                    "@acme/server",
+                ],
+                &key,
+                "",
+                false,
+            ),
+            (&all, "", &["--registry", PUBLIC, "server"], &key, "", false),
+            (
+                &scope,
+                "",
+                &["--registry", PUBLIC, "@acme/server"],
+                &set("npm_config_registry", PRIVATE),
+                "",
+                true,
+            ),
+            (&scope, "", &["-y", "@other/server"], &key, "", false),
+            (&all, "", &named, &key, "", true),
+            (&all, "", &["-y", "server"], &key, "", true),
+            (&public, "", &named, &key, "", false),
+            (&both, "", &named, &key, "", false),
+            (&comment, "", &named, &key, "", false),
+            ("", "", &named, &key, "", false),
+            ("a pipe", "", &named, &key, "", false),
+            (&large, "", &named, &key, "", false),
+            (
+                &scope,
+                "",
+                &named,
+                &set("NPM_CONFIG_REGISTRY", PRIVATE),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                true,
+            ),
+            (
+                &all,
+                "",
+                &named,
+                &set("npm_config_registry", PUBLIC),
+                "",
+                false,
+            ),
+            (
+                &scope,
+                "",
+                &["--@acme:registry=https://npm.example.com", "@acme/server"],
+                &key,
+                "",
+                false,
+            ),
+            (&scope, &scope, &named, &key, "", true),
+            (&scope, &scope, &named, &key, GRANT, false),
+            (&scope, &public, &named, &key, GRANT, true),
+            (&scope, &both, &named, &key, GRANT, true),
+            (
+                &scope,
+                &scope,
+                &named,
+                &set("HOME", "/elsewhere"),
+                GRANT,
+                true,
+            ),
+        ] {
+            for (folder, text) in [(host.workspace(), project), (host.home(), user)] {
+                let file = folder.join(".npmrc");
+                let _ = std::fs::remove_file(&file);
+                match text {
+                    "" => {}
+                    "a pipe" => pipe(&file),
+                    text => std::fs::write(file, text).expect("npm's settings"),
+                }
+            }
+            let entry = serde_json::json!({"command": "npx", "args": args, "env": env});
+            let reason = host.unclear(&entry, own);
+            let named = reason.map(|reason| reason.contains("only the project's .npmrc sets"));
+            let start = &project[..project.len().min(80)];
+            let case = format!("{start:?}, {user:?}, {entry}, {own:?}");
+            assert_eq!(named, skipped.then_some(true), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_npx_server_starts_outside_the_project_only_when_it_reads_the_project() {
+        let mut host = Host::new();
+        let cache = host.npx();
+        let file = host.file(
+            ".claude.json",
+            r#"{"s": {"github": {"command": "npx", "args": ["-y", "server"]}}}"#,
+        );
+        let mut start = |project| {
+            host.project = project;
+            let mut mcp = toml::Table::new();
+            host.detect(&[row(&file, &["s"])], &mut mcp);
+            let folder = mcp["github"].get("workspace")?;
+            Some(folder.as_str().expect("a path").to_string())
+        };
+        use crate::profile::ProjectAccess::{None as Closed, Read, Write};
+        for project in [Read, Write] {
+            assert_eq!(start(project), Some(cache.display().to_string()));
+        }
+        assert_eq!(
+            start(Closed),
+            None,
+            "no grant lets it go back to the project"
+        );
+    }
+
     #[test]
     fn a_launcher_refuses_runtime_directories_that_are_forbidden_or_writable() {
         for (target, reason) in [
@@ -8735,6 +9402,58 @@ mod tests {
                     &format!(r#"{{"NOTES": "file://{}/lib"}}"#, workspace.display()),
                 ),
                 (
+                    "file-url-host",
+                    &format!(
+                        r#"{{"NOTES": "file://localhost{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-encoded",
+                    &format!(
+                        r#"{{"NOTES": "FILE://{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "pro%6Aect")
+                    ),
+                ),
+                (
+                    "file-url-short",
+                    &format!(
+                        r#"{{"NOTES": "site file:{}/lib"}}"#,
+                        workspace
+                            .display()
+                            .to_string()
+                            .replace("project", "%70roject")
+                    ),
+                ),
+                (
+                    "file-url-with-dots",
+                    &format!(
+                        r#"{{"NOTES": "file:///absent/%2e%2e{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-with-second",
+                    &format!(
+                        r#"{{"NOTES": "file:///usr/lib file://localhost{}/lib"}}"#,
+                        workspace.display()
+                    ),
+                ),
+                (
+                    "file-url-with-space",
+                    &format!(
+                        r#"{{"NOTES": "file://{}/team folder/lib"}}"#,
+                        host.home().display()
+                    ),
+                ),
+                (
+                    "dots-in-a-path",
+                    &format!(r#"{{"NOTES": "/absent/..{}/lib"}}"#, workspace.display()),
+                ),
+                (
                     "in-options",
                     &format!(r#"{{"NOTES": "-agent:{}/lib"}}"#, workspace.display()),
                 ),
@@ -8804,8 +9523,39 @@ mod tests {
                     )
                 ),
                 (
+                    "dots-in-a-path",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
                     "file-url",
                     writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-encoded",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-host",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-short",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-dots",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-second",
+                    writable("NOTES", "~/project/lib lies in the workspace, ~/project")
+                ),
+                (
+                    "file-url-with-space",
+                    writable(
+                        "NOTES",
+                        "~/team folder/lib lies in a write grant, ~/team folder"
+                    )
                 ),
                 (
                     "grant",
@@ -8901,6 +9651,32 @@ mod tests {
         );
     }
 
+    /// **A `file:` URL in a variable ends where a URL or a list ends**, so text after it hides no
+    /// URL of a place the box can write.
+    #[test]
+    fn a_file_url_in_a_variable_is_read_to_its_end() {
+        let host = Host::new();
+        let workspace = host.workspace().display().to_string();
+        let ends = [",", ";", "\\\"", "'", "?", "#", " ", "\\t"];
+        let envs =
+            ends.map(|end| format!(r#"{{"NOTES": "file://localhost{workspace}{end}more"}}"#));
+        let names: Vec<String> = (0..ends.len())
+            .map(|index| format!("end-{index}"))
+            .collect();
+        let servers_of: Vec<(&str, &str)> = names
+            .iter()
+            .zip(&envs)
+            .map(|(name, env)| (name.as_str(), env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        let reason = "sets NOTES to a place the box can write (~/project is the workspace), so box \
+                      does not declare this server automatically";
+        let expected: Vec<(&str, &str)> =
+            names.iter().map(|name| (name.as_str(), reason)).collect();
+        assert_eq!(reasons(&servers), expected);
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
     #[test]
     fn a_variable_that_holds_a_path_the_box_cannot_write_is_copied() {
         let host = Host::new();
@@ -8915,6 +9691,10 @@ mod tests {
                 ),
                 ("tilde", r#"{"NODE_PATH": "~/lib"}"#),
                 ("system", r#"{"NOTES": "/usr/lib/notes"}"#),
+                (
+                    "file-url",
+                    r#"{"NOTES": "file://localhost/usr/lib/notes%20more"}"#,
+                ),
                 (
                     "list",
                     &format!(r#"{{"PERLLIB": "/usr/lib/perl:{}"}}"#, library.display()),
@@ -8932,9 +9712,228 @@ mod tests {
         );
         assert_eq!(env("system", "NOTES"), Some("/usr/lib/notes".to_string()));
         assert_eq!(
+            env("file-url", "NOTES"),
+            Some("file://localhost/usr/lib/notes%20more".to_string())
+        );
+        assert_eq!(
             env("list", "PERLLIB"),
             Some(format!("/usr/lib/perl:{library}"))
         );
+        assert_eq!(servers.option_lines(&host.home()), Vec::new());
+    }
+
+    /// **A variable that tells `uv` where to get a package is read as a path by its name**, in each
+    /// part of a list, so a part that `uv` would look for in the project skips the server, and a
+    /// part that passes is still checked for where it points.
+    #[test]
+    fn a_uv_package_source_that_is_not_a_full_path_skips_the_server() {
+        let host = Host::new();
+        let workspace = host.workspace().display().to_string();
+        let by_name = [
+            ("find-links", "UV_FIND_LINKS", "wheels"),
+            ("index-url", "UV_INDEX_URL", "wheels/simple"),
+            ("default-index", "UV_DEFAULT_INDEX", "wheels/simple"),
+            ("config-file", "UV_CONFIG_FILE", "uv.toml"),
+            (
+                "after-a-url",
+                "UV_EXTRA_INDEX_URL",
+                "https://pypi.example.com/simple wheels/simple",
+            ),
+            (
+                "after-a-tab",
+                "UV_INDEX",
+                "https://pypi.example.com/simple\\twheels/simple",
+            ),
+            ("after-a-comma", "UV_FIND_LINKS", "/usr/share/wheels,wheels"),
+            ("after-a-name", "UV_INDEX", "team=wheels/simple"),
+            // `uv` reads each of these as a folder of the project, not as what it looks like.
+            (
+                "space-in-front",
+                "UV_FIND_LINKS",
+                "/usr/share/wheels, /usr/share/more",
+            ),
+            ("no-name-here", "UV_FIND_LINKS", "x=/usr/share/wheels"),
+            ("no-name-at-all", "UV_INDEX", "=/usr/share/index"),
+            ("not-a-name", "UV_INDEX", "a:b=/usr/share/index"),
+            ("other-scheme", "UV_INDEX_URL", "a://wheels"),
+            ("upper-case", "UV_INDEX_URL", "FILE:///usr/share/index"),
+            (
+                "upper-case-url",
+                "UV_INDEX_URL",
+                "HTTPS://pypi.example.com/simple",
+            ),
+            ("file-word", "UV_INDEX_URL", "file:wheels"),
+            (
+                "url-of-a-file",
+                "UV_CONFIG_FILE",
+                "https://example.com/uv.toml",
+            ),
+            (
+                "file-url-of-a-file",
+                "UV_CONFIG_FILE",
+                "file:///etc/uv.toml",
+            ),
+            ("override", "UV_OVERRIDE", "overrides.txt"),
+            ("constraint", "UV_CONSTRAINT", "constraints.txt"),
+            ("build-constraint", "UV_BUILD_CONSTRAINT", "constraints.txt"),
+            (
+                "second-constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt constraints.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "uv.env"),
+            (
+                "url-of-an-env-file",
+                "UV_ENV_FILE",
+                "https://example.com/uv.env",
+            ),
+            ("python-path", "UV_PYTHON", "venv/bin/python3"),
+            ("python-folder", "UV_PYTHON", "venv"),
+            // `uv` looks for a folder of each of these names in the project before anything else.
+            ("python-word", "UV_PYTHON", "python"),
+            ("python-letter", "UV_PYTHON", "3x"),
+            ("python-pattern", "UV_PYTHON", "3.*"),
+            ("python-open-end", "UV_PYTHON", "3."),
+            ("python-four-numbers", "UV_PYTHON", "3.12.1.0"),
+            ("python-long-number", "UV_PYTHON", "3.256"),
+            ("python-no-dot", "UV_PYTHON", "3999"),
+            ("python-no-first-number", "UV_PYTHON", ".12"),
+            ("python-other-digit", "UV_PYTHON", "\u{ff13}.12"),
+            ("python-url", "UV_PYTHON", "https://example.com/python3"),
+            ("python-and-a-folder", "UV_PYTHON", "3.12 venv"),
+            (
+                "constraint-after-a-name",
+                "UV_CONSTRAINT",
+                "team=/usr/share/uv/constraints.txt",
+            ),
+        ];
+        let by_place = [
+            (
+                "in-the-project",
+                "UV_FIND_LINKS",
+                format!("{workspace}/wheels"),
+            ),
+            (
+                "url-in-the-project",
+                "UV_INDEX_URL",
+                format!("file://{workspace}/wheels"),
+            ),
+            (
+                "constraint-in-the-project",
+                "UV_CONSTRAINT",
+                format!("{workspace}/wheels"),
+            ),
+            (
+                "python-in-the-project",
+                "UV_PYTHON",
+                format!("{workspace}/wheels"),
+            ),
+        ];
+        let envs: Vec<(&str, String)> = by_name
+            .iter()
+            .map(|(server, name, value)| (*server, (*name, value.to_string())))
+            .chain(
+                by_place
+                    .iter()
+                    .map(|(server, name, value)| (*server, (*name, value.clone()))),
+            )
+            .map(|(server, (name, value))| (server, format!(r#"{{"{name}": "{value}"}}"#)))
+            .collect();
+        let servers_of: Vec<(&str, &str)> = envs
+            .iter()
+            .map(|(server, env)| (*server, env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        let found: BTreeMap<&str, &str> = servers
+            .skipped
+            .iter()
+            .map(|skip| (skip.name.as_str(), skip.reason.as_str()))
+            .collect();
+        let in_the_project = |name: &str| {
+            format!(
+                "sets {name} to a place the box can write (~/project/wheels lies in the \
+                 workspace, ~/project), so box does not declare this server automatically"
+            )
+        };
+        let expected: Vec<(&str, String)> = by_name
+            .iter()
+            .map(|(server, name, _)| (*server, not_full_by_name(name)))
+            .chain(
+                by_place
+                    .iter()
+                    .map(|(server, name, _)| (*server, in_the_project(name))),
+            )
+            .collect();
+        let expected: BTreeMap<&str, &str> = expected
+            .iter()
+            .map(|(server, reason)| (*server, reason.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+        assert!(mcp.is_empty(), "{mcp:?}");
+    }
+
+    /// **A URL or a full path that the box cannot write stays the operator's choice** of
+    /// where `uv` gets a package, and a variable of any other name keeps a plain word.
+    #[test]
+    fn a_uv_package_source_that_is_a_url_or_a_full_path_is_copied() {
+        let host = Host::new();
+        let kept = [
+            ("url", "UV_INDEX_URL", "https://pypi.example.com/simple"),
+            ("folder", "UV_FIND_LINKS", "/usr/share/wheels"),
+            ("file-url", "UV_INDEX_URL", "file:///usr/share/index"),
+            ("file-url-short", "UV_INDEX_URL", "file:/usr/share/index"),
+            (
+                "list",
+                "UV_FIND_LINKS",
+                "/usr/share/wheels,http://example.com/wheels",
+            ),
+            (
+                "named",
+                "UV_INDEX",
+                "team=https://pypi.example.com/simple local-1.x_y=/usr/share/index",
+            ),
+            ("default-named", "UV_DEFAULT_INDEX", "team=/usr/share/index"),
+            ("empty", "UV_INDEX_URL", ""),
+            ("other-name", "NOTES_INDEX", "wheels/simple"),
+            (
+                "constraint",
+                "UV_CONSTRAINT",
+                "/usr/share/uv/constraints.txt",
+            ),
+            (
+                "override-url",
+                "UV_OVERRIDE",
+                "https://example.com/overrides.txt",
+            ),
+            (
+                "build-constraints",
+                "UV_BUILD_CONSTRAINT",
+                "/usr/share/uv/build.txt file:///usr/share/uv/more.txt",
+            ),
+            ("env-file", "UV_ENV_FILE", "/usr/share/uv/uv.env"),
+            ("python", "UV_PYTHON", "/usr/bin/python3"),
+            ("python-version", "UV_PYTHON", "3.12"),
+            ("python-major", "UV_PYTHON", "3"),
+            ("python-patch", "UV_PYTHON", "3.12.11"),
+            (
+                "python-with-a-space",
+                "UV_PYTHON",
+                "/usr/share/my python/bin/python3",
+            ),
+            ("python-no-python", "UV_PYTHON", ""),
+            ("other-python", "NOTES_PYTHON", "venv"),
+        ];
+        let envs =
+            kept.map(|(server, name, value)| (server, format!(r#"{{"{name}": "{value}"}}"#)));
+        let servers_of: Vec<(&str, &str)> = envs
+            .iter()
+            .map(|(server, env)| (*server, env.as_str()))
+            .collect();
+        let (servers, mcp) = with_envs(&host, &servers_of);
+        assert_eq!(reasons(&servers), Vec::<(&str, &str)>::new());
+        for (server, name, value) in kept {
+            assert_eq!(mcp[server]["env"][name].as_str(), Some(value), "{server}");
+        }
         assert_eq!(servers.option_lines(&host.home()), Vec::new());
     }
 

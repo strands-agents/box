@@ -81,7 +81,9 @@ to do. These don't:
   doesn't have it. The line for `node` says why it was skipped.
 - `lies in the workspace, which a box can write`: the toolchain is installed inside your project,
   where the agent could swap it out. Install it outside the project, or take it out of the
-  profile. The same goes for `the run's storage` and `the box home`.
+  profile. The same goes for `the run's storage` and `the box home`. When the path is not the
+  toolchain's own, a script outside the project names it in its first line, as a script installed
+  from the project's `.venv` does. Install that script with a Python or Node.js outside the project.
 - `which is the command of no tool table`: the toolchain is a script whose first line names a
   program that no toolchain in the profile runs, such as an npm from one Node.js install and a
   `node` from another. Put the two in the same install first on your `PATH`.
@@ -135,7 +137,7 @@ The reason after the colon usually says what to change. These reasons need more:
 | `needs DOCS_TOKEN, which is not set in your environment` | Export the variable in the shell you start `box run` from, or give a local server a default, such as `${LOG_LEVEL:-info}`. |
 | `which is not on your PATH outside the project`, `which is not an executable file`, `is a link out of a folder the box can write`, or `its HOME "mcp-home" is not a full path` | Use a real program at a full path, and a full path for `HOME`. The box doesn't look on `PATH` for a replacement. A server writes a `HOME` outside your project only when you grant that folder in its `[mcp.<name>.filesystem]`. |
 | `sets NODE_OPTIONS`, `LD_PRELOAD`, a name that starts with `PYTHON`, `sets PATH`, or `your PATH directory ... lies in the workspace` | Remove the variable from the server's `env`, and keep project folders off your own `PATH`. These make a program load other code. |
-| `sets RUBYLIB to a path that is not a full path`, `sets RUBYLIB, which box reads as a path by its name, to a path that is not a full path`, or `sets RUBYLIB to a place the box can write` | The variable holds a file or a folder, alone or in a list, and the agent could put code there for the server to load. Use a full path to a folder outside your project and outside every folder the box can write. `box` reads a part of a value as a path when it starts with `/`, `./`, `../`, or `~/`. It reads the whole value as a list of paths, with `:` or `;` between them, when the variable's name ends in `PATH`, `PATHS`, `LIB`, `LIBS`, `DIR`, `DIRS`, or `HOME`, unless the value is a number or a word such as `true`. If the value isn't a path at all, declare the server yourself, as described below this table. Until you do, the server's entry stays in the agent's settings with the keys in its `env`. |
+| `sets RUBYLIB to a path that is not a full path`, `sets RUBYLIB, which box reads as a path by its name, to a path that is not a full path`, or `sets RUBYLIB to a place the box can write` | The variable holds a file or a folder, alone or in a list, and the agent could put code there for the server to load. Use a full path to a folder outside your project and outside every folder the box can write. `box` reads a part of a value as a path when it starts with `/`, `./`, `../`, or `~/`. It reads the whole value as a list of paths, with `:` or `;` between them, when the variable's name ends in `PATH`, `PATHS`, `LIB`, `LIBS`, `DIR`, `DIRS`, or `HOME`, unless the value is a number or a word such as `true`. `box` reads some variables of `uv` by name and a `file:` URL in any variable ([the rules](#variables-of-uv-and-file-urls)). If the value isn't a path at all, declare the server yourself, as described below this table. Until you do, the server's entry stays in the agent's settings with the keys in its `env`. |
 | `reads OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its program as a credential`, or `takes its key from ...` for a remote server, `its env T holds the value of ...`, `its argument 2 holds the value of ...`, `its headers Authorization holds the value of ...`, `its url holds the value of ...`, `its command holds the value of ...`, `its field name holds the value of ...`, `the name of a variable in its env holds the value of ...`, or `reads a variable whose name holds the value of ...` for a copy of the value, `takes its key from MY_OP, and MY_OP holds the value of ...` or `its header Authorization, with MY_OP filled in, holds the value of ...` for another variable with the value, or `its env sets ...` for a variable that the server sets itself | A [plugin](plugins.md) in your profile keeps the sign-in of your vault on your machine, so no server in the box gets it. Give the server a token of its own in another variable. |
 | ``reads GH_TOKEN, which the route github names in `secret.env` for its op:// key`` | In the box, that variable holds a stand-in, and the box puts the key from your vault on each request to the route's hosts. Your shell's own `GH_TOKEN` is not that key. The route refuses a request to its hosts without the stand-in, so a token of the server's own works only for other hosts. For the route's hosts, declare the server in your profile as an `[mcp.<name>]` table whose `env` doesn't set the variable, so the server gets the stand-in as the agent does. |
 | `runs <program>, which ... runs too`, or `reaches <host>, which ... reaches too` | The box puts one program of each name on `PATH`, and routes a remote server by its host alone. Remove the duplicate entry. |
@@ -145,6 +147,28 @@ The reason after the colon usually says what to change. These reasons need more:
 When no fix here fits, declare the server yourself: write its `[mcp.<name>]` table in your
 profile, with its `type`, and a `secret.ref` for an `https://` server's key. Your table takes the
 place of the one `box` would write ([`[mcp.<name>]` in a profile](profiles-reference.md#mcpname-in-a-profile)).
+
+#### Variables of `uv` and `file:` URLs
+
+`box` also reads these variables by name, because they tell `uv` where to get a package or what
+to run it with: `UV_FIND_LINKS`, `UV_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `UV_DEFAULT_INDEX`,
+`UV_INDEX`, `UV_OVERRIDE`, `UV_CONSTRAINT`, `UV_BUILD_CONSTRAINT`, `UV_CONFIG_FILE`,
+`UV_ENV_FILE`, and `UV_PYTHON`.
+
+- Each part between spaces or `,` must be a full path or a URL that starts with `http://`,
+  `https://`, or `file:/`, in lower case. `box` skips a scheme written in upper case, such as
+  `HTTPS://` or `FILE://`. In `UV_INDEX` and `UV_DEFAULT_INDEX`, a part can start with the
+  name of the index and `=`.
+- `UV_CONFIG_FILE` and `UV_ENV_FILE` must be full paths.
+- `UV_PYTHON` must be one full path, or a version written as one to three numbers of one or two
+  digits, such as `3.12` or `3.12.11`. Any other value is skipped, because `uv` runs the Python
+  in a folder of that name in your project when it can't read the value as a request, as with
+  `venv`, `3x`, or `3.256`. `box` doesn't read the other requests `uv` knows, such as
+  `python3.12`, `cpython@3.12`, or `3.13t`, so they are skipped too.
+- A full path with a space or a `,` in it is skipped too, except in `UV_PYTHON`.
+
+`box` reads a `file:` URL in any variable by the path it names: after the host, up to a `?` or a
+`#`, with each `%XX` filled in and each `..` taken out.
 
 ### A program's installation files can't be found
 
@@ -274,6 +298,94 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### A profile file needs your yes
+
+```text
+box: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, and what it loads: a yes covers only the files above. Run `my-app` anyway?
+```
+
+You ran a profile file by its path, such as one that came with a project you cloned. The file decides
+which of your files the box can read, which of your keys it can use, and which hosts it can reach. So
+`box` names the file, each of its `policies` files, and each hooks file or MCP settings file that can have
+come with it. Read them first, then pick **Run** or **Stop**.
+
+`box` remembers each version that you said yes to, so a switch back to an earlier branch asks nothing.
+It asks again when a file has contents that you haven't said yes to, also when you changed it yourself.
+
+[`box profile show --full .box/profile.toml`](cli.md) adds what the packs bring. The answer doesn't
+cover other files that the profile names, such as a script beside it.
+
+`box` doesn't ask about a profile in `~/.strands/box/profiles/`.
+
+When its input or its error output isn't a terminal, such as in CI, `box` can't ask. It runs a version
+that you already said yes to, and stops for any other:
+
+```text
+box: error: "~/src/my-app/.box/profile.toml" sets what the box of `my-app` can reach, such as your files and your keys
+Check each file first, then run this once at a terminal, where box asks and keeps the answer until the file changes. In a script or CI, `--no-ask` runs it without the question
+```
+
+In CI, add `--no-ask` when you trust the file: `box run --no-ask .box/profile.toml`. The run still
+stops for [a file that an earlier box could write](#an-earlier-box-could-write-a-file-this-run-uses). A pull
+request can change the file, so don't use the flag in a job that has your keys and runs for pull requests from
+people you don't trust.
+
+### An earlier box could write a file this run uses
+
+```text
+box: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, and what it loads: a yes covers only the files above. Run `release` anyway?
+```
+
+Without a terminal, such as in CI, `box` can't ask, so the run stops:
+
+```text
+box: error: a box of `claude` could write "~/src/my-app/scripts/publish.sh", which `release` uses
+Check each file first, then run this once at a terminal without `--no-ask`, where box asks and keeps the answer until the file changes
+```
+
+Your `release` profile runs a script, and you ran `claude` earlier in a folder that holds it. So the
+agent in that box could have changed what `release` is about to run with its own keys. Read the file
+first, such as with `git diff`, then run the command at a terminal without `--no-ask` and pick **Run**.
+For this profile, `box` remembers each version of the file that you said yes to, and asks again when
+the file has other contents, whoever changed it. It doesn't read a file over 256 MiB, so it asks about
+such a file at each run.
+
+If that `claude` box is still running, the question also names it, because its agent can change the
+file again after you read it:
+
+```text
+Still running: b-5b8e3d70c92f14ab. A running box can change a file after you check it, so stop it first.
+```
+
+The question covers the programs that the run starts, the files that their arguments and variables
+name, also after `--`, the files it copies into storage, the hooks files it reads with their scripts,
+the MCP settings files it reads, and the profile file with its rule files. `box` can't tell a script from
+data, so it asks about both. The profile of the earlier
+box can be gone: `box` reads what each earlier box could write from its folder in
+`~/.strands/box/r/`. If that folder doesn't say whose box it was, the question says only `a box`.
+
+A file that an argument or a variable names doesn't ask when only boxes of the same profile could write
+it and the new box can too.
+Your profile already lets its own box change that file.
+
+If the file changes often, such as a database, is over 256 MiB, or each run gets a new one, keep it in a
+folder of its own and close that folder to the other profile:
+
+```toml
+[filesystem]
+deny_write = ["~/src/my-app/scripts"]
+```
+
+That goes in the `profile.toml` of `claude`. Name the folder by its full path, because with
+`${{ workspace }}/scripts` the profile doesn't start in a project that has no such folder. The boxes you
+ran before still count, so read the files one last time, then remove those boxes with
+`box profile clean claude`.
+
+[Limitations](limitations.md#box-run-asks-only-about-the-files-it-can-name) lists the files `box`
+doesn't ask about.
+
 ## A profile has a mistake
 
 When `box` can't use a profile, the message names the file and the line, then what's wrong:
@@ -333,6 +445,8 @@ a line number. Check the end of each listed file. A message that says
 | `` `[options] region` sets an input that no pack declares `` | The option's name is wrong, or the pack that offers it isn't in `packs`. Use the full name, such as `bedrock.region`. `box profile show` lists the options. |
 | `` `[egress.bedrock]` is declared by both @box/bedrock-mantle and @box/bedrock, and two packs cannot declare one route `` | Two packs in the profile each declare a [route](how-box-works.md#credentials) with that name. Most often the profile names a second provider by mistake, so take out the one you didn't mean to use. If both are packs of your own, rename the route in one of them. |
 | `` `[egress.collector]` in collector reads env://ANTHROPIC_API_KEY, which `[egress.anthropic]` in @box/anthropic reads, and two packs cannot read one key `` | A route in a second pack reads a key that another pack's route already reads. The box would put that key on the second pack's hosts too. Take out the pack you didn't mean to use. If you want that host to get the key, add it to a route in your own profile. |
+| `` a pack's `[egress]` takes no `when` `` | Put the `when` on each route of the pack, such as `[egress.model]`. On the whole table it would also switch off the routes of your profile and of your other packs. The same goes for `[telemetry]` and its targets. |
+| `` a pack declares no `[egress.value]` `` | Give the route another name. If a profile puts a `when` on its whole `[egress]`, `box` reads the name `value` there as the table itself and not as a route. The same goes for a `[telemetry]` target. |
 | `` a profile holds no `box_dir` `` (or `name`, or `workspace`) | `box run` sets these itself, so delete the line. To work in another project, `cd` there first. |
 | `` `[telemetry.records]` is the target `box run` writes for each run `` | Delete the section. Each run's records go to `records.jsonl` in its run folder. |
 | `` @id("mcp_github_call") is on rules 1, 24; box writes a rule with the id "mcp_github_call" `` | `box` now writes the permits for each `[mcp.<name>]` server itself, and one of your policy files has a permit you wrote for it. Delete your `shell:spawn`, `mcp:call`, `net:connect`, and `http:request` permits for that server. To keep a rule of your own, give it another `@id`. |
@@ -343,6 +457,7 @@ a line number. Check the end of each listed file. A message that says
 | `` `[secret-source.vault]` reads `inputs.vault.path`, an input of a pack or a plugin `` | A source in your profile takes no input, so no pack or plugin can choose the program it runs. Write the full path of the program, and each other value of `command`, in your profile's `[secret-source.vault]`. |
 | `` team writes `[egress.github] secret.ref = "op://Personal/GitHub/token"`, a reference in `op://`, which @box/1password declares `` | A pack names an item of your vault, and only your profile can. Ask the pack's author to remove the reference, and set it on the route in your profile instead, as [Use a plugin](plugins.md#use-a-plugin) shows. |
 | `` `storage.files[0] source`: ~/.config holds ~/.config/op, a path that the plugin @box/1password lists in `[protect] paths`, which the box keeps from every workload; box copies no file from there `` | The row copies a folder that a [plugin](plugins.md) keeps on your machine, or a folder that holds one. Copy a narrower folder that doesn't hold it. If a pack's row does it, turn that copy off with the option the pack offers, which `box profile show` lists. A tool's link row stops the same way, with `box links nothing from there`. |
+| `` `storage.files[0] source`: ~/notes.md passes through the workspace, ~/my-app; box copies nothing through there; to bring it in, link straight to a place outside it `` | The file, or a folder above it, is a link that leads through your project, `~/.strands/box`, or a folder the agent can write (`a write grant` in the message), so the agent could change where it goes. Point the link, or the row's `source`, straight at the real file. With `optional = true` on the row, `box` leaves the file out and starts the run. |
 | `` `[[storage.files]] target = "config/CLAUDE.md"` is in both @box/claude and the profile `` | Your profile copies to a target that a pack already copies to. Pick another target. To turn off the pack's copy, set the input its `when` reads, if it has one. |
 | Box Core: `` filesystem entry "/Users/you/.config/tool" is refused: /Users/you/.config/tool is not there: ... `` | A filesystem entry names a path that this machine doesn't have. Mark it `optional = true` ([Entry tables](profiles-reference.md#entry-tables)), or remove it. This one shows up only when the run starts, not in `box profile show`. |
 
@@ -361,6 +476,14 @@ box runs history b-5b8e3d70c92f14ab --deny
 ```
 
 It shows each denial with its action, resource, rule, and reason.
+
+### `MCP server "tickets" exited with status 126 during startup`
+
+`box` declared an `npx` server, and npm then found its program only through a link into your project,
+where the agent can change it, or found only a name for it. So the server doesn't start. The message says to
+run the command outside the box and to grant what it needs. Neither helps here: outside the box, the server
+starts, and no grant changes this. The README of the [`@box/npx` pack](README.md#packs) says what makes such
+a link and what to write in the entry.
 
 ### `box` lists an MCP server, but my agent doesn't show it
 
@@ -569,9 +692,11 @@ permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], 
 when { context.input.path == "/dev/null" };
 ```
 
-An earlier `box` also blocked the cloud metadata service for every profile. Today only the Open
-policy blocks its common address. On a cloud machine, whether you recreate the profile or fix it
-by hand, read the **Limitations** of your policy first, which
+An earlier `box` also blocked the cloud metadata service for every profile. Today each policy that
+`box` ships blocks its common address, in a rule whose name ends in `_link_local`. If you fix the
+profile by hand, copy that rule too, such as from
+`~/.strands/box/packages/current/resources/policies/scoped/policy.dw`. On a cloud machine, read the
+**Limitations** of your policy first, which
 [Pick the agent's policy](starters.md#pick-the-agents-policy) links.
 
 ## If nothing here matches

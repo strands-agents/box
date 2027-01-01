@@ -18,19 +18,21 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, remove_if_present};
+use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
 use crate::host::{
     Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
 };
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
 use crate::mcp_config::Import;
+use crate::npx;
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
 };
 use crate::render::tool_rules;
 use crate::resources;
+use crate::shared::{Grants, Used, used_files};
 use crate::starter::{Menu, Starter, columns, short_name};
 use crate::storage_edit;
 use crate::storage_files::State;
@@ -46,9 +48,16 @@ mod completion_tests;
 mod context_tests;
 mod history;
 mod policy;
+mod shared;
+#[cfg(test)]
+mod shared_tests;
 mod startup;
 mod terminal;
 mod view;
+
+#[cfg(test)]
+use shared::STILL_RUNNING;
+pub(crate) use shared::Shared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Display {
@@ -168,7 +177,7 @@ pub(crate) fn refuse_owned_name(box_home: &Path, name: &str) -> Result<(), Error
 
 /// Whether the profile file `owner` still declares `name`.
 fn still_owns(owner: &Path, name: &str) -> bool {
-    std::fs::read_to_string(owner).is_ok_and(|text| {
+    read_regular(owner).is_ok_and(|text| {
         Profile::parse(&text, owner, crate::VERSION)
             .map(|profile| profile.declared_name() == Some(name))
             .unwrap_or(true)
@@ -348,6 +357,8 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// What earlier boxes could write, for a run that asks before it uses such a file.
+    pub(crate) shared: Option<&'a Shared>,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -375,6 +386,7 @@ pub(crate) fn compile_run(
 ) -> Result<CompiledRun, Error> {
     refuse_home_workspace(&host.home, workspace)?;
     let mut sources = HostSources::new(host, workspace, env);
+    sources.shared = settings.shared;
     let profile_folder = source
         .profile
         .path
@@ -396,6 +408,7 @@ pub(crate) fn compile_run(
         arch: host.arch,
         packs: packs_at.vendored.as_deref(),
     };
+    sources.cloned = lang::cloned_folder(&inputs);
     let layers = source.profile.layers(source.policy, &packs_at)?;
     if source.by_path {
         strands_box_cli_profile::plugin::refuse_path_profile_programs(
@@ -459,6 +472,34 @@ pub(crate) fn compile_run(
         resolve: &resolved_path,
         root: host.root,
     })?;
+    if let Some(shared) = settings.shared {
+        let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
+        let mut started = resolved.clone();
+        started.agent.command.extend_from_slice(&shared.arguments);
+        let used = used_files(started, workspace, &host.home, &host.search_path, &own);
+        let policies = source.profile.policy_files()?.into_iter();
+        let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))
+            .chain(policies.map(|file| (file, source.policy)))
+            .map(|(file, text)| Used {
+                text,
+                by_path: source.by_path,
+                ..file.into()
+            });
+        let imported = resolved.storage.hooks.iter().zip(&hooks);
+        let cloned = sources.cloned.as_deref();
+        let imported = imported.filter_map(|(row, imported)| {
+            Some(Used {
+                text: Some(imported.text.as_deref()?),
+                ..Used::settings(row.source.clone(), cloned)
+            })
+        });
+        let unread = sources.unread.into_iter();
+        shared.check(
+            read.chain(imported)
+                .chain(used)
+                .chain(unread.map(|file| Used::settings(file, cloned))),
+        )?;
+    }
     Ok(CompiledRun {
         compiled,
         resolved,
@@ -515,12 +556,20 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
+    /// Whether to run without a question about the files that the run uses.
+    no_ask: bool,
+    /// What follows `--` on `box run`, which the agent gets after its own arguments.
+    agent_arguments: Vec<OsString>,
+    /// The operator's answers for this run alone.
+    once: shared::Answers,
 }
 
 /// One compiled run, ready to hand to the engine.
 #[derive(Debug, Clone)]
 pub struct Launch {
     name: String,
+    /// What the agent gets after its own arguments.
+    arguments: Vec<OsString>,
     home: PathBuf,
     /// The box home, when `BOX_HOME` moves it from `~/.strands/box`.
     box_home: Option<PathBuf>,
@@ -643,7 +692,23 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
+            no_ask: false,
+            agent_arguments: Vec::new(),
+            once: shared::Answers::new(),
         }
+    }
+
+    /// Give the agent `arguments`, those after `--`, once the files that they name are checked.
+    pub fn agent_arguments(mut self, arguments: &[OsString]) -> Self {
+        self.agent_arguments = arguments.to_vec();
+        self
+    }
+
+    /// When `no_ask`, run a profile file by its path without a question, and refuse a file that an
+    /// earlier box could write.
+    pub fn no_ask(mut self, no_ask: bool) -> Self {
+        self.no_ask = no_ask;
+        self
     }
 
     /// Show the banner when all standard streams are terminals, as `flag` says, or else as
@@ -1190,6 +1255,7 @@ impl Launcher {
         };
         let prepared = (|| {
             let claim = minted.take().map_or_else(|| claim(&instance), Ok)?;
+            let shared = self.shared(name, &instance)?;
             let run = compile_run(
                 Loaded {
                     profile: &profile,
@@ -1208,6 +1274,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    shared: Some(&shared),
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1309,6 +1376,7 @@ impl Launcher {
             let project = project_notice(name, resolved.project, &tilde(home, &profile.path));
             Ok(Launch {
                 name: instance.name.clone(),
+                arguments: launcher.agent_arguments,
                 home: home.clone(),
                 box_home: (self.host.box_home != default_box_home(&self.host.home))
                     .then(|| self.host.box_home.clone()),
@@ -1384,7 +1452,7 @@ pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Erro
     {
         create_real_directory(directory, home)?;
     }
-    Ok(())
+    npx::write_script_shell(&storage.launcher_caches, home)
 }
 
 /// Bring each link row of a tool's `[[storage.files]]` up to date with its source: make a missing
@@ -1550,8 +1618,7 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
             )?;
             links.extend(
                 update
-                    .skipped
-                    .iter()
+                    .newly_skipped(storage)
                     .map(|(path, why)| (tilde(home, path), format!("not copied: {why}"))),
             );
             copies.push((
@@ -1575,10 +1642,20 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
                 }
                 "already in storage".to_string()
             }
-            State::Absent if file.edit.as_ref().is_some_and(|edit| !edit.set.is_empty()) => {
-                "absent on this host, so it will hold only what it sets".to_string()
+            State::Absent => {
+                let left_out = storage.skipped.iter().any(|(path, _)| *path == file.source);
+                let host = if left_out {
+                    "left out of the copy"
+                } else {
+                    "absent on this host"
+                };
+                match &file.edit {
+                    Some(edit) if !edit.set.is_empty() => {
+                        format!("{host}, so it will hold only what it sets")
+                    }
+                    _ => host.to_string(),
+                }
             }
-            State::Absent => "absent on this host".to_string(),
             State::WillCopy(plan) => {
                 if let Some(kept) = &plan.kept {
                     for (what, paths) in [
@@ -1904,6 +1981,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                shared: None,
             },
         )?;
         let CopyLines {
@@ -2648,20 +2726,14 @@ impl Launch {
         }
     }
 
-    /// Run the engine, which appends `args` to the agent's command.
-    pub fn run(self, args: &[OsString]) -> Result<ExitCode, Error> {
-        self.run_inner(args, None)
+    /// Run the engine.
+    pub fn run(self) -> Result<ExitCode, Error> {
+        self.run_inner(None)
     }
 
     /// Run the engine and finish telemetry with the box's instance lock retained.
-    pub fn run_with_telemetry(
-        self,
-        args: &[OsString],
-        telemetry: Option<Session>,
-    ) -> Result<ExitCode, Error> {
-        self.run_observed(telemetry, |launch, events| {
-            launch.run_inner(args, Some(events))
-        })
+    pub fn run_with_telemetry(self, telemetry: Option<Session>) -> Result<ExitCode, Error> {
+        self.run_observed(telemetry, |launch, events| launch.run_inner(Some(events)))
     }
 
     fn run_observed(
@@ -2691,20 +2763,16 @@ impl Launch {
         result
     }
 
-    fn run_inner(
-        &self,
-        args: &[OsString],
-        events: Option<strands_box::RunEventSender>,
-    ) -> Result<ExitCode, Error> {
+    fn run_inner(&self, events: Option<strands_box::RunEventSender>) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
             terminal::run(self, events, |options| {
-                strands_box::run(self.config.clone(), args.to_vec(), options)
+                strands_box::run(self.config.clone(), self.arguments.clone(), options)
             })
         } else {
             self.report();
             Ok(strands_box::run(
                 self.config.clone(),
-                args.to_vec(),
+                self.arguments.clone(),
                 strands_box::RunOptions {
                     events,
                     ..self.run_options()
@@ -2998,6 +3066,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    shared: None,
                 },
             )
             .unwrap()

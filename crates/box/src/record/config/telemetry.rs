@@ -270,11 +270,21 @@ impl TelemetryEntry {
     }
 
     /// Where this target sends records, as a disclosure names it: its destination, or its kind
-    /// when the kind supplies the address.
+    /// when the kind supplies the address. A user name and password in the URL are left out.
     pub(crate) fn shown_destination(&self) -> String {
         let destination = self.destination.trim();
+        let kind = || format!("the {} endpoint", self.kind.spelling());
         if destination.is_empty() {
-            format!("the {} endpoint", self.kind.spelling())
+            kind()
+        } else if self.kind != TelemetryKind::File && destination.contains('@') {
+            let Ok(mut url) = url::Url::parse(&dialed(destination)) else {
+                return kind();
+            };
+            // Both fail only for a URL with no host. Such a string is not a place Box can send to.
+            if url.set_username("").is_err() || url.set_password(None).is_err() {
+                return kind();
+            }
+            url.to_string()
         } else {
             destination.to_string()
         }
@@ -286,6 +296,35 @@ impl TelemetryEntry {
             .iter()
             .flatten()
             .any(|group| *group == SignalGroup::McpToolCalls)
+    }
+
+    /// The workload's own records this target receives, as a disclosure names them.
+    pub(crate) fn workload_records(&self) -> Vec<&'static str> {
+        let signals = self
+            .include
+            .as_deref()
+            .map_or_else(Signal::default_signals, signals_for);
+        // `include` selects only the spans: the collector sends every target the other two.
+        // `a_narrowed_target_still_receives_the_agents_own_logs_and_metrics` checks both.
+        [
+            (
+                "spans",
+                Payload::Traces,
+                signals.contains(&Signal::AgentTrace),
+            ),
+            ("log records", Payload::Logs, true),
+            ("metrics", Payload::Metrics, true),
+        ]
+        .into_iter()
+        .filter(|(_, payload, selected)| {
+            *selected
+                && self
+                    .accepts
+                    .as_ref()
+                    .is_none_or(|accepts| accepts.contains(payload))
+        })
+        .map(|(name, ..)| name)
+        .collect()
     }
 }
 

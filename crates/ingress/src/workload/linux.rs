@@ -333,7 +333,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn nothing_listening_is_not_ready_and_the_channel_stays_open() {
-        let (held, port) = crate::workload::refusing_port();
+        let (port, held) = crate::refusing_port::refusing_port();
         let answers = vec![Answer::Socket, Answer::Socket, Answer::Socket];
         let workload = Workload::in_namespace(fake_pid_one(answers), port).unwrap();
         assert_eq!(workload.connect().await.err(), Some(ConnectError::NotReady));
@@ -349,7 +349,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_socket_is_not_ready() {
         let channel = fake_pid_one(vec![Answer::Refuse]);
-        let (_held, port) = crate::workload::refusing_port();
+        let (port, _held) = crate::refusing_port::refusing_port();
         let workload = Workload::in_namespace(channel, port).unwrap();
         assert_eq!(workload.connect().await.err(), Some(ConnectError::NotReady));
     }

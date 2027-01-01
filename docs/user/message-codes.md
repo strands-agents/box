@@ -80,6 +80,7 @@ The box prints these warnings when it loads a policy, and then it starts.
 | `P0102` | warning | A `program` literal holds a path separator, so it matches only that spelling of the program. | Compare `context.input.program_path` to match the resolved binary. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 | `P0103` | warning | A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply. | Write the cap as a `forbid`. See [a cap written as a permit](policy.md#a-cap-written-as-a-permit). |
 | `P0104` | warning | A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out. | To cover what the pattern reaches under the home, also compare with the home-relative form the warning names, such as `like "~/project/*"` and `like "~/*/project/*"` for `/Users/*/project/*`, or with `"~"` and `like "~/*"` when the pattern reaches the whole home. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
+| `P0105` | warning | A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and neither a pattern such as `*/git` nor `program_path`, so another spelling of the same program compares differently. | Beside the comparison on `program`, add comparisons of a typed path and of `context.input.program_path`, the resolved file, in the form the warning shows. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 
 <a id="p02"></a>
 
@@ -144,6 +145,7 @@ Each of these stops the box, almost always before the workload starts. `strands-
 | `B0122` | error | The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start. | Read the path and reason the text names. Set `HOME`, or give `box_dir` a directory you own that no other user can write. |
 | `B0123` | error | `[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start. | Read the reason in the text. In a login session outside a delegated subtree, as over SSH, the box asks the user's systemd to move it into one, which needs the user's service manager: log in, or run `loginctl enable-linger`. Started by a service or anything else outside one, it doesn't move: start it under `systemd-run --user --scope`. Otherwise remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0124` | error | `[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start. | Set the box's cap for that resource at or below the launcher's limit, have the controller delegated, or start the box in a scope that lifts that limit, such as `systemd-run --user --scope -p TasksMax=infinity`. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0125` | error | The box's standard input, output, or error is a directory, so the box did not start. | Redirect the stream from or to a file, a pipe, or `/dev/null`. See [redirected input and output](config.md#redirected-input-and-output). |
 
 <a id="b02"></a>
 
@@ -165,11 +167,12 @@ is what you intended.
 | `B0209` | note | A telemetry target receives each MCP tool call's arguments and output in clear text. | Remove `mcp_tool_calls` from the target's `include` unless it must receive them. See [a tool call](telemetry.md#a-tool-call). |
 | `B0210` | note | A process connects to the network directly, with no egress gateway, no network policy decision, and no credential injection. | Set `contain_egress = false` only for a program whose client cannot use a proxy. See [Network](mcp.md#network). |
 | `B0211` | note | Box gives a process with native egress no proxy and no certificate authority, so its client uses its own defaults. | No action when the program trusts its own roots. See [Network](mcp.md#network). |
-| `B0212` | warning | A process's write grant reaches the program it runs, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
+| `B0212` | warning | A process's write grant reaches a program it may run, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
 | `B0213` | note | The policy runs in log-only mode, so each denial is recorded and the action goes ahead. | Use log-only mode only to trial a policy where it is acceptable that the policy protects nothing. See [log-only mode](policy.md#log-only-mode). |
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0218` | note | A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output. | No action when the endpoint may hold them. Otherwise leave payloads out of an `otlp` target's `accepts`, leave `trace` out of `include` on a target that takes only spans, or remove the target. `accepts` also leaves out Box's own records of that payload. See [`include`](telemetry.md#include). |
 
 <a id="b03"></a>
 
@@ -247,6 +250,7 @@ These apply only when native filesystem policy is on. See
 | `B1005` | warning | The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start. | Raise `limits.processes` if the work needs more processes, or find what in the workload kept starting them. |
 | `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
 | `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
+| `B1008` | error | Copying a standard stream that was redirected to a file failed, so part of the input or output is missing. | Correct the error that the text names, such as a full disk, and run again. See [redirected input and output](config.md#redirected-input-and-output). |
 
 <a id="b11"></a>
 
@@ -312,7 +316,7 @@ The alias prints these on the agent's stderr when the box refuses a call.
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
 | `H0401` | error | Applying a sandbox failed before its program started. | Read the stage in the text. See [check sandbox startup](linux-requirements.md#check-sandbox-startup) on Linux, and [check sandbox startup and the workload](macos-requirements.md#check-sandbox-startup-and-the-workload) on macOS. |
-| `H0402` | warning | A sandbox's configuration carries a limit the operator should know. | When a path is both writable and executable, remove the write, because the workload can replace a program it runs. See [what is refused](config.md#what-is-refused). |
+| `H0402` | warning | A sandbox's configuration carries a limit the operator should know. | When a path is both writable and executable, remove the write, because the workload can replace a program it runs. A box reports this as `B0212` instead. See [what is refused](config.md#what-is-refused). |
 
 <a id="h05"></a>
 

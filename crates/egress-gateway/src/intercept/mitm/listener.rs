@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use crate::audit::RequestId;
@@ -14,9 +14,10 @@ use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
+use crate::error::FailureCategory;
 use crate::transport::socket::{Socket, SocketShutdown};
 
-/// The bounded set of client sockets whose connection workers have not finished.
+/// The bounded set of connections whose workers have not finished.
 pub(super) struct Connections {
     max: usize,
     state: Mutex<ConnectionState>,
@@ -25,7 +26,23 @@ pub(super) struct Connections {
 
 struct ConnectionState {
     stopped: bool,
-    sockets: Vec<Arc<SocketShutdown>>,
+    sockets: Vec<Arc<ConnectionSockets>>,
+}
+
+/// The sockets shutdown interrupts on one connection: the client, and the upstream once it replies.
+struct ConnectionSockets {
+    client: SocketShutdown,
+    upstream: OnceLock<SocketShutdown>,
+}
+
+impl ConnectionSockets {
+    fn shutdown(&self) {
+        // Client first: the workload must not get the end of a body the upstream close cut short.
+        self.client.shutdown();
+        if let Some(upstream) = self.upstream.get() {
+            upstream.shutdown();
+        }
+    }
 }
 
 impl Connections {
@@ -50,8 +67,8 @@ impl Connections {
             return false;
         }
         state.stopped = true;
-        for socket in &state.sockets {
-            socket.shutdown();
+        for sockets in &state.sockets {
+            sockets.shutdown();
         }
         self.freed.notify_all();
         true
@@ -65,11 +82,14 @@ impl Connections {
         if state.stopped {
             return None;
         }
-        let socket = Arc::new(socket);
-        state.sockets.push(socket.clone());
+        let sockets = Arc::new(ConnectionSockets {
+            client: socket,
+            upstream: OnceLock::new(),
+        });
+        state.sockets.push(sockets.clone());
         Some(Permit {
             connections: self.clone(),
-            socket,
+            sockets,
         })
     }
 }
@@ -77,7 +97,31 @@ impl Connections {
 /// A registered connection whose slot remains held through terminal outcome recording.
 struct Permit {
     connections: Arc<Connections>,
-    socket: Arc<SocketShutdown>,
+    sockets: Arc<ConnectionSockets>,
+}
+
+/// Lets gateway shutdown interrupt one connection's upstream socket once its response head arrives.
+pub(crate) struct UpstreamCut {
+    connections: Arc<Connections>,
+    sockets: Arc<ConnectionSockets>,
+}
+
+impl UpstreamCut {
+    /// Have shutdown interrupt `upstream`, at once if shutdown has begun.
+    pub(crate) fn arm(self, upstream: SocketShutdown) {
+        // `shutdown` holds this lock, so it either finds the upstream or this finds `stopped`.
+        let state = self
+            .connections
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            upstream.shutdown();
+        } else {
+            // One cut per connection, so the cell is empty.
+            let _ = self.sockets.upstream.set(upstream);
+        }
+    }
 }
 
 impl Drop for Permit {
@@ -89,7 +133,7 @@ impl Drop for Permit {
             .unwrap_or_else(|e| e.into_inner());
         state
             .sockets
-            .retain(|socket| !Arc::ptr_eq(socket, &self.socket));
+            .retain(|sockets| !Arc::ptr_eq(sockets, &self.sockets));
         self.connections.freed.notify_one();
     }
 }
@@ -122,7 +166,7 @@ impl Drop for WorkerThreads {
     }
 }
 
-/// Accept bounded connections, then interrupt clients and join their workers on shutdown.
+/// Accept bounded connections, then interrupt their sockets and join their workers on shutdown.
 pub(super) fn accept_loop<S: Socket + Send + 'static>(
     incoming: impl Iterator<Item = io::Result<S>>,
     state: Arc<SharedState>,
@@ -149,9 +193,13 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
             break;
         };
         let state = state.clone();
+        let cut = UpstreamCut {
+            connections: permit.connections.clone(),
+            sockets: permit.sockets.clone(),
+        };
         if let Ok(thread) = std::thread::Builder::new().spawn(move || {
             let _permit = permit;
-            let _ = crate::proxy::server::serve_connection(stream, &state, connect_only);
+            let _ = crate::proxy::server::serve_connection(stream, &state, connect_only, cut);
         }) {
             workers.threads.push(thread);
         }
@@ -162,15 +210,16 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
 pub(crate) enum OpenUpstreamError {
     /// The effect interceptor explicitly denied the socket open.
     Denied(io::Error),
-    /// The interceptor, socket open, peer lookup, or outcome sink failed.
-    Failed,
+    /// The interceptor, name lookup, socket open, peer lookup, or outcome sink failed, for the
+    /// category the workload is told.
+    Failed(FailureCategory),
 }
 
 impl OpenUpstreamError {
     pub(crate) fn response(&self) -> WorkloadResponse {
         match self {
             Self::Denied(error) => l7::interceptor_error(error, None),
-            Self::Failed => WorkloadResponse::bare(502),
+            Self::Failed(category) => WorkloadResponse::failure(502, category.word().as_bytes()),
         }
     }
 }
@@ -210,7 +259,7 @@ pub(crate) fn open_governed_upstream(
             let refusal = if error.kind() == io::ErrorKind::PermissionDenied {
                 OpenUpstreamError::Denied(error)
             } else {
-                OpenUpstreamError::Failed
+                OpenUpstreamError::Failed(FailureCategory::CouldNotComplete)
             };
             return Err(refusal);
         }
@@ -281,8 +330,8 @@ pub(crate) fn open_governed_upstream(
                 // resolver's message, not its kind.
                 host_permit
                     .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
-                    .map_err(|_| OpenUpstreamError::Failed)?;
-                return Err(OpenUpstreamError::Failed);
+                    .map_err(|_| OpenUpstreamError::Failed(FailureCategory::CouldNotComplete))?;
+                return Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve));
             }
         };
 
@@ -302,6 +351,11 @@ fn open_upstream(
     pinned: &PinnedDestination,
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    // When every address fails, the workload is told how the first one failed: the resolver's
+    // preferred address, and not one sorted last because this machine cannot route to it (RFC 6724),
+    // whose instant `unreachable` would read as the box's own network being blocked. Each address's
+    // outcome is still recorded and on stderr.
+    let mut first_failure = None;
     for address in pinned.pinned_addrs() {
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
@@ -359,7 +413,7 @@ fn open_upstream(
                     &error.to_string(),
                     correlation.clone(),
                 );
-                return Err(OpenUpstreamError::Failed);
+                return Err(OpenUpstreamError::Failed(FailureCategory::CouldNotComplete));
             }
         };
         emit_connect_decision(
@@ -373,9 +427,17 @@ fn open_upstream(
         let upstream = match TcpStream::connect(address) {
             Ok(upstream) => upstream,
             Err(error) => {
+                // The workload gets only the category, so each address's error goes to stderr.
+                diagnostics::diag!(
+                    B0501,
+                    "egress request to {}:{} failed to connect to {address}: {error}",
+                    connect.host,
+                    connect.port
+                );
                 permit
                     .record_outcome(EffectOutcome::ConnectFailed(error.kind()))
-                    .map_err(|_| OpenUpstreamError::Failed)?;
+                    .map_err(|error| failed_to_record(connect, &error))?;
+                first_failure.get_or_insert(FailureCategory::of_kind(error.kind()));
                 continue;
             }
         };
@@ -384,14 +446,28 @@ fn open_upstream(
 
         let peer = upstream
             .peer_addr()
-            .map_err(|_| OpenUpstreamError::Failed)?;
+            .map_err(|error| failed_to_record(connect, &error))?;
         permit
             .record_outcome(EffectOutcome::Connected(peer))
-            .map_err(|_| OpenUpstreamError::Failed)?;
+            .map_err(|error| failed_to_record(connect, &error))?;
         return Ok(upstream);
     }
 
-    Err(OpenUpstreamError::Failed)
+    Err(OpenUpstreamError::Failed(
+        first_failure.unwrap_or(FailureCategory::CouldNotComplete),
+    ))
+}
+
+/// A connect the gateway could not record, with the cause on stderr, since the workload is told
+/// only `could-not-complete`.
+fn failed_to_record(connect: &ConnectRequest, error: &dyn std::fmt::Display) -> OpenUpstreamError {
+    diagnostics::diag!(
+        B0501,
+        "egress request to {}:{} could not record its connect: {error}",
+        connect.host,
+        connect.port
+    );
+    OpenUpstreamError::Failed(FailureCategory::CouldNotComplete)
 }
 
 /// Emit the connection decision for `connect`: no method, and the all-paths `/`.
@@ -1139,9 +1215,127 @@ mod tests {
             invited(&shared),
         );
         assert!(
-            matches!(result, Err(OpenUpstreamError::Failed)),
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve))
+            ),
             "a backend that resolves to nothing fails closed"
         );
+    }
+
+    /// A backend whose address refuses the dial is named as refusing, so the workload is told how
+    /// the dial failed and not only that it did.
+    #[test]
+    fn a_backend_that_refuses_the_dial_is_named_as_refusing() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dial = BackendDial {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+            path_prefix: String::new(),
+        };
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &RequestId::new("t"),
+            invited(&shared),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::Refused))
+            ),
+            "the refused dial is named"
+        );
+    }
+
+    /// When every address fails, the first address's failure is named. A dual-stack host on a
+    /// machine with no IPv6 route lists its IPv6 addresses last, and each fails at once as
+    /// unreachable; naming that would tell the agent its network is blocked when the host refused.
+    #[test]
+    fn a_host_whose_addresses_all_fail_is_named_by_its_first_address() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let refusing = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // A broadcast address fails at once without a reply, as an unroutable one does: Linux
+        // names it unreachable, and another platform may name it differently, but never refused.
+        let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
+        let shared = state(AddressPolicy::permit_all());
+        let named = |ips: Vec<IpAddr>| match open_upstream(
+            &shared,
+            &connect_to("dual.test", port),
+            &PinnedDestination::from_ips(port, ips),
+            &RequestId::new("test"),
+        ) {
+            Err(OpenUpstreamError::Failed(category)) => category,
+            Ok(_) => panic!("no address connects"),
+            Err(OpenUpstreamError::Denied(error)) => panic!("denied: {error}"),
+        };
+        assert_eq!(
+            named(vec![refusing, unroutable]),
+            FailureCategory::Refused,
+            "the refusal of the preferred address is named, not the unroutable one after it"
+        );
+        assert_ne!(
+            named(vec![unroutable, refusing]),
+            FailureCategory::Refused,
+            "the order decides, not a ranking of failures"
+        );
+    }
+
+    /// A host whose every address is unroutable is never named as refusing (on Linux it is
+    /// `unreachable`), and a pinned list with no
+    /// address, which the resolver never returns, still fails closed as `could-not-complete`.
+    #[test]
+    fn an_unroutable_host_and_an_empty_address_list_fail_closed() {
+        let shared = state(AddressPolicy::permit_all());
+        let named = |ips: Vec<IpAddr>| match open_upstream(
+            &shared,
+            &connect_to("nowhere.test", 9),
+            &PinnedDestination::from_ips(9, ips),
+            &RequestId::new("test"),
+        ) {
+            Err(OpenUpstreamError::Failed(category)) => category,
+            Ok(_) => panic!("connected"),
+            Err(OpenUpstreamError::Denied(error)) => panic!("denied: {error}"),
+        };
+        let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
+        let all_unroutable = named(vec![unroutable, unroutable]);
+        // Linux rejects a TCP connect to a broadcast route with ENETUNREACH; BSD-derived stacks
+        // may answer EACCES instead, which is `could-not-complete`.
+        #[cfg(target_os = "linux")]
+        assert_eq!(all_unroutable, FailureCategory::Unreachable);
+        assert_ne!(all_unroutable, FailureCategory::Refused);
+        assert_eq!(named(Vec::new()), FailureCategory::CouldNotComplete);
+    }
+
+    /// Every failure before the upstream connects is marked as the gateway's own and its body is
+    /// the category's word alone, so a client never reads it as the origin's reply or a success.
+    #[test]
+    fn a_failure_before_the_upstream_connects_is_marked_and_names_only_its_category() {
+        for &category in FailureCategory::ALL {
+            let response = OpenUpstreamError::Failed(category).response();
+            assert_eq!(response.status, 502);
+            assert_eq!(
+                response.headers.get(crate::PROXY_ORIGIN_HEADER),
+                Some(crate::PROXY_FAILURE_VALUE),
+                "{category:?}"
+            );
+            let body = crate::transport::socket::block_on(super::super::http1::collect(
+                response.body,
+                1024,
+            ))
+            .unwrap()
+            .unwrap();
+            assert_eq!(body, category.word().as_bytes());
+        }
     }
 
     /// An authority that permits everything and keeps each outcome recorded on a host decision.
@@ -1187,8 +1381,11 @@ mod tests {
         );
 
         assert!(
-            matches!(result, Err(OpenUpstreamError::Failed)),
-            "the workload still gets the failure's 502"
+            matches!(
+                result,
+                Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve))
+            ),
+            "the workload still gets the failure's 502, naming the failed lookup"
         );
         assert!(
             matches!(

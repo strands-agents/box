@@ -679,13 +679,9 @@ mod tests {
     /// A transport failure names each cause beneath it, so a timeout reads apart from a reset.
     #[tokio::test]
     async fn a_transport_failure_names_its_cause() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
-        drop(listener);
+        let (port, _held) = crate::refusing_port::refusing_port();
         let failure = reqwest::Client::new()
-            .post(format!("http://{address}/v1/traces"))
+            .post(format!("http://127.0.0.1:{port}/v1/traces"))
             .send()
             .await
             .expect_err("nothing listens");

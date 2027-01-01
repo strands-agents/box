@@ -207,13 +207,19 @@ the alternative of running a native interpreter with a readable script argument.
 
 ### The runtime minimum
 
-Box adds the system paths a process needs to start. It uses an agent set and a toolchain set. The
-agent set contains the null device, time zone data, and system libraries. The toolchain set adds
-what a compiler or version control tool reads, such as locale data, linker caches, and the
-certificate authority bundle. The agent gets only the agent set, and a tool or a local MCP server
-gets both. See [the runtime minimum is two
-sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). A path the
-surrounding OS does not have is left out. Each platform's paths are listed in
+Box adds the system paths a process needs to start. It uses an agent set and a toolchain set, and on
+Linux a third set that holds resolver files. The agent set contains the null device, time zone data,
+and system libraries. The toolchain set adds what a compiler or version control tool reads, such as
+locale data, linker caches, and the certificate authority bundle. The agent gets only the agent set,
+and a tool or a local MCP server gets the agent and toolchain sets. See [the runtime minimum is
+three sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). On
+Linux, a tool or a local MCP server with `contain_egress = false` also gets the third set:
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, the files the C library reads to resolve
+a host name. That process connects from the surrounding OS's network namespace, so the C library
+finds the same name servers and host names as a process outside the box. A process that uses the
+gateway gets none of the three, because the gateway resolves names for it. On macOS, the same
+process asks the system resolver through the `mDNSResponder` socket. A path the surrounding OS does
+not have is left out. Each platform's paths are listed in
 [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) and
 [`os-paths.linux.json`](../../crates/containment/src/containment-data/os-paths.linux.json).
 
@@ -225,7 +231,10 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
 - Box refuses a grant that encloses a credential store such as `~/.aws`, `~/.ssh`, a keychain, or a
   browser profile, and the box does not start. An operator can grant read or write access by naming
   the store itself or a path inside it. Box reports that grant at startup. See [one forbidden-path
-  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule).
+  list](decisions.md#one-forbidden-path-list-and-each-row-states-its-rule). The stores are the
+  fixed list named below. Box does not know every sensitive file that a program keeps, so a grant
+  on a folder that holds one is accepted, and the operator is responsible for it
+  ([the fixed list](../user/config.md#box-refuses-a-fixed-list-of-credential-stores)).
 - Box refuses grants over the whole filesystem, every home, or system trees such as `/System` and
   `/etc`. It also refuses grants that reach the password database, `sudo` configuration, or machine
   keychains.
@@ -545,6 +554,24 @@ dependencies, even when a later library is not writable. Existing content-read g
 trusted system-library allowances must cover reads on that branch. Write, Exec, metadata, and
 directory-listing permissions do not substitute for content Read on macOS.
 
+The workload's write reach is every process table's `write` and `write_file` entries, not one
+table's own. The agent, its tools, and its local MCP servers are one workload, and any of them can
+have changed a library or a link on the way to one before another starts, in this run or an
+earlier one. `strands-box` states each other table's write grants to containment, which grant the
+receiving process nothing and restrict a branch they reach. For the agent, startup fails. For a
+tool or a server, the box starts and the tool or server is refused when it starts. The refusal
+lists the other tables' write grants that hold a named file, each beside its table, or all of them
+when none does, as when a link or a second name leads there. A multiply linked file is restricted by another
+table's write directory only on the same filesystem, since a hard link cannot cross one. A tool's or a server's grants therefore give the agent's
+sandbox no access, and can only add this restriction to it.
+
+A directory that another table keeps from itself with `deny_write`, or with `deny` on a real
+directory, is stated beside that table's write grant and is not counted as written, so a program
+the operator placed there keeps its automatic reads. Two limits remain. A `deny` or `deny_write`
+entry on a single file is not subtracted, so a library no process can change can still need a
+Read entry. The Strands Shell and Monty write where policy permits, which no table's list states. The Linux execution check below also judges a
+process's own write grants only.
+
 Linux also checks execution authority for each writable dependency, including the program's native
 loader. It refuses automatic executable access unless an explicit Exec grant covers the dependency
 or the workload has broad execution permission. This check applies inside system-library directories
@@ -560,6 +587,24 @@ its permissions. These exceptions affect execution admission only; the conservat
 checks above remain unchanged. Read access cannot authorize execution of writable bytes. An
 immutable dependency of a writable program retains its existing read checks without an additional
 Exec requirement.
+
+Discovery grants a dependency only as a shared library. Linux requires a 64-bit little-endian ELF
+header of type `ET_DYN` whose `DT_FLAGS_1` does not carry `DF_1_PIE`, since a position-independent
+executable has that type too and the loader refuses to load one, and macOS requires a 64-bit Mach-O header of type `MH_DYLIB`, in a universal
+file or alone. Box refuses startup for any other file that a library list, a search path, or a Linux
+program's interpreter entry resolves to, including a file that a Read grant reaches. The search
+follows the platform loader in what it passes over: a Linux search skips an ELF of another word
+size, and a macOS run-path search skips a file that is not a dynamic library. To do so, the search
+reads the header of each candidate before the floor and denial checks run; it learns only whether
+the candidate is such a file, which decides the candidate it names. The executable itself is
+exempt, so a script or a static binary still starts. The refusal reads the header of the file it
+has opened for the grant, after the read checks above pass. It does not validate the remaining
+contents, and it accepts a library for another processor architecture.
+
+A dependency reached through a symbolic link is judged as the file the link resolves to, so a
+library directory filled with links into per-package directories keeps its automatic reads. Who can
+change such a link is covered by the write reach above. On a restricted branch, the missing-read
+report above takes precedence over the shared-library refusal.
 
 A read-only dependency mount does not freeze the file's contents through another writable mount. The
 retained descriptor fixes the file identity, while the execution check prevents implicit admission
@@ -710,9 +755,16 @@ This protection covers the program in element 0 of
 their own access checks. The file handle does not freeze bytes against changes by other processes
 in the surrounding OS.
 
-The interactive agent retains its standard input, output, and error
-descriptors. Explicitly supplying a file or directory through those descriptors can carry access
-outside the sandbox view.
+The agent holds no descriptor of a file that its launcher redirected a standard stream to. A
+descriptor brings the mount and the access it was opened with, which no grant of the agent's
+describes. So when a standard stream is a regular file, the box's trusted process keeps the file,
+gives the agent a pipe, and copies between the two
+(`the_agent_holds_pipes_that_change_nothing_about_the_files`). The copy moves the bytes unchanged,
+by whole lines where it can, and makes no policy decision. Box refuses to start when a standard
+stream is a directory, because a directory's descriptor reaches the paths below and above it. The
+agent keeps the launcher's own descriptor for a terminal, a pipe, a socket, or a device such as
+`/dev/null`, so supplying one of those still carries that object into the sandbox. See [redirected
+input and output](../user/config.md#redirected-input-and-output) for what a program notices.
 
 After Box authorizes a tool launch, the tool makes its own system calls, which its sandbox
 restricts. Opening a file produces no `fs:*` decision, and its children raise no decisions of
@@ -736,10 +788,11 @@ under the home. On macOS, it has the following access:
   runtime needs these to list network interfaces. Neither is outbound network access. The account
   lookup the same runtime needs is granted to the agent too. See [startup runtime
   services](decisions.md#a-leaf-reaches-the-host-startup-runtime-services).
-- It can read the macOS version and memory size, which Chromium reads at startup. [How the profile
-  for a tool or local MCP server differs](macos-enforcement.md#how-a-leaf-boxs-profile-differs)
-  states what that reaches. Chromium's Mach names come from the tool's
-  [`mach` table](#mach-services-on-macos), not from this grant.
+- It can read the macOS version, which Chromium reads at startup. The memory size Chromium also
+  reads is granted to the agent too. [How the profile for a tool or local MCP server
+  differs](macos-enforcement.md#how-a-leaf-boxs-profile-differs) states what that reaches.
+  Chromium's Mach names come from the tool's [`mach` table](#mach-services-on-macos), not from
+  this grant.
 
 That's also why a `[tool.<name>.filesystem]` table holds six lists: `read`, `write`, `read_file`,
 `write_file`, `list`, and `deny`. Box refuses `exec` and `metadata` there, because the tool's
@@ -806,7 +859,7 @@ tool's sandbox. Give a tool its own table when it should reach less than the age
 | Program execution | Its `command` and each `exec` entry | Any helper, on macOS | Any helper, on macOS |
 | Run or load writable files as code | Only where `exec` and `write` overlap; Box warns | Its own writable grants, on macOS | Its own writable grants, on macOS |
 | Existence and metadata under the home | Only where a list names the path | Across the home on macOS, minus the box directory and credential stores | Same as a tool |
-| System paths | The agent set | Both sets | Both sets |
+| System paths | The agent set | The agent and toolchain sets, and on Linux the resolver files with `contain_egress = false` | Same as a tool |
 | Route back to Box | Aliases and the broker socket | None | None |
 | Network | Through the egress gateway | The gateway, unless `contain_egress = false` | The gateway, unless `contain_egress = false` |
 | In the startup report | Yes | Yes | No |

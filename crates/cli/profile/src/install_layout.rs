@@ -1170,10 +1170,29 @@ mod tests {
         path
     }
 
-    #[test]
-    fn npm_entries_read_the_containing_installation_tree() {
+    /// A fresh folder with no link in its path, and what removes it.
+    fn root() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        (temp, root)
+    }
+
+    /// Write the receipt of the Homebrew `keg`, which names its `dependencies`.
+    fn receipt(root: &Path, keg: &str, dependencies: &[&str]) {
+        let dependencies: Vec<_> = dependencies
+            .iter()
+            .map(|name| serde_json::json!({"full_name": name}))
+            .collect();
+        file(
+            root,
+            &format!("{keg}/INSTALL_RECEIPT.json"),
+            &serde_json::json!({"runtime_dependencies": dependencies}).to_string(),
+        );
+    }
+
+    #[test]
+    fn npm_entries_read_the_containing_installation_tree() {
+        let (_temp, root) = root();
         for entry in [
             "server/bin/start.js",
             "@acme/server/dist/cli/start.js",
@@ -1191,8 +1210,7 @@ mod tests {
 
     #[test]
     fn an_npm_installation_tree_passes_the_grant_check() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let script = file(&root, "lib/node_modules/server/bin/start.js", "");
         let error = resolve(&script, Layout::ALL, "macos", &|path| {
             if path == root.join("lib/node_modules") {
@@ -1207,8 +1225,7 @@ mod tests {
 
     #[test]
     fn a_python_alias_keeps_its_environment_and_actual_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let python = file(&root, "runtime/bin/python3.12", "");
         file(&root, "runtime/lib/python3.12/os.py", "");
         file(&root, "venv/pyvenv.cfg", "home = /unused");
@@ -1243,19 +1260,14 @@ mod tests {
 
     #[test]
     fn homebrew_reads_current_dependency_kegs_and_specific_configuration() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
         file(
             &root,
             "Cellar/node/24/INSTALL_RECEIPT.json",
             r#"{"runtime_dependencies":[{"full_name":"openssl@4","version":"old"}]}"#,
         );
-        file(
-            &root,
-            "Cellar/openssl@4/4.1/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[]}"#,
-        );
+        receipt(&root, "Cellar/openssl@4/4.1", &[]);
         file(&root, "etc/openssl@4/openssl.cnf", "");
         fs::create_dir(root.join("opt")).unwrap();
         symlink("../Cellar/openssl@4/4.1", root.join("opt/openssl@4")).unwrap();
@@ -1295,8 +1307,7 @@ mod tests {
 
     #[test]
     fn a_uv_program_reads_its_tool_and_its_runtime() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let tool = file(&root, "uv/tools/server/bin/server", "");
         let python = file(&root, "uv/python/cpython-3.12/bin/python3.12", "");
         let found = resolve(&tool, Layout::ALL, "linux", &|_| Ok(())).unwrap();
@@ -1307,19 +1318,14 @@ mod tests {
 
     #[test]
     fn homebrew_lists_bin_and_opt_only_on_macos() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         file(&root, "bin/unrelated", "not an installation grant");
         file(&root, "Cellar/unrelated/1/secret", "");
         fs::create_dir(root.join("opt")).unwrap();
         for (formula, program) in [("uv", "uvx"), ("python@3.12", "python3.12")] {
             let keg = root.join("Cellar").join(formula).join("1");
             let executable = file(&keg, &format!("bin/{program}"), "");
-            file(
-                &keg,
-                "INSTALL_RECEIPT.json",
-                r#"{"runtime_dependencies":[]}"#,
-            );
+            receipt(&keg, ".", &[]);
             let spelling = root.join("bin").join(program);
             symlink(&executable, &spelling).unwrap();
             let macos = resolve(&spelling, Layout::ALL, "macos", &|_| Ok(())).unwrap();
@@ -1337,14 +1343,9 @@ mod tests {
 
     #[test]
     fn homebrew_listings_check_their_paths_and_link_targets() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let program = file(&root, "Cellar/uv/1/bin/uvx", "");
-        file(
-            &root,
-            "Cellar/uv/1/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[]}"#,
-        );
+        receipt(&root, "Cellar/uv/1", &[]);
         for name in ["bin", "opt"] {
             let target = root.join(format!("protected-{name}"));
             fs::create_dir(&target).unwrap();
@@ -1365,8 +1366,7 @@ mod tests {
 
     #[test]
     fn a_spelling_with_traversal_is_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         file(&root, "venv/pyvenv.cfg", "");
         file(&root, "venv/bin/server", "");
         fs::create_dir(root.join("sub")).unwrap();
@@ -1382,20 +1382,11 @@ mod tests {
 
     #[test]
     fn a_dependency_link_cannot_leave_its_formula() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
-        file(
-            &root,
-            "Cellar/node/24/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[{"full_name":"lib"}]}"#,
-        );
+        receipt(&root, "Cellar/node/24", &["lib"]);
         fs::create_dir_all(root.join("Cellar/lib")).unwrap();
-        file(
-            &root,
-            "outside/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[]}"#,
-        );
+        receipt(&root, "outside", &[]);
         fs::create_dir(root.join("opt")).unwrap();
         symlink("../outside", root.join("opt/lib")).unwrap();
         assert!(
@@ -1407,8 +1398,7 @@ mod tests {
 
     #[test]
     fn metadata_is_checked_before_it_is_read() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
         file(&root, "Cellar/node/24/INSTALL_RECEIPT.json", "not json");
         let check = |path: &Path| {
@@ -1429,15 +1419,10 @@ mod tests {
 
     #[test]
     fn dependency_names_cannot_construct_parent_or_absolute_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
         for name in ["../secret", "/secret", "tap/../secret", "bad${{name}}"] {
-            file(
-                &root,
-                "Cellar/node/24/INSTALL_RECEIPT.json",
-                &serde_json::json!({"runtime_dependencies": [{"full_name": name}]}).to_string(),
-            );
+            receipt(&root, "Cellar/node/24", &[name]);
             let error = resolve(&node, Layout::ALL, "macos", &|_| Ok(())).unwrap_err();
             assert!(
                 error.contains("invalid installation dependency name"),
@@ -1448,19 +1433,10 @@ mod tests {
 
     #[test]
     fn cyclic_dependency_metadata_terminates_without_broad_reads() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
-        file(
-            &root,
-            "Cellar/node/24/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[{"full_name":"lib"}]}"#,
-        );
-        file(
-            &root,
-            "Cellar/lib/1/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[{"full_name":"node"}]}"#,
-        );
+        receipt(&root, "Cellar/node/24", &["lib"]);
+        receipt(&root, "Cellar/lib/1", &["node"]);
         fs::create_dir(root.join("opt")).unwrap();
         symlink("../Cellar/node/24", root.join("opt/node")).unwrap();
         symlink("../Cellar/lib/1", root.join("opt/lib")).unwrap();
@@ -1480,8 +1456,7 @@ mod tests {
 
     #[test]
     fn an_environment_under_a_directory_alias_keeps_its_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let python = file(&root, "runtime/bin/python3.12", "");
         file(&root, "environment/pyvenv.cfg", "home = /unused");
         fs::create_dir_all(root.join("environment/bin")).unwrap();
@@ -1499,8 +1474,7 @@ mod tests {
 
     #[test]
     fn a_wildcard_in_a_host_path_is_literal() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "node*/bin/node", "");
         file(&root, "node*/share/node-docs/index", "");
         file(&root, "node-private/share/node-extra/secret", "");
@@ -1533,8 +1507,7 @@ mod tests {
 
     #[test]
     fn a_listing_checks_a_link_target_before_it_lists() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         fs::create_dir(root.join("protected")).unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(root.join("protected"), fs::Permissions::from_mode(0o000)).unwrap();
@@ -1556,8 +1529,7 @@ mod tests {
 
     #[test]
     fn oversized_metadata_and_dependency_lists_are_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
         let receipt = file(
             &root,
@@ -1573,21 +1545,13 @@ mod tests {
 
     #[test]
     fn an_excessive_dependency_closure_is_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         fs::create_dir(root.join("opt")).unwrap();
         let program = file(&root, "Cellar/pkg0/1/bin/server", "");
         for index in 0..=MAX_ITEMS {
-            let deps = if index == MAX_ITEMS {
-                vec![]
-            } else {
-                vec![serde_json::json!({"full_name":format!("pkg{}", index+1)})]
-            };
-            file(
-                &root,
-                &format!("Cellar/pkg{index}/1/INSTALL_RECEIPT.json"),
-                &serde_json::json!({"runtime_dependencies":deps}).to_string(),
-            );
+            // The last keg names itself, so every dependency has a receipt.
+            let next = format!("pkg{}", MAX_ITEMS.min(index + 1));
+            receipt(&root, &format!("Cellar/pkg{index}/1"), &[&next]);
             symlink(
                 format!("../Cellar/pkg{index}/1"),
                 root.join(format!("opt/pkg{index}")),
@@ -1600,8 +1564,7 @@ mod tests {
 
     #[test]
     fn an_excessive_listing_is_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "bin/node", "");
         for index in 0..=MAX_ITEMS {
             fs::create_dir_all(root.join(format!("share/node-{index}"))).unwrap();
@@ -1612,19 +1575,10 @@ mod tests {
 
     #[test]
     fn a_linked_dependency_domain_is_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
-        file(
-            &root,
-            "Cellar/node/24/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[{"full_name":"lib"}]}"#,
-        );
-        file(
-            &root,
-            "other/1/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[]}"#,
-        );
+        receipt(&root, "Cellar/node/24", &["lib"]);
+        receipt(&root, "other/1", &[]);
         fs::create_dir(root.join("opt")).unwrap();
         symlink("../other", root.join("Cellar/lib")).unwrap();
         symlink("../Cellar/lib/1", root.join("opt/lib")).unwrap();
@@ -1634,14 +1588,9 @@ mod tests {
 
     #[test]
     fn only_the_named_layouts_apply() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "Cellar/node/24/bin/node", "");
-        file(
-            &root,
-            "Cellar/node/24/INSTALL_RECEIPT.json",
-            r#"{"runtime_dependencies":[]}"#,
-        );
+        receipt(&root, "Cellar/node/24", &[]);
         let found = resolve(&node, &[Layout::Node], "macos", &|_| Ok(())).unwrap();
         assert_eq!(
             found.read,
@@ -1672,8 +1621,7 @@ mod tests {
     #[test]
     fn box_core_decides_which_install_paths_a_tool_cannot_read() {
         use strands_box::{ForbiddenClass, GrantRefusal};
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let path = root.join("install");
         fs::create_dir(&path).unwrap();
         let refusals = crate::storage_files::Refusals::default();
@@ -1720,8 +1668,7 @@ mod tests {
 
     #[test]
     fn an_nvm_runtime_does_not_pick_up_a_neighboring_homebrew_installation() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let node = file(&root, "nvm/v24/bin/node", "");
         file(&root, "brew/Cellar/node/24/bin/node", "");
         let found = resolve(&node, &[Layout::Node, Layout::Homebrew], "macos", &|_| {
@@ -1751,9 +1698,8 @@ mod tests {
 
     /// An npm prefix under a fresh root, and the root that owns it.
     fn prefix() -> (tempfile::TempDir, PathBuf) {
-        let temp = tempfile::tempdir().unwrap();
-        let prefix = temp.path().canonicalize().unwrap().join("npm-global");
-        (temp, prefix)
+        let (temp, root) = root();
+        (temp, root.join("npm-global"))
     }
 
     fn resolve_codex(prefix: &Path, platform: &Platform<'_>) -> Result<Option<Resolved>, String> {
@@ -2109,8 +2055,7 @@ mod tests {
 
     #[test]
     fn launchers_of_other_package_managers_are_named() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let (_temp, root) = root();
         let shim = file(
             &root,
             "Library/pnpm/codex",

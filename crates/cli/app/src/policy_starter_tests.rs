@@ -490,21 +490,28 @@ fn the_shipped_menu_offers_open_by_default_then_project() {
             }
         }
     }
-    let link_local = open
-        .split("@id(\"open_link_local\")\n")
-        .nth(1)
-        .and_then(|rest| rest.split("};").next())
-        .expect("the link-local forbid");
-    assert!(
-        link_local.starts_with("forbid (principal, action == Box::Action::\"net:connect\"")
-            && link_local.contains(r#"context.input.ip4 like "169.254.*""#)
-            && ["fe8*", "fe9*", "fea*", "feb*"]
-                .iter()
-                .all(|prefix| link_local.contains(&format!("context.input.ip6 like \"{prefix}\""))),
-        "{link_local}"
-    );
+    for (starter, id) in
+        menu.starters
+            .iter()
+            .zip(["open_link_local", "scoped_link_local", "locked_link_local"])
+    {
+        let rules = starter.rules().expect("rules");
+        let link_local = rules
+            .split(&format!("@id(\"{id}\")\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .unwrap_or_else(|| panic!("{id} in {rules}"));
+        assert!(
+            link_local.starts_with("forbid (principal, action == Box::Action::\"net:connect\"")
+                && link_local.contains(r#"context.input.ip4 like "169.254.*""#)
+                && ["fe8*", "fe9*", "fea*", "feb*"]
+                    .iter()
+                    .all(|prefix| link_local
+                        .contains(&format!("context.input.ip6 like \"{prefix}\""))),
+            "{link_local}"
+        );
+    }
     let project = menu.starters[1].rules().expect("project rules");
-    assert!(!project.contains("169.254"), "{project}");
     assert!(
         !project.contains("\npermit (principal, action == Box::Action::\"net:connect\"")
             && !project.contains("\npermit (principal, action == Box::Action::\"http:request\""),

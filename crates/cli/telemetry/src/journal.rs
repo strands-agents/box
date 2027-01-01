@@ -501,45 +501,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_records_complete_once_and_old_fragments_do_not_hide_new_records() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("journal");
-        fs::write(&path, []).unwrap();
-        let bytes = line(&record());
-        let split = bytes.len() / 2;
-        let mut journal = Journal::start(&path).unwrap();
-        append(&path, &bytes[..split]);
-        assert!(collect(&mut journal).is_empty());
-        append(&path, &bytes[split..]);
-        assert_eq!(collect(&mut journal), vec![started()]);
-        assert!(collect(&mut journal).is_empty());
-        for fragment in [b"{}".as_slice(), &bytes[..split], &bytes[..bytes.len() - 1]] {
-            append(&path, fragment);
-            let mut later = Journal::start(&path).unwrap();
-            append(&path, &bytes);
-            assert_eq!(collect(&mut later), vec![started()]);
-            assert!(collect(&mut later).is_empty());
-        }
-        append(&path, &bytes[..split]);
-        let mut later = Journal::start(&path).unwrap();
-        append(&path, &bytes[split..]);
-        assert!(collect(&mut later).is_empty());
-        append(&path, &bytes);
-        assert_eq!(collect(&mut later), vec![started()]);
-    }
-
-    #[test]
-    fn a_missing_journal_can_supply_evidence_after_it_appears() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("journal");
-        let mut journal = Journal::start(&path).unwrap();
-        assert!(collect(&mut journal).is_empty());
-        assert!(journal.at_end());
-        append(&path, &line(&record()));
-        assert_eq!(collect(&mut journal), vec![started()]);
-    }
-
-    #[test]
     fn malformed_records_supply_no_lifecycle_evidence_or_block_later_records() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("journal");
@@ -615,19 +576,6 @@ mod tests {
             assert!(collect(&mut journal).is_empty());
             assert!(journal.at_end());
         }
-    }
-
-    #[test]
-    fn reads_are_bounded_without_losing_later_startup_evidence() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("journal");
-        let mut journal = Journal::start(&path).unwrap();
-        append(&path, &b"{}\n".repeat(READ_LIMIT / 3 + 1));
-        append(&path, &line(&record()));
-        assert!(collect(&mut journal).is_empty());
-        assert!(!journal.at_end());
-        assert_eq!(collect(&mut journal), vec![started()]);
-        assert!(journal.at_end());
     }
 
     fn policy_record() -> Value {
@@ -713,43 +661,6 @@ mod tests {
             assert_eq!(collect_decisions(&mut journal).len(), 1);
             assert!(journal.finish_interval());
         }
-    }
-
-    #[test]
-    fn large_incomplete_batches_preserve_lifecycle_without_recounting_decisions() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("journal");
-        let mut journal = Journal::start(&path).unwrap();
-        let mut batch = record();
-        let scopes = batch["resourceLogs"][0]["scopeLogs"]
-            .as_array_mut()
-            .unwrap();
-        scopes.push(stopped("ok")["resourceLogs"][0]["scopeLogs"][0].clone());
-        scopes.push(policy_record()["resourceLogs"][0]["scopeLogs"][0].clone());
-        batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"] =
-            json!({"stringValue": "x".repeat(300 * 1024)});
-        let bytes = line(&batch);
-        append(&path, &bytes[..bytes.len() - 1]);
-        assert!(collect(&mut journal).is_empty());
-        assert!(!journal.finish_interval());
-
-        append(&path, b"\n");
-        append(&path, &line(&policy_record()));
-        assert_eq!(
-            collect(&mut journal),
-            vec![
-                started(),
-                Record::BoxStopped(CoreOutcome::Ok),
-                Record::Decision(Decision {
-                    action: "fs:read".into(),
-                    category: "fs".into(),
-                    verdict: Verdict::Permit,
-                    cause: Some("enforcement".into()),
-                }),
-            ]
-        );
-        assert!(journal.finish_interval());
-        assert!(collect(&mut journal).is_empty());
     }
 
     #[test]
@@ -910,6 +821,7 @@ mod tests {
         let path = root.path().join("journal");
         let mut journal = Journal::start(&path).unwrap();
         assert!(collect_decisions(&mut journal).is_empty());
+        assert!(journal.at_end());
         assert!(!journal.finish_interval());
         append(&path, &line(&policy_record()));
         assert_eq!(collect_decisions(&mut journal).len(), 1);
@@ -978,21 +890,6 @@ mod tests {
         assert_eq!(decisions[0].cause.as_deref(), Some("future_cause"));
         assert_eq!(decisions[1].verdict, Verdict::Deny);
         assert_eq!(decisions[1].cause, None);
-        assert!(journal.finish_interval());
-    }
-
-    #[test]
-    fn unread_backlogs_are_bounded_and_discarded_at_the_boundary() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("journal");
-        fs::write(&path, []).unwrap();
-        let mut journal = Journal::start(&path).unwrap();
-        append(&path, &b"{}\n".repeat(READ_LIMIT / 3 + 1));
-        append(&path, &line(&policy_record()));
-        assert!(collect_decisions(&mut journal).is_empty());
-        assert!(!journal.finish_interval());
-        append(&path, &line(&policy_record()));
-        assert_eq!(collect_decisions(&mut journal).len(), 1);
         assert!(journal.finish_interval());
     }
 

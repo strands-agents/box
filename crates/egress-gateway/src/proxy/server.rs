@@ -23,7 +23,9 @@ use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::body::ResponseBody;
 use crate::intercept::mitm::connect::{self, ConnectRequest, Invited, Uninvited};
 use crate::intercept::mitm::l7::{self, WorkloadResponse};
-use crate::intercept::mitm::listener::{emit_connect_decision, open_governed_upstream};
+use crate::intercept::mitm::listener::{
+    UpstreamCut, emit_connect_decision, open_governed_upstream,
+};
 use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
 use crate::proxy::websocket::{self, Handshake};
 use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
@@ -33,19 +35,20 @@ pub(crate) fn serve_connection<C: Socket>(
     client: C,
     state: &SharedState,
     connect_only: bool,
+    cut: UpstreamCut,
 ) -> Result<()> {
     socket::block_on(async {
         let client = client
             .into_async()
             .map_err(|e| ProxyError::Io(format!("client socket: {e}")))?;
         let tunnel = Cell::new(None);
-        let completion = ResponseCompletion::default();
+        let completion = ResponseCompletion::new(cut);
         serve(client, &completion, |request, head| {
             first_request(request, head, state, connect_only, &tunnel, &completion)
         })
         .await?;
         match tunnel.take() {
-            Some(tunnel) => intercept_tls(tunnel, state).await,
+            Some(tunnel) => intercept_tls(tunnel, state, &completion).await,
             None => Ok(()),
         }
     })?
@@ -179,7 +182,8 @@ fn answered(
             connect.host,
             connect.port
         );
-        WorkloadResponse::failure(error.http_status(), error.to_string().as_bytes())
+        // The workload gets the category's word only: the reason can carry an origin's text.
+        WorkloadResponse::failure(error.http_status(), error.category().word().as_bytes())
     })
 }
 
@@ -224,7 +228,11 @@ fn admit(
 }
 
 /// Terminate the workload's TLS in the tunnel, and serve its request.
-async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
+async fn intercept_tls(
+    tunnel: Tunnel,
+    state: &SharedState,
+    completion: &ResponseCompletion,
+) -> Result<()> {
     let server_config = tls::server_config_for_host(&state.ca, &tunnel.connect.host)?;
     let raw = tunnel
         .upgrade
@@ -241,8 +249,7 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
         correlation,
         ..
     } = tunnel;
-    let completion = ResponseCompletion::default();
-    let (completion, pending) = (&completion, &Cell::new(None));
+    let pending = &Cell::new(None);
     serve(client, completion, |mut request, head| async move {
         let handshake = websocket::classify(&request)
             .map(|key| websocket::Upgrade::new(key, hyper::upgrade::on(&mut request)));
@@ -420,6 +427,32 @@ mod tests {
             progress: None,
             relay: None,
         }
+    }
+
+    /// A failed exchange tells the workload only its category's word, so text from an origin's
+    /// certificate or the gateway's internals never reaches it; the reason stays on stderr.
+    #[test]
+    fn a_failed_exchange_tells_the_workload_only_its_category() {
+        let connect = ConnectRequest {
+            host: "api.example.com".to_string(),
+            port: 443,
+        };
+        let reason = "upstream TLS handshake: certificate is only valid for \u{1b}[31mevil.example";
+        let error = ProxyError::Io(reason.to_string())
+            .classified(crate::FailureCategory::CertificateWrongName);
+        let answer = answered(&connect, None, Err(error));
+        assert_eq!(answer.status, 502);
+        assert_eq!(
+            answer.headers.get(crate::PROXY_ORIGIN_HEADER),
+            Some(crate::PROXY_FAILURE_VALUE)
+        );
+        let body = crate::transport::socket::block_on(crate::intercept::mitm::http1::collect(
+            answer.body,
+            1024,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, b"certificate-wrong-name");
     }
 
     /// An empty body keeps the length a `HEAD` response states; any other length goes.

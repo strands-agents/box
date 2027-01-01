@@ -196,18 +196,6 @@ fn require_expressible(config: &ContainmentConfig) -> Result<()> {
             "configuration outside the fixed macOS Agent profile",
         ));
     }
-    match config.network() {
-        // Localhost, with or without inbound ports, or AllowAll (operator-declared native egress,
-        // contain_egress = false).
-        Network::Localhost { .. } => {}
-        Network::AllowAll => {}
-        _ => {
-            return Err(unsupported(
-                "network access other than localhost ports or native (allow-all) egress",
-            ));
-        }
-    }
-
     // Grouping is validation only. The renderer walks the grants themselves.
     let grouped = group_by_path(config)?;
     let with = |operation: Operation, scope: Scope| -> Vec<&PathGrant> {
@@ -376,6 +364,13 @@ fn grant_existence_rules(granted: &PathGrant, homes: &[std::path::PathBuf]) -> R
         rules.push(format!(
             "(allow file-test-existence (literal \"{path}\"))\n"
         ));
+        // A link such as `bin/cli -> ../lib/cli` leads the lookup back through its own folder.
+        if let Some(folder) = other.parent() {
+            let folder = escaped(folder)?;
+            rules.push(format!(
+                "(allow file-test-existence (literal \"{folder}\"))\n"
+            ));
+        }
     }
     Ok(rules)
 }
@@ -595,7 +590,7 @@ pub(crate) fn render_profile_with_streams(
         }
     }
 
-    missing.require_complete(MECHANISM)?;
+    missing.require_complete(config, MECHANISM)?;
     let write_roots = config.grants_in(Operation::Write, Scope::Root);
     let mut fixed_ancestors = BTreeSet::new();
     for protected in config.write_protections() {
@@ -667,6 +662,13 @@ pub(crate) fn render_profile_with_streams(
             "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
         ));
     }
+    // The folders that mark a repository answer `ENOENT`, there or not, so a tool that looks for its
+    // repository goes on as on Linux. No other name may: Node's recursive `mkdir` of `~/.npm` never
+    // ends while `~/.npm` answers `ENOENT` and `~` is there.
+    cells
+        .entry(DENY_EXISTENCE)
+        .or_default()
+        .push_str("(deny file-test-existence (regex #\"/\\.(git|hg)$\") (with errno 2))\n");
     // Leaf discovery
     // (docs/design/decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated):
     // render EACH discovery root as its own subtree — the root itself, not an overlapping home
@@ -883,12 +885,14 @@ pub(crate) fn render_profile_with_streams(
              (allow system-socket (socket-domain AF_ROUTE))\n",
         );
         // Leaf-only: Chromium's browser process reads the OS version and the physical memory size,
-        // and stops on a CHECK when either read fails. Both are public host facts, like the uname
-        // names the profile already grants, and neither reaches another process. Its Mach
-        // rendezvous names are not granted here: a tool's `mach` table names them.
-        cells.entry(RUNTIME_SERVICES).or_default().push_str(
-            "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))\n",
-        );
+        // and stops on a CHECK when either read fails. The profile's own sysctl names hold the
+        // memory size. The OS version is a public host fact, like the uname names, and reaches no
+        // other process. Its Mach rendezvous names are not granted here: a tool's `mach` table
+        // names them.
+        cells
+            .entry(RUNTIME_SERVICES)
+            .or_default()
+            .push_str("(allow sysctl-read (sysctl-name \"kern.osproductversion\"))\n");
     }
     if !config.broad_exec() || config.runtime_services() {
         // Agents and opted-in leaves call `getpwuid` through this service. Keep the identity lookup

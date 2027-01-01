@@ -2383,6 +2383,68 @@ else:
     );
 }
 
+/// Python refuses a link in the box home with the same text whether or not its target exists.
+#[test]
+fn a_link_is_refused_alike_for_an_existing_and_a_missing_target() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = format!(
+        "{PERMISSIVE_POLICY}
+forbid(principal, action == Box::Action::\"fs:read\", resource)
+when {{ context.input.path like \"*/private/*\" }};
+"
+    );
+    let box_ = box_under(&policy, "link-targets");
+    let home = box_.box_home();
+    std::fs::create_dir_all(home.join("private/present")).expect("a target folder");
+    std::fs::write(home.join("private/present/a"), "text").expect("a target file");
+    for name in ["present", "missing"] {
+        std::os::unix::fs::symlink(
+            format!("private/{name}"),
+            home.join(format!("{name}-folder")),
+        )
+        .expect("a link to a folder");
+        std::os::unix::fs::symlink(
+            format!("private/{name}/a"),
+            home.join(format!("{name}-file")),
+        )
+        .expect("a link to a file");
+    }
+
+    let cases = [
+        (
+            "python3 -c \"open(\\\"HOME/NAME-file\\\").read()\"",
+            "NAME-file: resolves to a different path",
+        ),
+        (
+            "python3 -c \"import os; os.listdir(\\\"HOME/NAME-folder\\\")\"",
+            "NAME-folder: resolves to a different path",
+        ),
+        (
+            "python3 -c \"from pathlib import Path; Path(\\\"HOME/NAME-file\\\").exists()\"",
+            "NAME-file: resolves to a different path",
+        ),
+    ];
+    let [present, missing] = ["present", "missing"].map(|name| {
+        let script: String = cases
+            .iter()
+            .map(|(script, _)| format!("sh -c '{script}' 2>&1; echo \"status $?\"; echo ----; "))
+            .collect::<String>()
+            .replace("HOME", &home.display().to_string())
+            .replace("NAME", name);
+        let output = box_.bash(&format!("cd \"$BOX_HOME\"; {script}"));
+        stdout(&output).replace(name, "NAME")
+    });
+    assert_eq!(present, missing);
+    let answers: Vec<&str> = missing.split("----\n").collect();
+    assert_eq!(answers.len(), cases.len() + 1, "{missing}");
+    for ((script, refusal), answer) in cases.iter().zip(answers) {
+        assert!(answer.contains(refusal), "{script}: {answer}");
+        assert!(!answer.contains("status 0"), "{script}: {answer}");
+    }
+}
+
 /// A **dangling** symlink cannot be written through, out of the box home.
 ///
 /// **The regression guard for a verified sandbox escape.** `canonicalize` fails with
@@ -2935,6 +2997,49 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
         stderr(&output).contains("denied"),
         "the refusal must say it was denied: {output:?}"
     );
+}
+
+/// A denied host program is named by the word the command used, and the decision log names its file.
+#[test]
+fn a_denied_host_program_is_named_as_the_command_spells_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_config("spawn-word", NO_BINARY_POLICY, "");
+    let workspace = request.operator_home().join("workspace");
+    let installed = request.operator_home().join("versions/1.2.3");
+    let bin = request.operator_home().join("bin");
+    for directory in [&workspace, &installed, &bin] {
+        std::fs::create_dir_all(directory).expect("a fixture directory");
+    }
+    install_probe_program(&installed, "word-probe");
+    let link = bin.join("word-probe");
+    std::os::unix::fs::symlink(installed.join("word-probe"), &link).expect("the installed link");
+    std::os::unix::fs::symlink(installed.join("word-probe"), workspace.join("probe"))
+        .expect("a link in the workspace");
+    let box_ = request
+        .env("PATH", &format!("{}:/usr/bin:/bin", bin.display()))
+        .expect();
+
+    for word in [
+        "word-probe",
+        "./probe",
+        "./absent-probe",
+        link.to_str().expect("UTF-8"),
+    ] {
+        let output = box_.bash(&format!(r#"zsh -c "{word}""#));
+
+        assert!(
+            stderr(&output).contains(&format!(
+                "policy denied this operation on '{word}' [default-deny]"
+            )),
+            "{output:?}"
+        );
+        assert!(!stderr(&output).contains("versions/1.2.3"), "{output:?}");
+    }
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the records");
+    assert!(records.contains("versions/1.2.3/word-probe"), "{records}");
 }
 
 /// A `shell:exec` permit is not a `shell:spawn` permit, even unconditional.

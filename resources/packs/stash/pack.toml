@@ -31,5 +31,28 @@ STASH_DATA_ROOT = "${{ inputs.stash.data-root }}"
 STASH_CONTROL_ROOT = "${{ inputs.stash.control-root }}"
 
 [filesystem]
-read = ["${{ inputs.stash.data-root }}", "${{ inputs.stash.control-root }}"]
-write = ["${{ inputs.stash.data-root }}", "${{ inputs.stash.control-root }}"]
+# stash asks the daemon for each change through the socket in the control root, so that folder is
+# all it reads and writes. Without it, no stash command reaches the daemon.
+read = ["${{ inputs.stash.control-root }}"]
+write = ["${{ inputs.stash.control-root }}"]
+# The one file of the data root that every stash command opens: before it runs, stash opens
+# daemon.lock for reading and writing, to check that the daemon of this data root is the one
+# behind the socket. Without it, no command runs: on Linux each stops with "the control socket
+# ... is already used by a Stash daemon for another data root". The rest of the data root stays
+# out of the box: the daemon's state, and each mount's config, notes, queues, and logs. So
+# `stash search` warns that it could not open the mount's search log and still prints its
+# results, and `stash hook` at a session start cannot read the mount's config. `stash daemon
+# start`, `daemon stop`, `delete`, `update`, `attach`, and `detach` take command.lock in the data
+# root, and `stash redrive` reads the mount's files there, so they fail in the box. `stash create`,
+# `bind`, `compact`, `tool call`, `note save`, and `usage-analytics enable` and `disable` ask the
+# daemon through the socket and still work, so this grant does not limit what the agent asks the
+# daemon to do: a policy rule on the stash commands does (README.md).
+# The daemon makes daemon.lock when it first starts. With `missing`, a run without the file stops
+# and says so. Without `missing`, the entry would be dropped, and each stash command in the box
+# would stop with the message above.
+read_file = [
+    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, with the same STASH_DATA_ROOT as this terminal if you set one, then run the box again." },
+]
+write_file = [
+    { path = "${{ inputs.stash.data-root }}/daemon.lock", missing = "Start the Stash daemon on your machine with `stash daemon start`, with the same STASH_DATA_ROOT as this terminal if you set one, then run the box again." },
+]

@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::os::unix::ffi::OsStringExt as _;
+
 use support::host_case;
 
 fn line(ran: &support::Ran) -> &str {
@@ -10,6 +12,56 @@ fn line(ran: &support::Ran) -> &str {
 }
 
 // A metadata read that does not follow answers for the link.
+
+host_case!(
+    commands_that_append_to_one_host_file_keep_each_others_lines,
+    "for i in 1 2 3; do (echo job $i >> log) & done; wait; { echo out; echo err >&2; } >> log 2>> log",
+    |folder, _ran| {
+        let log = std::fs::read_to_string(folder.ws.join("log")).unwrap();
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort();
+        assert_eq!(lines, ["err", "job 1", "job 2", "job 3", "out"]);
+    }
+);
+
+host_case!(
+    a_host_write_that_ends_keeps_what_another_one_wrote,
+    "echo out > both 2> both; { echo kept >> log; } > log",
+    |folder, _ran| {
+        let read = |name| std::fs::read_to_string(folder.ws.join(name)).unwrap();
+        assert_eq!(
+            (read("both"), read("log")),
+            ("out\n".into(), "kept\n".into())
+        );
+    }
+);
+
+host_case!(
+    a_read_write_open_of_a_host_file_keeps_the_bytes_after_its_own,
+    "printf XY 1<> secret.txt",
+    |folder, _ran| {
+        let kept = std::fs::read_to_string(folder.ws.join("secret.txt")).unwrap();
+        assert_eq!(kept, "XY_MOUNT");
+    }
+);
+
+host_case!(
+    an_append_to_a_host_pipe_is_refused_and_not_lost,
+    |folder| {
+        let pipe = std::ffi::CString::new(folder.ws.join("pipe").into_os_string().into_vec());
+        // SAFETY: the path is NUL terminated.
+        assert_eq!(unsafe { libc::mkfifo(pipe.unwrap().as_ptr(), 0o600) }, 0);
+    },
+    "echo lost >> pipe",
+    |_folder, ran| {
+        assert_ne!(ran.out.status, 0);
+        assert!(
+            ran.out.stderr.contains("a pipe has no end to append to"),
+            "{}",
+            ran.out.stderr
+        );
+    }
+);
 
 host_case!(
     test_minus_l_sees_a_host_symlink,

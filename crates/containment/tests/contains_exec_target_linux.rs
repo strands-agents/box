@@ -15,7 +15,11 @@ use std::path::Path;
 use std::process::Command;
 
 use containment::{ContainmentConfig, Operation, Scope};
+use host_view::the_host_can_build_a_view;
 use sha2::{Digest as _, Sha256};
+
+#[path = "support/host_view.rs"]
+mod host_view;
 
 const IDENTITY_MARKER: &[u8] =
     b"STRANDS_BOX_CONTAIN_EXECUTABLE_IDENTITY_8E313B0F21A04D3BA52C4E87D493E6C2";
@@ -120,7 +124,6 @@ fn replaced_config_digest_mismatch_precedes_linux_refusal_and_target_exec() {
 #[test]
 fn a_granted_target_runs_contained() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
 
@@ -154,7 +157,6 @@ fn a_granted_target_runs_contained() {
 #[test]
 fn write_only_is_refused_before_the_target_runs() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let work_dir = tempfile::tempdir().expect("work directory");
@@ -184,7 +186,6 @@ fn write_only_is_refused_before_the_target_runs() {
 #[test]
 fn an_ungranted_target_cannot_be_reached() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
 
@@ -214,7 +215,6 @@ fn an_ungranted_target_cannot_be_reached() {
 #[test]
 fn a_leaf_runs_written_helpers_but_denied_paths_and_private_tmp_stay_non_executable() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let root = tempfile::Builder::new()
@@ -327,7 +327,6 @@ fn a_leaf_runs_written_helpers_but_denied_paths_and_private_tmp_stay_non_executa
 #[test]
 fn a_leaf_runs_from_a_write_protected_tree_and_refuses_writes() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let work = tempfile::tempdir().expect("work directory");
@@ -393,26 +392,10 @@ fn a_leaf_runs_from_a_write_protected_tree_and_refuses_writes() {
     );
 }
 
-/// Whether this host lets the launcher build a mount view at all.
-///
-/// This used to measure `unshare(CLONE_NEWUSER)` alone, mirroring the backend's own
-/// probe. That question is too narrow: a host can permit the user namespace and still
-/// refuse the fresh `/proc` every view needs. The build fleet is such a host — on
-/// kernel 5.4 the kernel refuses a nested procfs when the caller's own `/proc` carries
-/// masked submounts — so the launcher failed there with `mounting a fresh proc …
-/// Operation not permitted` and the reaper exited 127, while the weak probe reported
-/// the host as usable.
-///
-/// The probe forks twice for the same reason the launcher does: `unshare(CLONE_NEWPID)`
-/// places this process's *children* in the new PID namespace and not this process, and
-/// the kernel refuses a procfs for a PID namespace the caller is not in. Mounting in
-/// the first child would report `EPERM` on every host and skip these tests everywhere.
-///
 /// A write-protected tree inside a write root runs a program from it, and refuses every write there.
 #[test]
 fn a_write_protected_tree_runs_its_programs_and_refuses_writes() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     let work = tempfile::tempdir().expect("work directory");
@@ -494,7 +477,6 @@ fn a_write_protected_tree_runs_its_programs_and_refuses_writes() {
 #[test]
 fn a_mount_inside_a_write_protected_tree_is_protected_with_it() {
     if !the_host_can_build_a_view() {
-        println!("skipping: this host cannot build a namespace mount view");
         return;
     }
     if Command::new("unshare").arg("--version").output().is_err() {
@@ -586,49 +568,4 @@ fn a_mount_inside_a_write_protected_tree_is_protected_with_it() {
         !stdout.contains("RAN_MOUNT"),
         "a program on a mount inside the protected tree runs without an exec grant: {stdout}"
     );
-}
-
-/// The same measurement exists twice more — in the backend's own unit tests and in
-/// `box`'s test fixture. Each copy is forced by a module boundary rather than chosen:
-/// an integration test cannot reach a private module, and `box` is another crate.
-fn the_host_can_build_a_view() -> bool {
-    // SAFETY: the child makes syscalls and `_exit`s only. It allocates nothing,
-    // formats nothing, and never returns into test-harness code.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        // Unmeasurable rather than refused. Let the test run and report its own
-        // failure instead of skipping on a probe that never happened.
-        return true;
-    }
-
-    if child == 0 {
-        // SAFETY: syscall-only child.
-        unsafe {
-            let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
-            if libc::unshare(namespaces) != 0 {
-                libc::_exit(10);
-            }
-            let inner = libc::fork();
-            if inner < 0 {
-                libc::_exit(12);
-            }
-            if inner == 0 {
-                let fstype = c"proc".as_ptr();
-                let target = c"/proc".as_ptr();
-                if libc::mount(fstype, target, fstype, 0, std::ptr::null()) != 0 {
-                    libc::_exit(11);
-                }
-                libc::_exit(0);
-            }
-            let mut inner_status = 0;
-            libc::waitpid(inner, &mut inner_status, 0);
-            let mounted = libc::WIFEXITED(inner_status) && libc::WEXITSTATUS(inner_status) == 0;
-            libc::_exit(if mounted { 0 } else { 11 });
-        }
-    }
-
-    let mut status = 0;
-    // SAFETY: waiting on this process's own child.
-    unsafe { libc::waitpid(child, &mut status, 0) };
-    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }

@@ -1031,7 +1031,6 @@ mod tests {
     }
 
     /// The floor refuses a non-canonical spelling **after** policy allowed it.
-    #[cfg(unix)]
     #[test]
     fn a_symlink_out_of_the_home_is_refused_in_the_callers_spelling() {
         let (root, reach) = fixture();
@@ -1089,7 +1088,6 @@ mod tests {
     }
 
     /// A link between two paths *inside* the home cannot launder a path-scoped rule.
-    #[cfg(unix)]
     #[test]
     fn an_intra_home_symlink_cannot_launder_a_scoped_read() {
         let (root, reach) = fixture();
@@ -1126,10 +1124,68 @@ mod tests {
         );
     }
 
+    /// A path with a link in it gets one refusal, whether or not the link's target exists.
+    #[test]
+    fn a_refusal_through_a_link_is_the_same_for_a_missing_target() {
+        let refusals = |target_exists: bool| {
+            let (root, reach) = fixture();
+            let home = home(&root);
+            let outside = root.path().canonicalize().expect("the root resolves");
+            if target_exists {
+                for folder in [home.join("folder"), outside.join("folder")] {
+                    std::fs::create_dir(&folder).expect("a target folder");
+                    std::fs::write(folder.join("file"), "x").expect("a target file");
+                }
+            }
+            for (target, link) in [
+                (PathBuf::from("folder"), "inside"),
+                (home.join("folder"), "absolute"),
+                (outside.join("folder"), "outside"),
+                (PathBuf::from("inside"), "chain"),
+            ] {
+                std::os::unix::fs::symlink(target, home.join(link)).expect("a link");
+            }
+            let policy = permissive();
+            let interceptor = interceptor(&policy);
+            let mut refusals = Vec::new();
+            for link in ["inside", "absolute", "outside", "chain"] {
+                for path in [link.to_string(), format!("{link}/file")] {
+                    let named = || MontyPath::new(path.clone());
+                    for call in [
+                        OsFunctionCall::ReadText(named()),
+                        OsFunctionCall::Iterdir(named()),
+                        OsFunctionCall::Exists(named()),
+                        OsFunctionCall::IsSymlink(named()),
+                        OsFunctionCall::Stat(named()),
+                        OsFunctionCall::Unlink(named()),
+                        OsFunctionCall::WriteText(PathStringDataArgs {
+                            path: named(),
+                            data: "y".to_string(),
+                        }),
+                    ] {
+                        let refusal = admit_and_perform(&interceptor, call, &reach)
+                            .expect_err("a path with a link in it is refused");
+                        assert_eq!(refusal.exc_type(), ExcType::PermissionError);
+                        assert_eq!(
+                            refusal.message().unwrap_or_default(),
+                            format!(
+                                "{path}: resolves to a different path, so it is not the identity \
+                                 policy judged"
+                            ),
+                            "target exists: {target_exists}"
+                        );
+                        refusals.push(refusal.message().map(str::to_string));
+                    }
+                }
+            }
+            refusals
+        };
+        assert_eq!(refusals(true), refusals(false));
+    }
+
     /// **A dangling symlink inside the home cannot be written through.**
     ///
     /// `box/AGENTS.md` names this one of two escapes pinned by a test that must not be deleted.
-    #[cfg(unix)]
     #[test]
     fn a_dangling_symlink_cannot_be_written_through() {
         let (root, reach) = fixture();
@@ -1848,7 +1904,6 @@ mod tests {
     }
 
     /// A rename whose **destination** resolves out of the home is refused, and no move runs.
-    #[cfg(unix)]
     #[test]
     fn rename_refuses_a_destination_out_of_the_home() {
         let (root, reach) = fixture();
@@ -1886,7 +1941,6 @@ mod tests {
     }
 
     /// A rename whose **source** resolves out of the home is refused, and no destination is made.
-    #[cfg(unix)]
     #[test]
     fn rename_refuses_a_source_out_of_the_home() {
         let (root, reach) = fixture();
@@ -2534,7 +2588,6 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
 
     /// The floor refuses a new single-path effect through a symlink out of the home, in the
     /// caller's spelling — the same deny-only floor the read/write arms share.
-    #[cfg(unix)]
     #[test]
     fn read_bytes_through_a_symlink_out_of_the_home_is_refused() {
         let (root, reach) = fixture();

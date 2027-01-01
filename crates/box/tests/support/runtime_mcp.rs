@@ -453,6 +453,7 @@ while True:
         fetch_target = os.environ.get("FIXTURE_FETCH_TARGET")
         connect_targets = os.environ.get("FIXTURE_CONNECT_UNIX")
         resolve_target = os.environ.get("FIXTURE_RESOLVE")
+        read_target = os.environ.get("FIXTURE_READ_FILE")
         if connect_targets:
             # One `connect()` per `|`-separated pathname socket, each reported on its own line.
             import errno
@@ -477,6 +478,14 @@ while True:
                 text = "resolved:" + resolve_target
             except OSError as error:
                 text = "resolve-failed:" + repr(error)
+        elif read_target:
+            # One file's bytes as hex, or the errno name that stopped the read.
+            import errno
+            try:
+                with open(read_target, "rb") as handle:
+                    text = "read:" + handle.read().hex()
+            except OSError as error:
+                text = "read-failed:" + errno.errorcode.get(error.errno, str(error.errno))
         elif fetch_target:
             # Native-egress proof: reach a host endpoint the box did not proxy. Under
             # contain_egress = false the leaf has the host network and this succeeds; under the
@@ -654,15 +663,6 @@ while True:
                     DiscoveryBehavior::FailAfterRelease | DiscoveryBehavior::Hang
                 ) {
                     files.push(fixture_sleep());
-                }
-                if server.contain_egress == Some(false) {
-                    files.extend(
-                        ["/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf"]
-                            .into_iter()
-                            .map(Path::new)
-                            .filter(|path| path.is_file())
-                            .map(|path| path.canonicalize().expect("resolve resolver file")),
-                    );
                 }
                 if !files.is_empty() {
                     config.push_str(&format!("read_file = {files:?}\n"));

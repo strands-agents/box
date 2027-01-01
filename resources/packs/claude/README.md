@@ -141,8 +141,11 @@ The policy applies whole, so a value your organization sets in its `env`, keys i
 the agent in the box, and its hooks run in the box.
 
 A policy that your organization sets only for your user account on a Mac, rather than for the whole
-device, doesn't reach the box. Neither do server-managed settings, which Claude Code fetches from
-Anthropic, or a file in `managed-settings.d` that is a link to somewhere outside the folder.
+device, doesn't reach the box. Neither does a file in `managed-settings.d` that is a link to
+somewhere outside the folder, or the copy of server-managed settings that Claude Code saved on
+your machine after it fetched them from Anthropic. Whether Claude Code fetches server-managed
+settings in a box and applies them to that run hasn't been tested; it
+[can't save them there](#what-claude-code-doesnt-keep-in-a-box).
 
 ## Your MCP servers
 
@@ -318,6 +321,39 @@ forbid (principal, action == Tool::git::Action::"push", resource)
 when { context.input.effects.contains(Tool::git::Effect::"force_push") };
 ```
 
+## What Claude Code doesn't keep in a box
+
+A profile is one trust zone, as [Your hooks](#your-hooks) says: the agent can write Claude Code's
+folder in the profile's storage, `agent/config`, and every project you run the profile in shares
+it. A `statusLine` command or a plugin that the agent writes there still runs in later runs. This
+section doesn't change that, and it doesn't keep a profile's projects apart. Use a separate
+profile for projects that must stay apart.
+
+What it covers is four paths in that folder. Claude Code acts on each without asking you, and no
+reset at the start of a run reaches them, as one does for hooks. The box keeps these paths from
+the agent. The agent is Claude Code, so Claude Code in the box neither reads what is in them nor
+writes them. On Linux a kept file reads as empty and a kept folder as an empty folder. On macOS
+a `deny` entry refuses the read, as it does for any path.
+
+| In `agent/config` | What keeping it from the agent stops | What you lose in a box |
+| --- | --- | --- |
+| `remote-settings.json`, `remote-settings-consent.json`, `remote-settings-helper-consent` | A later run applying, as your organization's policy, a saved copy that an earlier run wrote: its hooks, which the reset of hooks on each run doesn't reach, its `apiKeyHelper`, and its `env`. | The saved copy of server-managed settings: if Claude Code fetches them in a box, it can't save them. Whether settings that it fetches in a box apply to that run hasn't been tested. |
+| `session-env` | A resumed session running, before each command, a variable file that an earlier run wrote for it. | Nothing, as of Claude Code 2.1.357: a hook in a box runs in the box's shell, which gets no `CLAUDE_ENV_FILE`, so a hook has no variable file to write. |
+
+`box` puts nothing at `jobs`, `daemon`, or `daemon.json`: Claude Code reads them to resume a
+session.
+
+On a run that finds nothing at one of these paths, `box` puts a placeholder there: a file that
+holds `{}`, or a folder with one note. On Linux a path has to be there for the box to refuse it.
+`box profile show` lists each one as a `copy` line from the pack's `placeholder` folder. A file or
+a folder that an earlier run of the profile left there stays on disk as it was, where Claude Code
+in the box no longer reads it, and `box` deletes nothing. A link at one of these paths stops the
+run: delete the link.
+
+These entries are on the agent. The box's shell and Python follow your policy instead, so under a
+policy that lets them write the profile's storage they can still write a file at one of these
+paths. Claude Code in the box doesn't read it while the path is kept from the agent.
+
 ## Claude Code knows it runs in a box
 
 Each time Claude Code starts, `box` tells it how the box works, where your profile is, and that its shell is not a full bash. So when
@@ -370,6 +406,9 @@ back on, remove
   [Scoped](../../policies/scoped/README.md) allows. A condition that
   lists commands must also name each setup command; `box runs history <box-id> --deny --action
   shell:exec` lists the ones a run refused.
+- A copy of this pack in `~/.strands/box/packs` stops the run, because `box` copies no file from
+  the box home and the pack copies its placeholders from its own folder. Write a pack that extends
+  `@box/claude` instead.
 - The agent in the box can change `.claude/settings.json`, `.claude/settings.local.json`, and
   `.mcp.json` in your project, and Claude Code uses them the next time you run it there.
   For more info, check [the limitations section](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later).

@@ -13,8 +13,11 @@ fn homebrew_git_reads_the_cellar_and_opt_links_of_its_prefix() {
         .expect("a configuration");
     let git = tool(&generated, "git");
     let scratch = text(&run_folder(&generated).join("tool-tmp/git"));
+    let mut read = strings(&git["filesystem"]["read"]);
+    // Every Mac has it, and only some Linux machines that run this test do.
+    read.retain(|path| path != "/usr/share/i18n");
     assert_eq!(
-        strings(&git["filesystem"]["read"]),
+        read,
         [
             text(&host.project()),
             text(&host.developer()),

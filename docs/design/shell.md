@@ -181,12 +181,16 @@ into a pipe to the program's sandbox while the program runs. When the program ex
 input it didn't read. Strands Shell keeps a command's input once it hands the command to Box, so the
 commands after the program read no input either way, and dropping the rest loses nothing. A
 command whose input is already at its end, or closed, gives the program `/dev/null`, because a
-tool chooses what to read by the kind of stdin it holds. The program's output comes back whole
-when it exits, and the Shell writes it to the command's own output.
+tool chooses what to read by the kind of stdin it holds. The program's output, up to 64 MiB of each
+stream, comes back whole when it exits, and the Shell writes it to the command's own output. Past
+that, Box ends the program and the command fails with `153`.
 
-Use `context.input.program_path` to allow a program by its resolved file, which reads as `~/…` under
-the operator's home, as a path does. `program` and the argument fields work as they do for
-`shell:exec`, so a rule can refuse one subcommand.
+Use `context.input.program_path` to allow or refuse a program by its resolved file, which reads as
+`~/…` under the operator's home, as a path does. `program` holds the first word after expansion, so
+`git` and `/usr/bin/git` are two values of `program` for one file, and a `forbid` that names
+the name alone misses the second. A `forbid` therefore also compares the typed path, with
+`program like "*/git"`, and `program_path`. The argument fields work as they do for `shell:exec`, so
+a rule can refuse one subcommand.
 
 ```cedar
 permit (principal, action == Box::Action::"shell:spawn", resource)
@@ -194,7 +198,8 @@ when { context.input.program_path like "~/src/project/target/debug/*" };
 
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program == "git" &&
+  (context.input.program == "git" || context.input.program like "*/git" ||
+   context.input.program_path like "*/git") &&
   context.input has arg1 &&
   context.input.arg1 == "push"
 };
@@ -244,7 +249,8 @@ sees](./policy.md#what-a-history-rule-sees).
 ```cedar
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program == "git" &&
+  (context.input.program == "git" || context.input.program like "*/git" ||
+   context.input.program_path like "*/git") &&
   context.input has arg1 &&
   context.input.arg1 == "commit"
 }

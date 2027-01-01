@@ -151,13 +151,19 @@ fn denied(decision: &Decision) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, decision.to_string())
 }
 
+/// The denial for a spawn, which names the program by the word the command used.
+fn denied_spawn(decision: Decision, program: &str) -> io::Error {
+    denied(&decision.naming(program.to_string()))
+}
+
 /// The denial for a spawn that Box refuses before any policy decides it.
-fn refused_spawn(program_path: &str, refusal: &CoverageRefusal) -> io::Error {
+fn refused_spawn(program: &str, refusal: &CoverageRefusal) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
-            "policy denied this operation on '{program_path}' [tool-grammar]: {refusal}. \
-             No policy can permit it."
+            "policy denied this operation on {} [tool-grammar]: {refusal}. \
+             No policy can permit it.",
+            crate::decision::quoted(program),
         ),
     )
 }
@@ -310,7 +316,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                             cwd: reported_cwd.as_deref().unwrap_or(cwd),
                         },
                     );
-                    return Err(refused_spawn(program_path, &refusal));
+                    return Err(refused_spawn(program, &refusal));
                 }
                 Some(GrammarCoverage::Parsed { grammar, file }) => {
                     let invocation = GrammarInvocation::new(
@@ -329,7 +335,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                     );
                     return match pending {
                         Some(pending) => Ok(self.permit(Admitted::Grammar(pending))),
-                        None => Err(denied(&decision)),
+                        None => Err(denied_spawn(decision, program)),
                     };
                 }
             }
@@ -484,7 +490,10 @@ impl EffectInterceptor for ShellPolicyInterceptor {
             }
         };
 
-        let request_id = admission.map_err(|decision| denied(&decision))?;
+        let request_id = admission.map_err(|decision| match effect {
+            EffectAttempt::ShellSpawn { program, .. } => denied_spawn(decision, program),
+            _ => denied(&decision),
+        })?;
         Ok(self.permit(Admitted::capture(
             effect,
             credential_reads,
@@ -1507,15 +1516,13 @@ mod tests {
             (
                 words(&["push", "origin"]),
                 r#"Tool::git::Action::"push""#,
-                format!("policy denied this operation on '{git}' [policy: no_push]."),
+                "policy denied this operation on 'git' [policy: no_push].",
             ),
             (
                 words(&["frobnicate"]),
                 r#"Tool::git::Action::"unmodeled""#,
-                format!(
-                    "policy denied this operation on '{git}' [default-deny]: No permit policy \
-                     matched this request."
-                ),
+                "policy denied this operation on 'git' [default-deny]: No permit policy matched \
+                 this request.",
             ),
         ] {
             let refused = interceptor
@@ -1523,7 +1530,7 @@ mod tests {
                 .await
                 .err()
                 .map(|error| error.to_string());
-            assert_eq!(refused, Some(expected), "{args:?}");
+            assert_eq!(refused.as_deref(), Some(expected), "{args:?}");
             assert_eq!(
                 decided
                     .0
@@ -1616,6 +1623,93 @@ mod tests {
         );
     }
 
+    /// **A denial names the program by the word the command used**, also a word with a `/`, and the
+    /// engine decides and reports the resolved path.
+    #[tokio::test]
+    async fn a_denied_spawn_names_the_word_used_and_is_decided_on_the_resolved_path() {
+        #[derive(Default)]
+        struct Resources(std::sync::Mutex<Vec<String>>);
+        impl crate::DecisionObserver for Resources {
+            fn observed(&self, _action: &str, resource: &str, _decision: &Decision) {
+                self.0
+                    .lock()
+                    .expect("the list locks")
+                    .push(resource.to_string());
+            }
+        }
+        let history = tempfile::tempdir().expect("history directory");
+        let resources = Arc::new(Resources::default());
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("shell-adapter-test.dw"),
+                text: r#"@id("no_node_22")
+                         forbid (principal, action == Box::Action::"shell:spawn", resource)
+                         when { context.input.program_path == "/opt/node-22/bin/node" };"#
+                    .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::clone(&resources) as Arc<dyn crate::DecisionObserver>);
+        let interceptor = ShellPolicyInterceptor::into_handle(
+            Arc::new(policy),
+            Principal::agent(),
+            GovernedBox::assigned("test-box"),
+        );
+
+        for (path, tail) in [
+            (
+                "/opt/node-20/bin/node",
+                "[default-deny]: No permit policy matched this request.",
+            ),
+            ("/opt/node-22/bin/node", "[policy: no_node_22]."),
+        ] {
+            for word in ["node", "./bin/node", "/usr/local/bin/node"] {
+                let refused = interceptor
+                    .intercept(&spawn(word, path, &[]))
+                    .await
+                    .err()
+                    .expect("no permit admits the spawn");
+
+                assert_eq!(
+                    refused.to_string(),
+                    format!("policy denied this operation on '{word}' {tail}")
+                );
+                assert_eq!(
+                    resources.0.lock().expect("the list locks").pop().as_deref(),
+                    Some(path)
+                );
+            }
+        }
+    }
+
+    /// A bare name found on the host and one found nowhere are refused in the same words when no rule
+    /// permits either action.
+    #[tokio::test]
+    async fn a_found_and_a_missing_bare_name_are_refused_in_the_same_words() {
+        let interceptor =
+            interceptor(r#"permit (principal, action == Box::Action::"fs:read", resource);"#);
+        let missing = EffectAttempt::ShellRun {
+            command: "probe",
+            program: "probe",
+            args: &[],
+            literal: &[],
+            cwd: "/work",
+        };
+        let mut refusals = Vec::new();
+        for attempt in [spawn("probe", "/opt/bin/probe", &[]), missing] {
+            let refused = interceptor.intercept(&attempt).await.err();
+            refusals.push(refused.expect("no rule permits it").to_string());
+        }
+
+        assert!(
+            refusals[0].contains("on 'probe' [default-deny]"),
+            "{}",
+            refusals[0]
+        );
+        assert_eq!(refusals[0], refusals[1]);
+    }
+
     /// **A bound program is decided only as its grammar action**: a `shell:spawn` permit does not
     /// admit it, and a `shell:spawn` forbid does not refuse it.
     #[tokio::test]
@@ -1639,10 +1733,8 @@ mod tests {
             .expect("a shell:spawn permit does not admit a grammar action");
         assert_eq!(
             refused.to_string(),
-            format!(
-                "policy denied this operation on '{git}' [default-deny]: No permit policy matched \
-                 this request."
-            )
+            "policy denied this operation on 'git' [default-deny]: No permit policy matched this \
+             request."
         );
 
         let grammar_permitted = bound(
@@ -1829,11 +1921,7 @@ mod tests {
                 "a replaced bound file",
                 "git",
                 &git,
-                Some(format!(
-                    "policy denied this operation on '{git}' [tool-grammar]: `git` runs `{git}`, \
-                     which a tool grammar bound, but the file at that path is no longer the file \
-                     it bound. No policy can permit it."
-                )),
+                Some(replaced_message("git", "git")),
             ),
             ("the first grammar on the shim binary", "cargo", &mise, None),
             ("the second grammar on the shim binary", "aws", &mise, None),
@@ -1849,11 +1937,10 @@ mod tests {
         }
     }
 
-    fn replaced_message(name: &str, program_path: &str) -> String {
+    fn replaced_message(program: &str, name: &str) -> String {
         format!(
-            "policy denied this operation on '{program_path}' [tool-grammar]: `{name}` runs \
-             `{program_path}`, which a tool grammar bound, but the file at that path is no longer the \
-             file it bound. No policy can permit it."
+            "policy denied this operation on '{program}' [tool-grammar]: `{name}` no longer runs \
+             the program file that a tool grammar bound. No policy can permit it."
         )
     }
 
@@ -1888,7 +1975,7 @@ mod tests {
                 .err()
                 .map(|error| error.to_string());
 
-            assert_eq!(refused, Some(replaced_message("git", resolved)), "{case}");
+            assert_eq!(refused, Some(replaced_message("git", "git")), "{case}");
         }
     }
 
@@ -1911,7 +1998,7 @@ mod tests {
         programs.link("mise", "planted");
 
         for (name, expected) in [
-            ("cargo", Some(replaced_message("cargo", &planted))),
+            ("cargo", Some(replaced_message("cargo", "cargo"))),
             ("python", None),
             ("node", None),
         ] {
@@ -1954,7 +2041,7 @@ mod tests {
                 .err()
                 .map(|error| error.to_string());
 
-            assert_eq!(refused, Some(replaced_message("git", &cargo)), "{program}");
+            assert_eq!(refused, Some(replaced_message(program, "git")), "{program}");
         }
         assert!(
             interceptor
@@ -1963,6 +2050,39 @@ mod tests {
                 .is_ok(),
             "the other file, by its own bound name, still decides as its grammar action"
         );
+    }
+
+    /// The refusal of `word`, whose last part is the bound name of a replaced file.
+    async fn replaced_git_refusal(word: &str) -> String {
+        let programs = Programs::new();
+        let git = programs.path("git");
+        let interceptor = interceptor_with_grammars("", &["git"], |bindings| {
+            bindings.declare(&programs.file("git"), "git");
+        });
+        programs.replace("git");
+        let refused = interceptor.intercept(&spawn(word, &git, &[])).await.err();
+        refused
+            .expect("a replaced bound file is refused")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_word_in_a_tool_grammar_refusal_is_quoted() {
+        let message = replaced_git_refusal("x'\n[policy: other] '/git").await;
+
+        assert!(
+            message.contains(r"on 'x\'\n[policy: other] \'/git' [tool-grammar]: "),
+            "{message}"
+        );
+        assert!(!message.contains('\n'), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_word_in_a_tool_grammar_refusal_is_bounded() {
+        let message = replaced_git_refusal(&format!("{}/git", "a".repeat(5000))).await;
+
+        assert!(message.len() < 1200, "{} bytes", message.len());
+        assert!(message.contains("a...' [tool-grammar]: "), "{message}");
     }
 
     /// **A spawn spelled as the path of a bound file that is gone is refused**, and does not fall
@@ -2067,7 +2187,12 @@ mod tests {
                     cwd: "/work",
                 },
             );
-            let expected = (!direct.is_allow()).then(|| direct.to_string());
+            // The adapter names the program as called.
+            let expected = (!direct.is_allow()).then(|| {
+                direct
+                    .to_string()
+                    .replace(&format!("'{program_path}'"), &format!("'{program}'"))
+            });
             let decided = |error: io::Result<Box<dyn EffectPermit>>| {
                 error.err().map(|error| error.to_string())
             };

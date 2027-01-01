@@ -59,16 +59,13 @@ pub(crate) fn with_operator_home<T>(home: &Path, body: impl FnOnce() -> T) -> T 
 // Process fixtures shared by the supervise and hosted tests.
 
 /// A leader and one descendant that both ignore `SIGTERM`, with their pids written to `"$1"`.
-#[cfg(unix)]
 pub(crate) const HELD_GROUP: &str =
     r#"trap '' TERM; sleep 3600 & printf '%s %s' "$$" "$!" > "$1"; wait"#;
 
 /// Held by every test that raises a signal at this process or changes a signal's disposition,
 /// because both are process-wide.
-#[cfg(unix)]
 pub(crate) static SIGNALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(unix)]
 pub(crate) fn process_exists(pid: libc::pid_t) -> bool {
     // SAFETY: signal zero only tests whether the process is still present.
     let result = unsafe { libc::kill(pid, 0) };
@@ -76,7 +73,6 @@ pub(crate) fn process_exists(pid: libc::pid_t) -> bool {
 }
 
 /// Whether every pid is gone within five seconds.
-#[cfg(unix)]
 pub(crate) async fn processes_exit(pids: &[libc::pid_t]) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while pids.iter().copied().any(process_exists) {
@@ -88,7 +84,6 @@ pub(crate) async fn processes_exit(pids: &[libc::pid_t]) -> bool {
 }
 
 /// The `count` pids a workload writes to `path`, or `None` after five seconds.
-#[cfg(unix)]
 pub(crate) async fn wait_for_pids(path: &Path, count: usize) -> Option<Vec<libc::pid_t>> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {

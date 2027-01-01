@@ -141,7 +141,9 @@ same profile as a script on the same host
   (`reference::Credentials`). It stops before
   it reads any place.
 - **A file a box can write.** The reader skips a `file` that `Refusals::reach` refuses: the
-  current directory, `~/.strands/box`, or a write grant of any candidate layer, as written or real. A current
+  current directory, `~/.strands/box`, or a write grant of any candidate layer, as written or real. It
+  also skips a file that it reaches through a step in one of them (`Refusals::check_way`), wherever
+  the file is. The next place of the source then gives the value. A current
   directory that holds the home folder, compared through links, is not a project: the rule that
   `compile` enforces with `Error::ProjectHoldsHome`
   ([decisions](decisions.md#the-workspace-is-the-current-directory)). So a create from `~` still

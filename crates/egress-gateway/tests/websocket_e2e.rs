@@ -132,7 +132,9 @@ fn echo(frames: Arc<Mutex<Vec<Frame>>>) -> impl Fn(&mut UpstreamTls, &SeenReques
 enum Route {
     Direct,
     Backend,
+    BackendCookie,
     Mcp,
+    Cookie,
 }
 
 struct Session {
@@ -167,14 +169,18 @@ impl Session {
         handler: impl Fn(&mut UpstreamTls, &SeenRequest) + Send + Sync + 'static,
     ) -> Self {
         let backend = match route {
-            Route::Backend => Some(BACKEND),
-            Route::Direct | Route::Mcp => None,
+            Route::Backend | Route::BackendCookie => Some(BACKEND),
+            Route::Direct | Route::Mcp | Route::Cookie => None,
         };
         let upstream = TlsUpstream::start_custom(backend.unwrap_or(HOST), handler);
         let port = upstream.port();
         let (controls, phantom) = match (credential, backend) {
             (false, _) => (CapabilitySet::default(), None),
+            (true, None) if matches!(route, Route::Cookie) => controls(port, cookie_route),
             (true, None) => controls(port, RouteSpec::opaque),
+            (true, Some(_)) if matches!(route, Route::BackendCookie) => {
+                backend_cookie_controls(port)
+            }
             (true, Some(_)) => controls(port, RouteSpec::box_owned),
         };
         let backends = backend.map(|host| {
@@ -195,7 +201,7 @@ impl Session {
             backends: backends.into_iter().collect(),
             mcp_servers: match route {
                 Route::Mcp => vec![(HOST.to_string(), "realtime-mcp".to_string())],
-                Route::Direct | Route::Backend => Vec::new(),
+                Route::Direct | Route::Backend | Route::BackendCookie | Route::Cookie => Vec::new(),
             },
             response_limits: ResponseLimits {
                 max_body_bytes: limit,
@@ -335,6 +341,69 @@ fn the_credential_is_removed_from_the_101_and_server_frames_pass_as_they_are() {
 }
 
 #[test]
+fn a_new_set_cookie_on_the_101_reaches_the_workload() {
+    let mut session = Session::start(true, 50, |tls, _| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    });
+    let head = session.handshake_with_credential();
+    // An `Authorization` route does not take over the `Cookie` header, so `Set-Cookie` on the `101`
+    // still reaches the workload.
+    assert_eq!(
+        header_value(&head, "set-cookie"),
+        Some("session=session-new-4567; Path=/")
+    );
+}
+
+#[test]
+fn a_cookie_route_removes_set_cookie_from_the_101() {
+    let handler = |tls: &mut UpstreamTls, _: &SeenRequest| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    };
+    let idle = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(true, 50, Route::Cookie, idle, handler);
+    let phantom = session.phantom.clone().unwrap();
+    let head = session.handshake(&format!("Cookie: session={phantom}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let seen = session.upstream.last_request();
+    assert_eq!(seen.header("cookie"), Some(format!("session={SECRET}")));
+    assert_eq!(header_value(&head, "set-cookie"), None);
+}
+
+#[test]
+fn a_rerouted_cookie_route_removes_set_cookie_from_the_101() {
+    let handler = |tls: &mut UpstreamTls, _: &SeenRequest| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    };
+    let idle = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(true, 50, Route::BackendCookie, idle, handler);
+    // The strip is unconditional, so the workload can send a made-up placeholder.
+    let head = session.handshake("Cookie: session=strands_box_workloadphantom; mine=1\r\n");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let seen = session.upstream.last_request();
+    assert_eq!(
+        seen.header("authorization"),
+        Some(format!("Bearer {SECRET}"))
+    );
+    assert_eq!(seen.header("cookie"), None);
+    assert_eq!(header_value(&head, "set-cookie"), None);
+}
+
+#[test]
 fn a_handshake_to_an_mcp_server_host_is_refused_with_403() {
     let mut session = Session::open(
         false,
@@ -388,6 +457,12 @@ fn secret(port: u16) -> Locator {
     Locator::parse_uri(&format!("env://{variable}")).unwrap()
 }
 
+/// An opaque route that places the secret in the `Cookie` header, whatever `_inject` says.
+fn cookie_route(pattern: DestinationPattern, locator: Locator, _inject: InjectMode) -> RouteSpec {
+    let inject = InjectMode::header("session={}", Some("Cookie".to_string())).unwrap();
+    RouteSpec::opaque(pattern, locator, inject)
+}
+
 fn controls(
     port: u16,
     route: fn(DestinationPattern, Locator, InjectMode) -> RouteSpec,
@@ -402,6 +477,20 @@ fn controls(
     let store = Arc::new(opened.into_vault());
     let controls = CapabilitySet::new(vec![CredentialCapability::new(destination(port), store)]);
     (controls, phantom)
+}
+
+/// One backend vault with the destination's placeholder in `Cookie` and the backend credential in `Authorization`.
+fn backend_cookie_controls(port: u16) -> (CapabilitySet, Option<String>) {
+    let cookie = InjectMode::header("session={}", Some("Cookie".to_string())).unwrap();
+    let bearer = InjectMode::header("Bearer {}", None).unwrap();
+    let placeholder = RouteSpec::strip_phantom(destination(port), cookie);
+    let backend = RouteSpec::box_owned(destination(port), secret(port), bearer);
+    let config = VaultConfig::new(Backend::local(), "tenant")
+        .route(placeholder)
+        .route(backend);
+    let store = Arc::new(Vault::open(config).unwrap().into_vault());
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(destination(port), store)]);
+    (controls, None)
 }
 
 #[test]

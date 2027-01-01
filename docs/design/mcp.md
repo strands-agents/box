@@ -376,7 +376,8 @@ a source consists of the request address and MCP session. Each call uses that so
 schema. Box selects a validated request schema and checks the call under the same policy lock.
 Selecting another unchanged catalog does not reinstall the policy or write a schema record.
 All sources share one policy history. Box writes no separate schema file, so each run learns the tools again. To read a server's action names and argument types before
-writing a rule, run `strands-box policy generate-schema`, which does the same generation offline.
+writing a rule, run `strands-box policy generate-schema`, which does the same generation offline. It
+starts each stdio server in that server's own sandbox, as a run does, but with no network.
 
 For the pages, the limits, and what happens when a server lists again, see [how Box discovers MCP
 tools](./mcp-discovery.md).

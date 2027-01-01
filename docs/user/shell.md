@@ -187,9 +187,10 @@ when { ["cd", "pwd", "ls", "cat", "grep", "head", "tail", "wc"].contains(context
 
 ## `shell:spawn`
 
-Decided once for each program the Shell does not implement, before Box starts it. A permit starts
-the program only under the rule in [Configuration](#configuration). `shell:spawn` has every field
-of `shell:exec`, with these differences:
+Decided once for each program the Shell does not implement, before Box starts it. A name the Shell
+implements, such as `seq`, is decided as `shell:exec`, so a `shell:spawn` rule never sees it. A
+permit starts the program only under the rule in [Configuration](#configuration). `shell:spawn` has
+every field of `shell:exec`, with these differences:
 
 | Field | Type | Present | Value |
 |---|---|---|---|
@@ -427,12 +428,20 @@ action permit when a tool grammar binds the file, and `program` is still the nam
 `curl` sends each request through the egress gateway, which decides `net:connect` and
 `http:request` ([how Box controls outbound traffic](../design/egress.md)). A request the gateway
 refuses makes `curl` exit `1` and print the reason, even with `-s`. A request the gateway doesn't
-refuse but can't complete makes `curl` exit `6` and print `curl: (6)` and the reason, unless `-s`
-hides errors.
+refuse but can't complete makes `curl` exit `6` and print `curl: (6)`, the step that failed, the
+host and port, and the [failure's category](egress.md#errors-and-exit-codes), unless `-s` hides errors:
+
+```text
+curl: (6) the egress gateway could not complete the request to docs.example.com:443: the host did not resolve
+```
+
+The failure message is built from fixed text and never carries the failure's own text, so no word
+a server chose reaches the agent through it. The full reason is on the box's stderr as `warning[B0501]`.
 
 A response body is at most [`limits.shell.max_output`](config.md#limits) bytes, 1 MiB by default.
 Past it, `curl` exits with status `6`, writes none of the body, and prints
-`curl: (6) response body too large` unless `-s` hides errors. The request was already sent, so
+`curl: (6) reading the response from <host>:<port> failed: the response was too large` unless
+`-s` hides errors. The request was already sent, so
 its effect at the server stays.
 
 ## Exit statuses
@@ -450,16 +459,25 @@ its effect at the server stays.
 | `126` | Policy refused the directory the alias was run from, it isn't a directory, or it is outside the hosted filesystem roots. Nothing ran. | `strands-box: error[B1202]: cannot start in <directory>: <error>` |
 | `126` | Policy refused the command. | `strands-shell: effect denied: policy denied this operation on '<program>'`, then `[policy: <id>]` or `[default-deny]`. A tool grammar action reads the same way. |
 | `126` | A tool grammar binds the program file, and Box refused the spawn before any rule decided it. | `strands-shell: effect denied: policy denied this operation on '<program>' [tool-grammar]: <reason>. No policy can permit it.` |
-| `126` | Policy permitted a program that a `[tool.<name>]` table names, and its arguments match no table's fixed arguments. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments`` |
-| `126` | Policy permitted a program that no `[tool.<name>]` table names, and no `exec` entry covers it, for example a program the agent installed during the run. | ``strands-shell: <program>: no tool runs <path>: no `[tool.<name>] command` matches this program and its leading arguments. The `[tool.<name>]` tables are fixed when the box starts, so a program created during the run runs only under an `[agent.filesystem] exec` entry`` |
+| `126` | Policy permitted a program that a `[tool.<name>]` table names, and its arguments match no table's fixed arguments. | ``strands-shell: <program>: no tool runs <program>: no `[tool.<name>] command` matches this program and its leading arguments`` |
+| `126` | Policy permitted a program that no `[tool.<name>]` table names, and no `exec` entry covers it, for example a program the agent installed during the run. | ``strands-shell: <program>: no tool runs <program>: no `[tool.<name>] command` matches this program and its leading arguments. The `[tool.<name>]` tables are fixed when the box starts, so a program created during the run runs only under an `[agent.filesystem] exec` entry`` |
 | `126` | The launch directory differs from the directory policy checked. Run the command again. | `strands-shell: <program>: the tool working directory does not match the policy-approved directory` |
 | `127` | The program is not in the Shell, and not on the `PATH`. A `PATH` set inside the box does not change where the box looks. | `strands-shell: <program>: command not found`. For a bare name, then ``strands-shell: <program>: no tool in this box has this name, and no file of this name is on the PATH that `box run` started with. A PATH set inside the box does not change where the box looks`` |
+| `153` | The program ran, wrote more than 64 MiB to stdout or to stderr, and Box ended it. None of its output returns, but what it did before then stays, so check its effects before you run it again. To produce more, have the tool write the file itself. See [the limit](config.md#limits). | `strands-shell: <program>: <stdout or stderr> exceeded the 64 MiB limit, so Box ended the program` |
 | Any other | The command's own status. A refused file operation fails the command that made it, for example `cat` with `1`. | `policy denied this operation on '<path>'`, then `[policy: <id>]` or `[default-deny]` |
 | Any other | The path changed between the check and the operation, for example a directory was swapped for a symlink. The Shell refuses rather than act on a file policy didn't judge. Run the command again. | `strands-shell: <command>: filesystem identity changed during effect admission` |
 | Any other | The operation reaches a configured tool command or its ancestor. Select another path. | `<path>: is a configured tool command or its ancestor, which this run does not allow to change` |
 | Any other | The directory contains a hard-link alias for a configured command. Select a directory without the alias. | `<path>: contains a hard link to a configured tool command, so this mutation is not allowed` |
 | Any other | Box cannot complete its directory scan. [Check the reported cause and scan constraints](config.md#configured-command-integrity). | `<path>: cannot finish checking for configured tool command hard links: <cause>` |
 | Any other | The operation would change an installed Box program or an enclosing path. [Update the installation between runs](config.md#installation-integrity). | `<path>: cannot change a trusted Box executable or its path` |
+
+Box decides a bare name that it finds nowhere as `shell:exec`. It decides any other program that the
+Shell does not implement as `shell:spawn`, or as the grammar action when a tool grammar binds the
+program. A refusal exits `126`. A program found nowhere exits `127` when policy lets the command go
+ahead. A workload can therefore learn whether a bare name is on the [`PATH`](#path) that `box run`
+started with, from the status or from the message, unless both cases give the same status and
+message. This applies to a name that the Shell does not implement and that no `[tool.<name>]`
+answers to.
 
 ## See also
 
