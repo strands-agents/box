@@ -465,21 +465,19 @@ fn compile_once(
     let logins = settings.saved_logins.get_or_insert_with(|| {
         SavedLogins::read(&layers, host, |file| sources.check_settings(file))
     });
-    let (mut resolved, launchers) =
-        source
-            .profile
-            .resolve_layers(&logins.routed(&layers), &packs_at, &mut sources, &inputs)?;
-    resolved.login_folders = logins.folders();
     let mut roots = vec![workspace.to_path_buf(), storage.clone()];
     roots.extend(host.box_homes());
-    logins
-        .guard(&layers, &resolved, &roots, &host.home)
-        .map_err(|reason| Error::Profile {
-            path: source.profile.path.clone(),
-            line: None,
-            reason,
+    let refused = |reason| Error::Profile {
+        path: source.profile.path.clone(),
+        line: None,
+        reason,
+    };
+    let (mut resolved, launchers) =
+        logins.resolve(&layers, &roots, &host.home, refused, |layers| {
+            source
+                .profile
+                .resolve_layers(layers, &packs_at, &mut sources, &inputs)
         })?;
-    resolved.optional_routes.logins_left_out = logins.left_out.clone();
     let saved_logins = logins.clone();
     if let Some(observations) = settings.observations.as_deref_mut() {
         observations.resolved_packs(&layers, &launchers, &resolved.servers);

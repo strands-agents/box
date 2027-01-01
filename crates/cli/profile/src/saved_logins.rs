@@ -54,7 +54,7 @@ pub struct SavedLogins {
     /// Each provider that has a key.
     providers: BTreeSet<String>,
     /// Why each other login stays out of the box, one line each.
-    pub left_out: Vec<String>,
+    left_out: Vec<String>,
 }
 
 /// Refuse what only `box`'s own packs hold, so that no other file sends a saved key to a host of
@@ -271,9 +271,30 @@ impl SavedLogins {
         taking.collect()
     }
 
+    /// What `resolve` makes of `layers`, where each such route takes its key and the run keeps the box's
+    /// shell from the database, or the error that `refused` makes of why the run may take no saved key.
+    ///
+    /// The one way to a [`Resolved`] with a saved key, so that no caller leaves a check out. `roots` are the
+    /// folders that the box can write beside its grants.
+    pub fn resolve<T, E>(
+        &self,
+        layers: &[Layer],
+        roots: &[PathBuf],
+        home: &Path,
+        refused: impl FnOnce(String) -> E,
+        resolve: impl FnOnce(&[Layer]) -> Result<(Resolved, T), E>,
+    ) -> Result<(Resolved, T), E> {
+        let (mut resolved, rest) = resolve(&self.routed(layers))?;
+        self.guard(layers, &resolved, roots, home)
+            .map_err(refused)?;
+        resolved.login_folders = self.folders();
+        resolved.optional_routes.logins_left_out = self.left_out.clone();
+        Ok((resolved, rest))
+    }
+
     /// `layers`, and after the profile a layer that gives each such route its key: the secret source,
     /// and the `secret` that names it.
-    pub fn routed(&self, layers: &[Layer]) -> Vec<Layer> {
+    fn routed(&self, layers: &[Layer]) -> Vec<Layer> {
         let mut routed = layers.to_vec();
         let secrets: serde_json::Map<_, _> = self
             .routes(layers)
@@ -301,7 +322,7 @@ impl SavedLogins {
     /// Say why `resolved` may take no saved key: a route that is not as `box` ships it, a reference
     /// that `box` did not write, or a way from one of `roots` or a grant to the folder of the
     /// database.
-    pub fn guard(
+    fn guard(
         &self,
         layers: &[Layer],
         resolved: &Resolved,
@@ -351,7 +372,7 @@ impl SavedLogins {
     }
 
     /// The folder of the database, as written and with each link followed.
-    pub fn folders(&self) -> Vec<String> {
+    fn folders(&self) -> Vec<String> {
         let files = [self.database.clone(), resolved(&self.database)];
         let folders = files.iter().filter_map(|file| file.parent());
         let mut folders: Vec<String> = folders.map(|one| one.display().to_string()).collect();
