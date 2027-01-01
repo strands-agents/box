@@ -231,14 +231,14 @@ impl OutputState {
         if let Some(mode) = self.alternate {
             output.extend_from_slice(format!("\x1b[?{mode}h\x1b[<u").as_bytes());
         }
+        if self.keypad {
+            output.extend_from_slice(b"\x1b=");
+        }
         for (mode, on) in SHELL_MODES.iter().zip(self.shell) {
             if let Some(on) = on {
                 let action = if on { 'h' } else { 'l' };
                 output.extend_from_slice(format!("\x1b[?{mode}{action}").as_bytes());
             }
-        }
-        if self.keypad {
-            output.extend_from_slice(b"\x1b=");
         }
         output.extend_from_slice(&self.other_keys);
         output.extend_from_slice(&self.cursor_style);
