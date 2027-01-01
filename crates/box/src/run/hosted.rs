@@ -90,6 +90,10 @@ pub(crate) struct Attachment {
 
     /// Every variable a route provisions, placed in every process the box starts.
     pub(crate) phantoms: Vec<credential::ProvisionedVariable>,
+
+    /// This run's mark, which the sandbox of the agent, each tool, and each stdio MCP server carries.
+    #[cfg(target_os = "macos")]
+    pub(crate) run_mark: containment::RunMark,
 }
 
 /// One opened public trust bundle and the bytes read from that identity.
@@ -479,7 +483,7 @@ pub(crate) struct McpLeafLauncher {
         all(target_os = "linux", feature = "native-filesystem-policy")
     ))]
     registration: Option<super::native_enforcement::Registration>,
-    attachment: Attachment,
+    pub(super) attachment: Attachment,
     layout: BoxRoot,
     record: Record,
     approved: Arc<ApprovedReach>,
@@ -718,6 +722,10 @@ pub(crate) struct HostedBox {
 
     #[cfg(test)]
     history_test_failure: Option<(bool, &'static str)>,
+
+    /// How long the broker, and then the run's programs, may each take to end.
+    #[cfg(target_os = "macos")]
+    end_limit: std::time::Duration,
 
     /// This box's collector. Dropped after the gateway, and the drain that precedes teardown is
     /// what exports; a verdict taken after it reaches no target.
@@ -959,6 +967,9 @@ impl HostedBox {
         );
         // Drawn before the limit is raised, so a failed draw leaves the process as it was.
         let caller = CallerToken::draw()?;
+        // Here too: a macOS that cannot find a run's processes starts no box.
+        #[cfg(target_os = "macos")]
+        let run_mark = containment::RunMark::draw()?;
         // The gateway holds descriptors in this process for every connection in flight, so every
         // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
         // server start with the limit the box started with. The raise stays after the secret reads,
@@ -1054,6 +1065,8 @@ impl HostedBox {
             telemetry_port,
             trust_bundle,
             phantoms: workload_environment,
+            #[cfg(target_os = "macos")]
+            run_mark,
         };
         let launched = |server: &crate::record::config::mcp::McpServer| match record
             .contained_mcp
@@ -1171,6 +1184,8 @@ impl HostedBox {
             _history_flusher: Some(history_flusher),
             #[cfg(test)]
             history_test_failure: None,
+            #[cfg(target_os = "macos")]
+            end_limit: END_LIMIT,
             _collector: collector,
             attachment,
             approved,
@@ -1209,11 +1224,37 @@ impl HostedBox {
         &self.approved
     }
 
-    /// Stop every event producer before the final history flush.
-    pub(crate) fn shutdown(&mut self) -> Result<(), BoxError> {
+    /// End every program of this run, and call `ended` when a signal may end the box again.
+    fn end_programs(&mut self, ended: impl FnOnce()) -> Result<(), BoxError> {
+        // On Linux they end with their process namespaces.
+        #[cfg(target_os = "macos")]
+        if let Some(broker) = &mut self.broker {
+            let (mark, limit) = (self.attachment.run_mark, self.end_limit);
+            // The broker starts every tool and MCP server, and ends each with a grace of its own. One that
+            // still runs a script at the limit starts nothing after this.
+            if let Some(discovery) = &self.discovery {
+                discovery.close();
+            }
+            let stopped = broker.stop_within(limit);
+            let mut programs = end_outlived(mark, limit, ended);
+            if !stopped {
+                drop(self.broker.take());
+                drop(self.discovery.take());
+                programs = with_shutdown(programs, end_outlived(mark, limit, || {}));
+            }
+            return programs;
+        }
+        ended();
+        Ok(())
+    }
+
+    /// End the run's programs, call `programs_ended`, before which a signal must not end the box, and stop
+    /// every event producer before the final history flush.
+    pub(crate) fn shutdown(&mut self, programs_ended: impl FnOnce()) -> Result<(), BoxError> {
         *RUNNING_POLICY
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        let programs = self.end_programs(programs_ended);
         if let Some(discovery) = &self.discovery {
             discovery.close();
         }
@@ -1242,7 +1283,27 @@ impl HostedBox {
                 None => Ok(()),
             },
         );
-        with_shutdown(native, history)
+        with_shutdown(programs, with_shutdown(native, history))
+    }
+
+    /// `launched`, for the moment that the agent runs as process `agent`, after a check that the box finds
+    /// the run's mark on it; a miss ends the run at once, because the end of the run could find nothing.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_mark_check(
+        &self,
+        agent: u32,
+        launched: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce() + Send + 'static {
+        let mark = self.attachment.run_mark;
+        let registry = self.discovery.as_ref().map(|host| host.registry());
+        move || {
+            if let Err(source) = mark.require_on(agent)
+                && let Some(registry) = registry
+            {
+                registry.fatal(crate::error::SuperviseError::Outlived { source }.into());
+            }
+            launched();
+        }
     }
 
     fn stop_native(&mut self) -> Result<(), BoxError> {
@@ -1291,6 +1352,58 @@ impl HostedBox {
     }
 }
 
+/// How long the programs of one box may take to end.
+#[cfg(target_os = "macos")]
+pub(crate) const END_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End each program whose sandbox carries `mark`, once the process groups of its box are gone, call `ended`,
+/// and name the programs to the operator, which can wait for as long as nobody reads stderr.
+#[cfg(target_os = "macos")]
+pub(crate) fn end_outlived(
+    mark: containment::RunMark,
+    limit: std::time::Duration,
+    ended: impl FnOnce(),
+) -> Result<(), BoxError> {
+    let programs = mark.end_processes(limit);
+    ended();
+    let programs = programs.map_err(|source| crate::error::SuperviseError::Outlived { source })?;
+    if !programs.is_empty() {
+        ::diagnostics::diag!(B1009, "{}", outlived_note(&programs));
+    }
+    Ok(())
+}
+
+/// The note for the programs in `ended`: how many of each name the box had to end.
+#[cfg(target_os = "macos")]
+fn outlived_note(ended: &std::collections::BTreeMap<String, usize>) -> String {
+    /// How many program names one note states.
+    const NAMES: usize = 5;
+
+    let total: usize = ended.values().sum();
+    // The workload chooses the names, so each is quoted, with its control characters escaped.
+    let mut names: Vec<String> = ended
+        .iter()
+        .take(NAMES)
+        .map(|(name, count)| match count {
+            1 => format!("{name:?}"),
+            count => format!("{name:?} ({count})"),
+        })
+        .collect();
+    if ended.len() > NAMES {
+        names.push(format!("and {} more", ended.len() - NAMES));
+    }
+    let programs = if total == 1 {
+        "program that was"
+    } else {
+        "programs that were"
+    };
+    format!(
+        "box stopped {total} {programs} still running when the run ended: {}. To keep a program \
+         running, start it outside the box",
+        names.join(", ")
+    )
+}
+
 /// Refuse the grammar on `[tool.<label>]` unless its `program`, found on `search_path`, is the file
 /// that `command` opened.
 fn program_finds_command(
@@ -1332,7 +1445,7 @@ fn program_finds_command(
 
 impl Drop for HostedBox {
     fn drop(&mut self) {
-        if let Err(error) = self.shutdown() {
+        if let Err(error) = self.shutdown(|| {}) {
             ::diagnostics::diag!(B1001, "shutdown failed: {error}");
         }
     }
@@ -2393,7 +2506,7 @@ when temporal {
             "the hosted engine is still shared"
         );
         hosted
-            .shutdown()
+            .shutdown(|| {})
             .expect("explicit hosted shutdown succeeds");
     }
 
@@ -2502,7 +2615,9 @@ when temporal {
                 .attempts,
             0
         );
-        hosted.shutdown().expect("explicit hosted shutdown flushes");
+        hosted
+            .shutdown(|| {})
+            .expect("explicit hosted shutdown flushes");
         assert!(
             !allows_write(&recover_copy("after.redb")),
             "shutdown must persist the read before engine Drop"
@@ -2516,7 +2631,7 @@ when temporal {
             1,
             "shutdown must release every producer and timer reference"
         );
-        hosted.shutdown().expect("shutdown is idempotent");
+        hosted.shutdown(|| {}).expect("shutdown is idempotent");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2577,6 +2692,174 @@ when temporal {
             processes_exit(&workload.pids).await,
             "the workload must be gone"
         );
+    }
+
+    /// **A box that does not find its run's mark on the running agent ends the run at once**: here the
+    /// agent's sandbox carries another mark, so the end of the run could find no program of it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_without_the_runs_mark_ends_the_run_at_its_start() {
+        let _supervising = SIGNALS.lock().await;
+        let (_operator, root, mut hosted, boundary, _) = workload_boundary("sleep 30");
+        hosted.attachment.run_mark = containment::RunMark::draw().expect("another mark");
+        let contained = crate::run::contain::supervise::Contained::testing_spawn_contained(
+            boundary, &root, hosted,
+        )
+        .await
+        .expect("the agent starts");
+        let error = tokio::time::timeout(std::time::Duration::from_secs(20), contained.wait())
+            .await
+            .expect("the run ends before its agent")
+            .expect_err("the run fails");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("which programs belong to the run"),
+            "{error}"
+        );
+    }
+
+    /// A program outside every process group of the run, in a sandbox that carries the run's mark.
+    #[cfg(target_os = "macos")]
+    fn program_of_the_run(mark: containment::RunMark) -> std::process::Child {
+        use std::io::BufRead as _;
+
+        let mark = serde_json::to_string(&mark).expect("the mark");
+        let [first, second]: [u64; 2] = serde_json::from_str(&mark).expect("its bits");
+        let profile = format!(
+            "(version 1)(allow default)(deny mach-lookup)\
+             (allow mach-lookup (global-name \"strands-box-{first:016x}{second:016x}\"))"
+        );
+        let mut program = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", "echo ready; exec sleep 20"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("a program in the run's sandbox");
+        let mut said = String::new();
+        std::io::BufReader::new(program.stdout.take().expect("its output"))
+            .read_line(&mut said)
+            .expect("the program is in its sandbox");
+        assert_eq!(said, "ready\n");
+        program
+    }
+
+    /// **A broker that does not stop in time gets a second look after it**, which ends a program whose start
+    /// was still under way at the first one, and the run fails when it has no time to see it gone.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_that_starts_late_under_a_slow_broker_ends_with_the_run() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        hosted.end_limit = std::time::Duration::ZERO;
+        let mark = hosted.attachment.run_mark;
+        let mut program = None;
+        let error = hosted
+            .shutdown(|| program = Some(program_of_the_run(mark)))
+            .expect_err("the second look has no time either");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
+        let mut program = program.expect("the first look is over");
+        // A killed child can be collected only a moment after it is gone, and this one sleeps for 20 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut ended = None;
+        while ended.is_none() && std::time::Instant::now() < deadline {
+            ended = program.try_wait().expect("poll the program");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = program.kill();
+        program.wait().expect("the program is collected");
+        assert!(ended.is_some(), "the program outlived the shutdown");
+    }
+
+    /// **A script that outlasts its run starts no tool**, because a second signal can end the box before
+    /// it looks for programs again.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_that_outlasts_its_run_starts_no_tool() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        let registry = hosted.discovery.as_ref().expect("discovery").registry();
+        let tool = crate::run::broker::shell::within(
+            telemetry::DecisionRecorder::discarding().request_context(),
+            registry,
+            Arc::new(|_| {
+                Box::pin(async {
+                    Ok(box_shell::HostSpawnOutcome {
+                        status: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }),
+        );
+        let start = || {
+            tool(box_shell::HostSpawn {
+                program: PathBuf::from("/usr/bin/true"),
+                invoked: PathBuf::from("true"),
+                args: Vec::new(),
+                cwd: PathBuf::from("/"),
+                stdin: None,
+            })
+        };
+        start().await.expect("the script of a live run starts one");
+        let mut late = None;
+        let shutdown = hosted.shutdown(|| {
+            let runtime = tokio::runtime::Handle::current();
+            late = Some(tokio::task::block_in_place(|| runtime.block_on(start())));
+        });
+        shutdown.expect("the run ends");
+        let late = late.expect("the programs ended");
+        assert!(late.is_err(), "a tool started after the run ended");
+    }
+
+    /// **A second signal can end the box again also when a program stays**, because the rest of the shutdown
+    /// can wait for long.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_look_for_programs_still_gives_the_signals_back() {
+        let (_operator, _root, mut hosted, _boundary, _pids) = workload_boundary("exit 0");
+        hosted.end_limit = std::time::Duration::ZERO;
+        let mut left = program_of_the_run(hosted.attachment.run_mark);
+        let mut given_back = false;
+        let shutdown = hosted.shutdown(|| given_back = true);
+        let _ = left.kill();
+        left.wait().expect("the program is collected");
+        shutdown.expect_err("the look has no time to see it gone");
+        assert!(given_back);
+    }
+
+    /// **A run that cannot end each program it started fails, although its agent succeeded**: with no
+    /// time for a second look, one program in the run's sandbox is still there at the limit.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_program_left_at_the_end_overrides_a_successful_workload_exit() {
+        let mut left = None;
+        let workload = supervised_workload_with(
+            r#"printf '%s' "$$" > "$1"; while [ ! -e "$1.finished" ]; do sleep 0.01; done; exit 0"#,
+            1,
+            |hosted| {
+                hosted.end_limit = std::time::Duration::ZERO;
+                left = Some(program_of_the_run(hosted.attachment.run_mark));
+            },
+        )
+        .await;
+        std::fs::write(
+            workload
+                ._operator
+                .path()
+                .join("scratch/workload.pids.finished"),
+            b"finish",
+        )
+        .expect("let the workload exit successfully");
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            workload.contained.wait(),
+        )
+        .await
+        .expect("the run shuts down")
+        .expect_err("a program that is left must override exit zero");
+        let mut left = left.expect("the program");
+        let _ = left.kill();
+        left.wait().expect("the program is collected");
+        assert_eq!(error.code(), ::diagnostics::Code::B1010.into(), "{error}");
     }
 
     #[test]
@@ -3231,6 +3514,38 @@ while :; do :; done"#
         configure: impl FnOnce(&mut HostedBox),
     ) -> SupervisedWorkload {
         let supervising = SIGNALS.lock().await;
+        let (operator, _, mut hosted, boundary, pid_path) = workload_boundary(script);
+        configure(&mut hosted);
+        let contained =
+            crate::run::contain::supervise::Contained::testing_spawn_uncontained(boundary, hosted)
+                .await
+                .expect("the supervised workload starts");
+        let pids = wait_for_pids(&pid_path, pid_count)
+            .await
+            .expect("the supervised workload writes its process ids");
+        assert!(
+            pids.iter().copied().all(process_exists),
+            "the workload's processes must be live before the check: {pids:?}"
+        );
+        SupervisedWorkload {
+            _supervising: supervising,
+            _operator: operator,
+            contained,
+            pids,
+        }
+    }
+
+    /// A box whose agent runs `script`, the agent's boundary, and the file for the script's PIDs.
+    #[cfg(unix)]
+    fn workload_boundary(
+        script: &str,
+    ) -> (
+        tempfile::TempDir,
+        BoxRoot,
+        HostedBox,
+        Boundary,
+        std::path::PathBuf,
+    ) {
         let operator = tempfile::tempdir().expect("operator home");
         let root = crate::record::layout::testing::box_root(operator.path(), "codex");
         let mut record = record(&root);
@@ -3249,8 +3564,7 @@ while :; do :; done"#
         ];
         agent.filesystem.read = vec![scratch.clone()];
         agent.filesystem.write = vec![scratch.clone()];
-        let mut hosted = open_hosted(&operator, &root, &record);
-        configure(&mut hosted);
+        let hosted = open_hosted(&operator, &root, &record);
         let boundary = crate::test_support::with_operator_home(operator.path(), || {
             Boundary::translate(
                 record.agent.as_ref().expect("the agent"),
@@ -3273,23 +3587,7 @@ while :; do :; done"#
             )
         })
         .expect("the workload boundary translates");
-        let contained =
-            crate::run::contain::supervise::Contained::testing_spawn_uncontained(boundary, hosted)
-                .await
-                .expect("the supervised workload starts");
-        let pids = wait_for_pids(&pid_path, pid_count)
-            .await
-            .expect("the supervised workload writes its process ids");
-        assert!(
-            pids.iter().copied().all(process_exists),
-            "the workload's processes must be live before the check: {pids:?}"
-        );
-        SupervisedWorkload {
-            _supervising: supervising,
-            _operator: operator,
-            contained,
-            pids,
-        }
+        (operator, root, hosted, boundary, pid_path)
     }
 
     /// **A setup failure after spawn ends the whole workload process group.** Every post-spawn
@@ -3611,6 +3909,30 @@ while :; do :; done"#
         found
     }
 
+    /// **The note counts the programs, names each kind once, escapes what the workload could put in a
+    /// name, and stays one short line** however many kinds there were.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_note_on_outlived_programs_names_each_kind_once_and_stays_short() {
+        let note = |ended: &str| {
+            let mut counted = std::collections::BTreeMap::new();
+            for name in ended.split(' ') {
+                *counted.entry(name.to_string()).or_default() += 1;
+            }
+            outlived_note(&counted)
+        };
+        assert_eq!(
+            note("a\u{1b}[2Jb"),
+            "box stopped 1 program that was still running when the run ended: \"a\\u{1b}[2Jb\". To keep a \
+             program running, start it outside the box"
+        );
+        assert_eq!(
+            note("a b b b c d e f g"),
+            "box stopped 9 programs that were still running when the run ended: \"a\", \"b\" (3), \"c\", \
+             \"d\", \"e\", and 2 more. To keep a program running, start it outside the box"
+        );
+    }
+
     /// A selection attachment: only its `telemetry_port` reaches tool selection.
     fn selection_attachment() -> Attachment {
         Attachment {
@@ -3619,6 +3941,8 @@ while :; do :; done"#
             telemetry_port: 44318,
             trust_bundle: None,
             phantoms: Vec::new(),
+            #[cfg(target_os = "macos")]
+            run_mark: containment::RunMark::draw().expect("a mark"),
         }
     }
 

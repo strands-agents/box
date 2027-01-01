@@ -251,6 +251,8 @@ These apply only when native filesystem policy is on. See
 | `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
 | `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
 | `B1008` | error | Copying a standard stream that was redirected to a file failed, so part of the input or output is missing. | Correct the error that the text names, such as a full disk, and run again. See [redirected input and output](config.md#redirected-input-and-output). |
+| `B1009` | note | On macOS, some programs were still running when the run ended, so the box stopped them. | If you need one of them to keep running, start it outside the box. |
+| `B1010` | error | On macOS, the box could not stop every program that the run started, or could not look for them. | When the text lists programs that are still running, end them in Activity Monitor. They keep their sandbox until then. If this happens again, report it with the full stderr of the run. |
 
 <a id="b11"></a>
 

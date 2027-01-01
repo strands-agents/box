@@ -170,6 +170,8 @@ codes! {
     B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
     B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
     B1008 => strands_box error, "failed copies of redirected streams", "Copying a standard stream that was redirected to a file failed, so part of the input or output is missing.";
+    B1009 => strands_box note, "programs that still ran at the end", "On macOS, some programs were still running when the run ended, so the box stopped them.";
+    B1010 => strands_box error, "programs that outlived the run", "On macOS, the box could not stop every program that the run started, or could not look for them.";
     // Box: broker connections.
     B1101 => strands_box warning, "rejected broker clients", "The broker rejected a client of its socket.";
     B1102 => strands_box warning, "failed broker clients", "Serving a client of the broker's socket failed.";

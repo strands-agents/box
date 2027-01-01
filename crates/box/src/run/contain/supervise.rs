@@ -538,6 +538,20 @@ impl Contained {
         })
     }
 
+    /// Spawn a workload in its sandbox, for a test.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn testing_spawn_contained(
+        boundary: Boundary,
+        layout: &BoxRoot,
+        hosted: crate::run::hosted::HostedBox,
+    ) -> Result<Self, BoxError> {
+        let mut signals = Signals::listen()?;
+        // Tests share the host's process-wide signal handlers.
+        signals.restore_default = false;
+        let signals = Some(signals);
+        Self::spawn_with(boundary, layout, hosted, false, None, signals, || {}).await
+    }
+
     /// The one spawn body.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
@@ -737,6 +751,8 @@ impl Contained {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let launched = hosted.with_mark_check(group.leader, launched);
         // The one reader of the setup status, started once per spawn.
         #[cfg(unix)]
         if let Err(error) = trampoline.watch_launch(launched) {
@@ -766,8 +782,8 @@ impl Contained {
         })
     }
 
-    /// Wait for the workload, forwarding `SIGINT` and stopping it on `SIGTERM` or `SIGHUP`, and
-    /// report its exit code.
+    /// Wait for the workload, forwarding `SIGINT` and stopping it on `SIGTERM`, `SIGHUP`, or
+    /// `SIGQUIT`, and report its exit code.
     pub(crate) async fn wait(mut self) -> Result<ExitCode, BoxError> {
         // Release the box's copy of the status pipe first: until it is closed the
         // read below would block on the box itself.
@@ -794,11 +810,15 @@ impl Contained {
             Some(terminal) => terminal.restore(),
             None => Ok(()),
         };
-        let _shutdown_signals = self.signals.arm_shutdown();
-        // Every process of the workload is gone, and Core's shutdown messages come after its output.
+        let mut _shutdown_signals = None;
         #[cfg(unix)]
-        let mut lost = self.copies.finish();
-        let shutdown_result = self.hosted.shutdown();
+        let mut lost = Vec::new();
+        let shutdown_result = self.hosted.shutdown(|| {
+            _shutdown_signals = Some(self.signals.arm_shutdown());
+            // Every process of the workload is gone, and Core's shutdown messages come after its output.
+            #[cfg(unix)]
+            lost.extend(self.copies.finish());
+        });
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
         let diagnostics_result = match self.diagnostics.as_mut() {
@@ -1279,6 +1299,9 @@ fn captured_status(status: ExitStatus) -> i32 {
 /// The signals the box answers for its workload, listened for before the workload exists.
 pub(crate) struct Signals {
     restore_default: bool,
+    /// The signal that ended the workload; its default action stays after the shutdown.
+    #[cfg(unix)]
+    stopped_by: Option<libc::c_int>,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -1286,6 +1309,9 @@ pub(crate) struct Signals {
     /// Absent when the box inherited an ignored `SIGHUP`, as under `nohup`.
     #[cfg(unix)]
     hangup: Option<tokio::signal::unix::Signal>,
+    /// Absent when the box inherited an ignored `SIGQUIT`, as from a script's `&`.
+    #[cfg(unix)]
+    quit: Option<tokio::signal::unix::Signal>,
 }
 
 impl Signals {
@@ -1296,16 +1322,18 @@ impl Signals {
             let listen = |kind: SignalKind| {
                 signal(kind).map_err(|source| BoxError::from(SuperviseError::Signal { source }))
             };
-            let hangup = if is_ignored(libc::SIGHUP) {
-                None
-            } else {
-                Some(listen(SignalKind::hangup())?)
+            let unless_ignored = |kind: SignalKind| {
+                (!is_ignored(kind.as_raw_value()))
+                    .then(|| listen(kind))
+                    .transpose()
             };
             Ok(Self {
                 restore_default: true,
+                stopped_by: None,
                 interrupt: listen(SignalKind::interrupt())?,
                 terminate: listen(SignalKind::terminate())?,
-                hangup,
+                hangup: unless_ignored(SignalKind::hangup())?,
+                quit: unless_ignored(SignalKind::quit())?,
             })
         }
         #[cfg(not(unix))]
@@ -1323,6 +1351,7 @@ impl Signals {
                 Some(libc::SIGINT),
                 Some(libc::SIGTERM),
                 self.hangup.as_ref().map(|_| libc::SIGHUP),
+                self.quit.as_ref().map(|_| libc::SIGQUIT),
             ];
             for signal in signals.into_iter().flatten() {
                 // SAFETY: zeroed storage is a valid action with no flags.
@@ -1332,7 +1361,9 @@ impl Signals {
                 unsafe { libc::sigemptyset(&mut action.sa_mask) };
                 let mut previous = std::mem::MaybeUninit::uninit();
                 // SAFETY: a valid signal and action atomically replace and save the old disposition.
-                if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } == 0 {
+                if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } == 0
+                    && self.stopped_by != Some(signal)
+                {
                     // SAFETY: a successful sigaction initialized the complete previous action.
                     guard
                         .previous
@@ -1343,37 +1374,44 @@ impl Signals {
         guard
     }
 
-    /// Wait for the leader, forwarding `SIGINT` to its group and stopping the group on `SIGTERM`
-    /// or `SIGHUP`.
+    /// Wait for the leader, forwarding `SIGINT` to its group and stopping the group on `SIGTERM`,
+    /// `SIGHUP`, or `SIGQUIT`.
     async fn wait_forwarding(&mut self, group: &mut ProcessGroup) -> Result<ExitStatus, BoxError> {
         #[cfg(unix)]
         {
-            loop {
-                let hangup = async {
-                    match self.hangup.as_mut() {
-                        Some(hangup) => hangup.recv().await,
-                        None => std::future::pending().await,
-                    }
-                };
+            self.stopped_by = loop {
                 tokio::select! {
                     status = group.wait() => return status,
                     received = self.interrupt.recv() => {
                         if received.is_none() {
-                            return group.wait().await;
+                            break None;
                         }
                         group.signal(libc::SIGINT)?;
                     }
-                    received = self.terminate.recv() => {
-                        return ended_by(received, libc::SIGTERM, self.restore_default, group).await;
-                    }
-                    received = hangup => return ended_by(received, libc::SIGHUP, self.restore_default, group).await,
+                    received = self.terminate.recv() => break received.map(|()| libc::SIGTERM),
+                    received = delivery(&mut self.hangup) => break received.map(|()| libc::SIGHUP),
+                    received = delivery(&mut self.quit) => break received.map(|()| libc::SIGQUIT),
                 }
+            };
+            // `stop` ends the group, so the status is its `SIGTERM` or `SIGKILL` death for each signal.
+            match self.stopped_by {
+                Some(_) => group.stop().await,
+                None => group.wait().await,
             }
         }
         #[cfg(not(unix))]
         {
             group.wait().await
         }
+    }
+}
+
+/// The next delivery to `listener`, which never comes when there is none.
+#[cfg(unix)]
+async fn delivery(listener: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+    match listener {
+        Some(listener) => listener.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1403,29 +1441,6 @@ impl Drop for ShutdownSignals {
             unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
         }
     }
-}
-
-/// The workload's own status once the box has been told to end by `signal`: `stop` ends the
-/// group, so the status is its `SIGTERM` or `SIGKILL` death for either signal, and the signal's
-/// default action is restored so a second delivery during teardown ends the box.
-#[cfg(unix)]
-async fn ended_by(
-    received: Option<()>,
-    signal: libc::c_int,
-    restore_default: bool,
-    group: &mut ProcessGroup,
-) -> Result<ExitStatus, BoxError> {
-    if received.is_none() {
-        return group.wait().await;
-    }
-    let status = group.stop().await;
-    // SAFETY: restoring the default disposition of a signal this process listened for.
-    if restore_default {
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-        }
-    }
-    status
 }
 
 /// The workload's exit code, or `128 + signal` when it died from one.
@@ -1730,33 +1745,36 @@ mod tests {
         (group, pids)
     }
 
-    /// **An inherited ignored `SIGHUP` stays ignored.** A box started under `nohup` must not stop
-    /// its workload on the hangup its parent told it to ignore, so no listener is installed.
+    /// **An inherited ignored `SIGHUP` or `SIGQUIT` stays ignored.** A box started under `nohup`, or by
+    /// a script's `&`, must not stop its workload on the signal its parent told it to ignore, so no
+    /// listener is installed.
     #[tokio::test]
-    async fn an_inherited_ignored_hangup_installs_no_listener() {
+    async fn an_inherited_ignored_signal_installs_no_listener() {
         let _signals = SIGNALS.lock().await;
+        let ignored = [libc::SIGHUP, libc::SIGQUIT];
         // SAFETY: a zeroed `sigaction` is a valid value; the previous disposition is saved and
         // restored before the lock drops.
-        let previous = unsafe {
+        let previous = ignored.map(|signal| unsafe {
             let mut previous: libc::sigaction = std::mem::zeroed();
-            assert_eq!(
-                libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut previous),
-                0
-            );
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut previous), 0);
+            libc::signal(signal, libc::SIG_IGN);
             previous
-        };
+        });
 
         let listening = Signals::listen();
 
-        // SAFETY: restoring the disposition read above.
-        unsafe {
-            libc::sigaction(libc::SIGHUP, &previous, std::ptr::null_mut());
+        for (signal, previous) in ignored.into_iter().zip(&previous) {
+            // SAFETY: restoring the disposition read above.
+            unsafe { libc::sigaction(signal, previous, std::ptr::null_mut()) };
         }
         let signals = listening.expect("the box listens");
         assert!(
             signals.hangup.is_none(),
             "an ignored SIGHUP gets no listener"
+        );
+        assert!(
+            signals.quit.is_none(),
+            "an ignored SIGQUIT gets no listener"
         );
     }
 
@@ -1922,10 +1940,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_shutdown_preserves_the_hosts_signal_handlers() {
+    async fn only_a_run_that_owns_its_signals_keeps_the_default_action_of_the_one_that_ended_it() {
         let _signals = SIGNALS.lock().await;
-        let _listening = Signals::listen().unwrap();
-        for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut signals = Signals::listen().unwrap();
+        for (signal, owned) in [
+            (libc::SIGTERM, false),
+            (libc::SIGHUP, false),
+            (libc::SIGQUIT, false),
+            (libc::SIGTERM, true),
+            (libc::SIGHUP, true),
+            (libc::SIGQUIT, true),
+        ] {
+            // `nohup` takes one listener away, and a script's `&` the other.
+            if signal == libc::SIGHUP && signals.hangup.is_none()
+                || signal == libc::SIGQUIT && signals.quit.is_none()
+            {
+                continue;
+            }
+            signals.restore_default = owned;
             // SAFETY: initialized sigaction storage and a null action only read the disposition.
             let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
             assert_eq!(
@@ -1935,11 +1967,12 @@ mod tests {
             let mut command = Command::new("/bin/sleep");
             command.arg("60");
             let mut group = ProcessGroup::spawn(command).await.unwrap();
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                ended_by(Some(()), signal, false, &mut group),
-            )
-            .await;
+            // SAFETY: the listener above holds this signal's action, which only queues the signal.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), signals.wait_forwarding(&mut group))
+                    .await;
+            drop(signals.arm_shutdown());
             // SAFETY: read the resulting disposition, then restore the saved action before assertions.
             let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
             unsafe {
@@ -1947,7 +1980,12 @@ mod tests {
                 assert_eq!(libc::sigaction(signal, &before, std::ptr::null_mut()), 0);
             }
             assert!(!result.expect("shutdown is bounded").unwrap().success());
-            assert_eq!(after.sa_sigaction, before.sa_sigaction);
+            let kept = if owned {
+                libc::SIG_DFL
+            } else {
+                before.sa_sigaction
+            };
+            assert_eq!(after.sa_sigaction, kept, "signal={signal}, owned={owned}");
         }
     }
 

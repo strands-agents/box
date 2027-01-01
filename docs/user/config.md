@@ -835,9 +835,8 @@ reading. So `while read -r task; do strands-box run ...; done < tasks.txt` runs 
 A command that reads the same input while the box still runs can miss some of it. When a loop starts
 its boxes in the background with `&`, give each one its own input, such as `< /dev/null`.
 
-Everything the agent wrote before it ended is in the file when `run` exits. On macOS, a process that
-left the agent's process group can outlive the run, and what it writes later isn't copied. If Box
-itself is killed with `SIGKILL`, the last output can be lost.
+Everything the agent wrote before it ended is in the file when `run` exits. If Box itself is killed with
+`SIGKILL`, the last output can be lost.
 
 A directory can't be a standard stream. `run` refuses it with `error[B0125]` before it creates
 `box_dir`.

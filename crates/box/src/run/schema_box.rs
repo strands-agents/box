@@ -4,6 +4,7 @@
 //! |---|---|
 //! | Judge the configuration as a run does, except its policy | [`SchemaBox::open`] |
 //! | Start one server in its own sandbox, with no network | [`SchemaBox::start`] |
+//! | End the programs that the servers left behind | [`SchemaBox::end_programs`] |
 
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -22,6 +23,8 @@ use crate::run::caller::CallerToken;
 use crate::run::commands::{ConfiguredCommands, leave_out_absent};
 use crate::run::contain::boundary::{ApprovedReach, EgressMode, GuardedBoxState};
 use crate::run::hosted::{Attachment, McpLeafLauncher};
+#[cfg(target_os = "macos")]
+use crate::run::hosted::{END_LIMIT, end_outlived};
 
 /// A box with no agent, no policy engine, and no gateway, whose folder goes away with it.
 pub(crate) struct SchemaBox {
@@ -63,6 +66,8 @@ impl SchemaBox {
             telemetry_port: 0,
             trust_bundle: None,
             phantoms: Vec::new(),
+            #[cfg(target_os = "macos")]
+            run_mark: containment::RunMark::draw()?,
         };
         let launcher = McpLeafLauncher::new(
             attachment,
@@ -95,6 +100,14 @@ impl SchemaBox {
         let leaf = self.launcher.spawn(boundary).await;
         let leaf = leaf.map_err(io::Error::other)?;
         RunningMcpServer::from_leaf(server, leaf)
+    }
+
+    /// End each program that left the process group of its server, after the last server stopped; on
+    /// Linux it ended with its server.
+    pub(crate) fn end_programs(self) -> Result<(), BoxError> {
+        #[cfg(target_os = "macos")]
+        end_outlived(self.launcher.attachment.run_mark, END_LIMIT, || {})?;
+        Ok(())
     }
 }
 

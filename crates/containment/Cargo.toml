@@ -111,6 +111,11 @@ path = "tests/inherited_handles_macos.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "run_mark_macos"
+path = "tests/run_mark_macos.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "preflight_new_cells_macos"
 path = "tests/preflight_new_cells_macos.rs"
 required-features = ["test-support"]

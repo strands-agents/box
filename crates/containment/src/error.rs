@@ -101,6 +101,13 @@ pub enum ContainmentError {
         reason: String,
     },
 
+    /// The programs of a run cannot be told from others, or some of them outlived it.
+    #[error("{reason}")]
+    RunPrograms {
+        /// What the operator reads, with the name and the PID of each program that still runs.
+        reason: String,
+    },
+
     /// A grant names a path so broad that it would authorize an entire tree the
     /// caller cannot have meant to hand over.
     #[error("grant is too broad to be authorized: {} ({reason})", path.display())]

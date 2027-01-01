@@ -222,9 +222,14 @@ impl DiscoveryRegistry {
         Self::new(declared, catalogs, coordinator, fatal)
     }
 
+    /// Whether the box is stopping, so that nothing starts any more.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.lock().closing
+    }
+
     /// Refuse a connection to an undeclared server, or to one whose discovery failed.
     pub(crate) fn admit_open(&self, server: &str) -> io::Result<()> {
-        if self.lock().closing {
+        if self.is_closing() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "MCP discovery is closing",
@@ -491,7 +496,8 @@ impl DiscoveryRegistry {
         }
     }
 
-    fn fatal(&self, error: crate::error::BoxError) {
+    /// Start nothing more, and end the run with `error`.
+    pub(crate) fn fatal(&self, error: crate::error::BoxError) {
         self.close();
         let _ = self.fatal.send(error);
     }

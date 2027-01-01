@@ -1120,8 +1120,11 @@ While the workload runs, Ctrl-C sends it an interrupt. After the workload stops,
 `strands-box run` restores the terminal before waiting for cleanup. While Box waits for
 upstream exchanges or other work that produces policy records, Ctrl-C or the termination
 signal `SIGTERM` ends `strands-box` immediately. This interruption path also applies during
-the final history flush. The hangup signal `SIGHUP` also ends it, unless Box inherited that
-signal as ignored, such as under `nohup`. Forced termination can lose pending history.
+the final history flush. The hangup signal `SIGHUP` and the quit signal `SIGQUIT` (Ctrl-\\) also
+end it, unless Box inherited that signal as ignored, such as `SIGHUP` under `nohup`. Forced
+termination can lose pending history.
+On macOS, Box first ends every program that the run started. That takes about four seconds at most,
+and these signals have no effect until it is done.
 The later telemetry drain has a separate ten-second timeout and runs after Box restores
 the signal handlers saved before these stages.
 

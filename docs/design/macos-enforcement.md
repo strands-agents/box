@@ -120,6 +120,84 @@ Both profiles carry
 [`crates/containment/README.md`](../../crates/containment/README.md#macos-profile) lists every rule
 the profile grants.
 
+<a id="how-a-run-ends-every-program-it-started"></a>
+## How a run ends every program it started
+
+At the end of a run, Box kills the process group of the agent, and of each tool and local MCP server
+that still runs. A program can leave that group. `setsid`, a daemon's second fork, and
+`detached: true` in Node and Bun each start a program in a session of its own, and a kill of the
+group misses it. On Linux such a program ends with the box's process namespace. macOS has no
+process namespace, so without another way to find it, the program would keep its sandbox's grants
+after the run, such as write access to the project.
+
+No profile of Box lets a process leave it, and each program that the process starts inherits it. So
+every profile of one run carries the same mark, a rule for a name that Box draws anew for each run:
+
+```scheme
+(allow mach-lookup (global-name "strands-box-<32 hex digits>"))
+```
+
+No program serves the name, so the rule grants nothing. At the end of the run, after the process
+groups are gone and before the egress gateway waits for its open requests, Box asks the kernel two
+questions about each process that started after Box itself: may it look up the mark with `-not` added,
+and may it look up the mark?
+
+| A process | The mark and `-not` | The mark | Box |
+| --- | --- | --- | --- |
+| in a sandbox of this run | refused | allowed | kills it |
+| in any other sandbox, another box's included | refused | refused | leaves it |
+| in no sandbox, or in one that allows every name | allowed | allowed | leaves it |
+
+Every program of the run starts after Box, whoever starts it. macOS gives each new process the next
+larger number, and an exec keeps the number: `forkproc` in `bsd/kern/kern_fork.c` of XNU, Apple's
+published kernel source. So Box passes over each process with a smaller number than its own, and no
+answer about one can end it.
+
+The order matters, because a process can change its sandbox between two questions. With the mark first,
+a program that enters a sandbox of its own there would answer as one of this run. A helper that another
+app starts outside its sandbox would answer the first question from inside that sandbox and the second
+one from outside. So Box asks for the `-not` name once more after the mark, and such a helper may look
+it up by then. The process's version number doesn't show the change in time: macOS changes the sandbox
+first and the version after.
+
+A PID can also pass to another program. So Box sends the signal with `proc_signal_with_audittoken`,
+which names a process by its PID and its version, and the kernel sends nothing when either one is out
+of date. Box then asks again at its next look. A program can fork while Box looks, so Box looks again
+until eight looks in a row find nothing. A look passes over each PID that an earlier one found to be
+another program's. Box forgets those PIDs at the first look in a row that finds nothing, and not again
+in that row. So it can still miss a program that forks without a pause and gets such a PID after that.
+When Box had to end a program this way, it names the program in `B1009`. When processes remain after
+about two seconds, the run ends with `B1010`, which names them and their PIDs.
+
+`policy generate-schema` draws a mark for the sandboxes of its MCP servers, and ends what they left
+behind in the same way, after the last server stops.
+
+Five limits apply:
+
+- Box asks through `sandbox_check`, which macOS's sandbox library exports and Apple doesn't
+  document. Each launch asks it about itself before its program starts, and Box asks about the agent
+  from outside when the agent starts. A macOS where the mark doesn't work stops the run there, and one
+  that doesn't tell a process's version number refuses the start. An
+  answer that isn't yes or no ends the run with `B1010`.
+- When a signal that Box doesn't handle, such as `SIGKILL`, ends `strands-box run` itself, nothing ends
+  a program that left its process group. It keeps its sandbox until it exits. `SIGINT`, `SIGTERM`,
+  `SIGHUP`, and `SIGQUIT` don't cut the end of the programs short: Box holds them back until the
+  programs are gone, for about four seconds at most. `policy generate-schema` holds back no signal.
+- Box waits two seconds of those four for the Shell calls and MCP servers to stop, and then kills what
+  is left. A Shell call inside a long Python or Lua script stops only when it gives control back, but
+  Box starts no tool and no MCP server for it once the agent's process group is gone. A start that was
+  under way then can take more than those two seconds, and its program carries no mark until it is in
+  its sandbox. Box looks for that one later in the shutdown, unless a signal ends Box first.
+- A tool's program that left its process group ends with the run, not with the tool. On Linux it
+  ends with the tool.
+- Box reads the processes of the whole Mac to find its own. It reads no name, argument, or
+  environment of a process that isn't in this run.
+
+`each_program_that_left_the_group_ends_with_its_own_run` and
+`a_program_that_forks_forever_ends_with_its_run` hold the rule on the real kernel, and the
+`box_process_cleanup` suite holds it for a box's agent, tool, and local MCP server, and when the
+operator sends the signal again and again.
+
 ## Limits and necessary exceptions
 
 A program may need libraries or local services that its sandbox does not permit. A new program or macOS version can change those needs.
