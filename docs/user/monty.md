@@ -165,7 +165,7 @@ fetch(url, method="GET", headers=None, body=None)
 | Parameter | Type | Default | Meaning |
 |---|---|---|---|
 | `url` | `str` | required | An `http` or `https` URL. |
-| `method` | `str` | `"GET"` | The HTTP method. |
+| `method` | `str` | `"GET"` | The HTTP method. The gateway reads it in upper case, so `"post"` is sent as `POST`. |
 | `headers` | `dict` of `str` to `str` | `None` | The request headers. |
 | `body` | `str` or `bytes` | `None` | The request body. |
 

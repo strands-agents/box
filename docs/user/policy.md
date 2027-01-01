@@ -877,6 +877,27 @@ Two other host spellings each get their own refusal:
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
 
+The method of an `http:request` or a `websocket:connect` reaches policy in upper case, whatever
+letter case the request wrote it in:
+
+```text
+@id("no_delete")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "delete" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_delete") compares context.input.method with "delete", and a method is spelled in upper case; write "DELETE"
+```
+
+A `like` pattern and a method in a `when temporal` clause, such as
+`Box::Action::"http:request"::response{ input.method: "post" }`, are held to the same spelling. The
+`method` of an `mcp:call` is the JSON-RPC method, such as `tools/call`, and is not checked.
+
+A set that holds both spellings, such as `["GET", "get"].contains(context.input.method)`, is
+refused for its lower-case element, though the upper-case element still matches. Remove the
+lower-case element.
+
 An MCP resource URI reaches policy in its
 [normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
 `uri` literal that way:

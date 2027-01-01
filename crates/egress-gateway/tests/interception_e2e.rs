@@ -1271,6 +1271,66 @@ fn aws_sigv4_signs_and_reaches_upstream() {
     );
 }
 
+/// A signature is made over the method in upper case. A request sent as `post` leaves as `POST`,
+/// so the method the upstream receives is the one its signature covers.
+#[test]
+fn a_signed_request_leaves_with_the_method_its_signature_covers() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "bedrock-runtime.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let signed_as = |method: &str| {
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request(method, "/model/m/invoke", &[], b"{}");
+        assert_eq!(client.read_status(), 200, "{method}");
+        let seen = upstream.last_request();
+        assert!(
+            seen.raw.starts_with("POST /model/m/invoke HTTP/1.1\r\n"),
+            "{method}: {}",
+            seen.raw
+        );
+        let authz = seen.header("authorization").expect("a signed request");
+        let date = seen.header("x-amz-date").expect("a signing date");
+        let signature = authz.rsplit("Signature=").next().unwrap().to_string();
+        (date, signature)
+    };
+
+    // Requests signed in the same second differ only in how the workload wrote the method, so each
+    // carries the signature of the `POST` it leaves as.
+    for _ in 0..5 {
+        let (date, upper) = signed_as("POST");
+        let (lower_date, lower) = signed_as("post");
+        let (mixed_date, mixed) = signed_as("Post");
+        if lower_date == date && mixed_date == date {
+            assert_eq!(lower, upper, "post");
+            assert_eq!(mixed, upper, "Post");
+            return;
+        }
+    }
+    panic!("no three requests were signed in the same second");
+}
+
 /// The signature covers the `accept-encoding` the upstream receives, not the one the workload sent.
 #[test]
 fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {

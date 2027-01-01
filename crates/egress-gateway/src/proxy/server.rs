@@ -130,8 +130,7 @@ async fn first_request(
     };
 
     // A plain `http://` request: the same decisions, with no TLS and no CONNECT ack.
-    let handshake =
-        (websocket::classify(&request) != Handshake::None).then(|| request.method().clone());
+    let handshake = websocket::classify(&request) != Handshake::None;
     let max_body = state.config.response_limits.max_body_bytes;
     let Ok(parsed) = http1::read_request(&head, request.into_body(), max_body).await else {
         return Ok(WorkloadResponse::bare(400));
@@ -143,7 +142,7 @@ async fn first_request(
     // A listed host's port 80 is decided and sent as port 443 over TLS, exactly as a CONNECT to it.
     let (connect, upgraded) = connect::plain_destination(&state.config.upgrade_http, host, port);
     let correlation = RequestId::unique().with_headers(&parsed.headers);
-    let refused = handshake.map(|method| (method, l7::judged_path(&origin_target)));
+    let refused = handshake.then(|| (&parsed.method, l7::judged_path(&origin_target)));
     let refused = refused
         .as_ref()
         .map(|(method, path)| (method.as_str(), path.as_str()));

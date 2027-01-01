@@ -782,6 +782,118 @@ fn an_escaped_character_in_a_request_path_rule_is_refused_with_the_spelling_to_w
     }
 }
 
+/// A request method with a lower-case letter is refused where a rule compares it and where a
+/// temporal clause names it in a request's own predicate, and the refusal says what to write. The
+/// same rule in upper case loads.
+#[test]
+fn a_lower_case_request_method_is_refused_with_the_spelling_to_write() {
+    let home = Home::new();
+    for (index, (action, clause, write)) in [
+        (
+            "http:request",
+            r#"when { context.input.method == "delete" }"#,
+            r#""DELETE""#,
+        ),
+        (
+            "websocket:connect",
+            r#"when { context.input.method like "g*" }"#,
+            r#""G*""#,
+        ),
+        (
+            "http:request",
+            r#"when { ["GET", "put"].contains(context.input.method) }"#,
+            r#""PUT""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { formerly within 1h (
+                Box::Action::"http:request"::response{ input.method: "post" }) }"#,
+            r#""POST""#,
+        ),
+        (
+            "net:connect",
+            r#"when temporal { count_within(1h,
+                Box::Action::"websocket:connect"::request{ input.method: "Get" }) >= 5 }"#,
+            r#""GET""#,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = |clause: &str| {
+            format!(
+                r#"@id("by_method") forbid(principal, action == Box::Action::"{action}", resource)
+                {clause};"#
+            )
+        };
+        let reason = refusal(home.open(&format!("lower-{index}"), &rule(clause)));
+        assert!(
+            reason.contains(r#"rule @id("by_method")"#),
+            "{clause}: {reason}"
+        );
+        assert!(
+            reason.contains(&format!("a method is spelled in upper case; write {write}")),
+            "{clause}: {reason}"
+        );
+
+        let upper = clause
+            .replace("\"delete\"", "\"DELETE\"")
+            .replace("\"g*\"", "\"G*\"")
+            .replace("\"put\"", "\"PUT\"")
+            .replace("\"post\"", "\"POST\"")
+            .replace("\"Get\"", "\"GET\"");
+        assert_ne!(upper, clause);
+        home.open(&format!("upper-{index}"), &rule(&upper))
+            .unwrap_or_else(|error| panic!("{upper} must load: {error}"));
+    }
+}
+
+/// A rule on a request method in upper case loads in each shape an operator writes it in.
+#[test]
+fn a_request_method_rule_in_upper_case_loads() {
+    let home = Home::new();
+    for (index, clause) in [
+        r#"when { context.input.method == "DELETE" }"#,
+        r#"when { context.input.method != "GET" }"#,
+        r#"unless { ["GET", "HEAD"].contains(context.input.method) }"#,
+        r#"when { context.input.method like "P*" }"#,
+        r#"when { context.input.host == "api.example.com" && context.input.method == "POST" }"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = format!(
+            r#"@id("by_method") forbid(principal, action == Box::Action::"http:request", resource)
+            {clause};"#
+        );
+        home.open(&format!("sound-{index}"), &rule)
+            .unwrap_or_else(|error| panic!("{clause} must load: {error}"));
+    }
+}
+
+/// The `method` of an `mcp:call` is the JSON-RPC method, so a rule and a temporal clause that name
+/// one in lower case load.
+#[test]
+fn an_mcp_call_rule_on_a_lower_case_method_loads() {
+    let home = Home::new();
+    for (index, clause) in [
+        r#"when { context.input.method == "tools/call" }"#,
+        r#"when { context.input.method like "tools/*" }"#,
+        r#"when temporal { formerly within 1h (
+            Box::Action::"mcp:call"::request{ input.method: "prompts/list" }) }"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rule = format!(
+            r#"@id("by_method") forbid(principal, action == Box::Action::"mcp:call", resource)
+            {clause};"#
+        );
+        home.open(&format!("mcp-{index}"), &rule)
+            .unwrap_or_else(|error| panic!("{clause} must load: {error}"));
+    }
+}
+
 /// A request path literal or pattern that no canonical request path matches is refused, and the
 /// refusal says what to write.
 #[test]

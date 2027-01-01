@@ -85,7 +85,9 @@ pub(crate) fn classify<B: hyper::body::Body>(request: &hyper::Request<B>) -> Han
     if !tokens(headers, "upgrade").any(|token| token.eq_ignore_ascii_case("websocket")) {
         return Handshake::None;
     }
-    Handshake::Malformed(if request.method() != hyper::Method::GET {
+    // The gateway reads a method in upper case, so `get` is the `GET` it forwards.
+    let get = request.method().as_str().eq_ignore_ascii_case("GET");
+    Handshake::Malformed(if !get {
         "websocket: handshake method is not GET"
     } else if request.version() != hyper::Version::HTTP_11 {
         "websocket: handshake is not HTTP/1.1"

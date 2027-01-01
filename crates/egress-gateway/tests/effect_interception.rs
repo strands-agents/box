@@ -630,6 +630,163 @@ fn request_outcome_sink_failure_on_an_empty_reply_hides_the_interceptor_error() 
     assert!(!response.contains("test outcome sink failed"), "{response}");
 }
 
+/// A method written in lower or mixed case is decided, recorded and sent to the upstream in upper
+/// case, so a rule that names `DELETE` decides the request the server acts on.
+#[test]
+fn a_method_in_any_letter_case_is_decided_and_sent_in_upper_case() {
+    let host = "method-case.test";
+    for written in ["delete", "Delete", "dELETE", "DELETE"] {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handle = MitmInterceptor::start(
+            config_for(host, &upstream),
+            no_injection(),
+            Arc::new(RecordingInterceptor::allowing(events.clone())),
+        )
+        .unwrap();
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request(written, "/items/42", &[], b"");
+        assert_eq!(client.read_status(), 200, "{written}");
+
+        let sent = upstream.last_request().raw;
+        assert!(
+            sent.starts_with("DELETE /items/42 HTTP/1.1\r\n"),
+            "{written}: {sent}"
+        );
+        let methods: Vec<String> = wait_for_event_count(&events, 5)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Attempt(
+                    AttemptSnapshot::HttpRequest { method, .. }
+                    | AttemptSnapshot::ResponseRelease { method, .. },
+                ) => Some(method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(methods, ["DELETE", "DELETE"], "{written}");
+    }
+}
+
+/// A `head` written in lower case is sent as `HEAD`, so the gateway waits for no body after the
+/// head of the reply, which declares a length and carries no bytes.
+#[test]
+fn a_reply_to_a_head_in_lower_case_ends_at_its_head() {
+    let host = "head-case.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+    );
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("head", "/items/42", &[], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.ends_with("\r\n\r\n"), "no body: {response}");
+    // The reply to the workload is framed for the method as the workload wrote it.
+    assert_eq!(
+        harness::header_value(&response, "Content-Length"),
+        Some("0"),
+        "{response}"
+    );
+    let sent = upstream.last_request().raw;
+    assert!(sent.starts_with("HEAD /items/42 HTTP/1.1\r\n"), "{sent}");
+}
+
+/// Only `CONNECT` in upper case opens a tunnel. A `connect` in lower case gets a 400, and nothing
+/// is decided or dialed for it.
+#[test]
+fn a_connect_in_lower_case_opens_no_tunnel() {
+    use std::io::{Read, Write};
+    let host = "connect-case.test";
+    let upstream = TlsUpstream::start(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let authority = format!("{host}:{}", upstream.port());
+    stream
+        .write_all(format!("connect {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    assert_eq!(upstream.request_count(), 0);
+    assert!(events.lock().unwrap().is_empty(), "nothing is decided");
+}
+
+/// A plain-HTTP request is read the same way as one in a tunnel: its method is decided and sent in
+/// upper case.
+#[test]
+fn a_plain_http_method_in_lower_case_is_decided_and_sent_in_upper_case() {
+    use std::io::{Read, Write};
+    let host = "plain-method-case.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let head = harness::read_http_head(&mut tcp);
+        let _ =
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+        let _ = sent.send(head);
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "delete http://{host}:{port}/items/42 HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+
+    let head = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.starts_with("DELETE /items/42 HTTP/1.1\r\n"), "{head}");
+    let decided = wait_for_event_count(&events, 4);
+    assert!(
+        matches!(
+            &decided[3],
+            Event::Attempt(AttemptSnapshot::HttpRequest { method, .. }) if method == "DELETE"
+        ),
+        "{decided:?}"
+    );
+}
+
 /// A request in the tunnel that the gateway can't read is the workload's own fault: it gets the
 /// gateway's own 400, which says why, and reaches no upstream.
 #[test]
