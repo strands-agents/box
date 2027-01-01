@@ -79,12 +79,11 @@ impl Config {
     fn insert(&self, text: &str) -> Result<Option<String>, Error> {
         match self.target.kind {
             Format::Json => {
-                let mut document: Map<String, Value> =
-                    serde_json::from_str(text).map_err(|_| {
-                        self.invalid(
-                            "the target is not a JSON object; repair it or disable MCP import",
-                        )
-                    })?;
+                let Ok(Value::Object(mut document)) = self.target.kind.parse(text) else {
+                    return Err(self.invalid(
+                        "the target is not a JSON object; repair it or disable MCP import",
+                    ));
+                };
                 if !json_insert(&mut document, &self.target.key, &self.servers) {
                     return Ok(None);
                 }
@@ -463,7 +462,7 @@ mod tests {
         for (kind, before) in [
             (
                 Format::Json,
-                r#"{"onboarded":true,"projects":{"work":{"trusted":true}}}"#,
+                "{\"onboarded\":true, // mine\n\"projects\":{\"work\":{\"trusted\":true,}}}",
             ),
             (
                 Format::Toml,
@@ -552,7 +551,7 @@ command = "server"
     fn import_preserves_an_existing_section_even_when_empty_or_not_a_table() {
         for (kind, before) in [
             (Format::Json, "{ \"servers\": {}, \"model\": \"saved\" }\n"),
-            (Format::Json, "{ \"servers\": null }\n"),
+            (Format::Json, "{ \"servers\": null, /* mine */ }\n"),
             (Format::Toml, "# opted out\n[servers]\n"),
             (Format::Toml, "servers = {}\n"),
             (Format::Toml, "servers = false\n"),

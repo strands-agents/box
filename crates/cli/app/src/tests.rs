@@ -2742,11 +2742,11 @@ fn a_run_records_its_profile_file_and_a_project_holding_it_is_refused() {
         .expect("a profile in this workspace's own .box is protected by it");
 }
 
-/// **The policy closes each file that `box` imports MCP servers from**, each link on the way, and each
-/// missing folder above it, because the next run starts what the file says. A file of the project is
-/// not read, so it stays open.
+/// **The policy closes each file that `box` imports MCP servers or model providers from**, each link on the
+/// way, and each missing folder above it, because the next run starts what the file says, or sends a key
+/// where it says. A file of the project is not read, so it stays open.
 #[test]
-fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
+fn the_files_that_servers_and_providers_come_from_are_forbidden_to_the_shell_and_monty() {
     let host = FakeHost::new();
     std::fs::write(host.home().join("real.json"), "{}").expect("a settings file");
     link("../real.json", &host.home().join("dot/second.json"));
@@ -2755,7 +2755,14 @@ fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
     let rows = ["home }}/first", "home }}/new/absent", "workspace }}/.mcp"].map(|file| {
         format!("[[mcp-servers]]\nfile = \"${{{{ {file}.json\"\nkind = \"json\"\nkey = [\"mcpServers\"]\n")
     });
-    pack(&host, "servers", &rows.concat());
+    std::fs::write(host.home().join("models.json"), "{}").expect("a settings file");
+    link("../models.json", &host.home().join("dot/models.json"));
+    let providers = "[storage]\ndirectories = [\"config\"]\n[[storage.files]]\nsource = \"~/none\"\n\
+        target = \"config/models.json\"\nkind = \"json\"\noptional = true\n[[storage.files.set]]\n\
+        key = [\"in-box\"]\nvalue = true\n[[model-providers]]\n\
+        files = [\"~/dot/models.json\", \"~/first.json\", \"~/later/absent.json\", \"${{ workspace }}/.mcp.json\"]\n\
+        key = [\"models\"]\ntarget = \"config/models.json\"\naddress = [[\"url\"]]\napi-key = [\"key\"]\n";
+    pack(&host, "servers", &(rows.concat() + providers));
     let named = host.home().join(".strands/box/profiles/imports");
     std::fs::create_dir_all(&named).expect("a profile folder");
     let text = "packs = [\"servers\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n";
@@ -2767,11 +2774,15 @@ fn the_files_that_servers_come_from_are_forbidden_to_the_shell_and_monty() {
         "dot/second.json",
         "real.json",
         "new/absent.json",
+        "dot/models.json",
+        "models.json",
+        "later/absent.json",
         "new",
+        "later",
     ];
     for (ids, paths) in [
         (&["file_write", "file_delete", "file_move"][..], &files[..]),
-        (&["folder_move", "folder_delete"], &["dot", "new"]),
+        (&["folder_move", "folder_delete"], &["dot", "new", "later"]),
     ] {
         for id in ids {
             let id = format!("@id(\"settings_{id}\")");

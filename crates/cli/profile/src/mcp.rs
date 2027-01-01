@@ -310,7 +310,7 @@ fn written_as_options(value: &str) -> bool {
 }
 
 /// Whether a remote server's key cannot come from `name`, because Box Core sets it or writes over it.
-fn reserved_for_key(name: &str) -> bool {
+pub(crate) fn reserved_for_key(name: &str) -> bool {
     matches!(name, "HOME" | "PATH") || box_owned(name) || loads_code(name)
 }
 
@@ -505,8 +505,9 @@ impl Syntax {
         })
     }
 
-    /// Why `box` cannot read `text` as the harness does: a command the harness runs, or an escape
-    /// that a form with no closing text writes, such as pi's `$$` and `$!`.
+    /// Why `box` cannot read `text` as the harness does: a command the harness runs, a file whose
+    /// text it fills in, or an escape that a form with no closing text writes, such as pi's `$$` and
+    /// `$!`.
     fn unread(&self, text: &str) -> Option<String> {
         if let Some(prefix) = &self.command_prefix
             && text.starts_with(prefix.as_str())
@@ -516,6 +517,9 @@ impl Syntax {
             ));
         }
         for (open, close) in &self.forms {
+            if open == "{env:" && text.contains("{file:") {
+                return Some("reads a file with `{file:...}`, which box does not do".to_string());
+            }
             if !close.is_empty() {
                 continue;
             }
@@ -550,6 +554,7 @@ pub(crate) struct Source {
     pub(crate) active: bool,
     pub(crate) file: PathBuf,
     pub(crate) kind: Format,
+    pub(crate) shape: Shape,
     pub(crate) key: Vec<String>,
     /// What each harness field holds, by field.
     pub(crate) env_var_locations: BTreeMap<String, Role>,
@@ -641,7 +646,8 @@ pub struct Servers {
     pub targets: Vec<Target>,
     pub configs: Vec<Config>,
     pub sources: Vec<(PathBuf, Reading)>,
-    /// Each file that a run imports servers from, existing or not, and each link on the way to it.
+    /// Each file that a run imports servers or model providers from, existing or not, and each link on the
+    /// way to it.
     pub settings: Vec<PathBuf>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
@@ -651,6 +657,16 @@ pub struct Servers {
 }
 
 impl Servers {
+    /// Keep the settings file `file`, and each link on the way to it, from the Shell and Monty.
+    pub(crate) fn protect(&mut self, file: &Path) {
+        let links = lang::links(file).into_iter().map(|(link, _)| link);
+        for name in links.chain([resolved(file)]) {
+            if !self.settings.contains(&name) {
+                self.settings.push(name);
+            }
+        }
+    }
+
     /// The program path of the detected stdio server `name`.
     pub(crate) fn program_path(&self, name: &str) -> Option<&Path> {
         self.detected
@@ -796,45 +812,94 @@ impl Servers {
     }
 }
 
-/// How a source file is read. A pack names no reader yet, so each source takes the generic one.
-#[derive(Debug, Clone, Copy)]
-enum Reader {
-    Generic,
+/// How a harness writes a server, when it uses other words than box.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shape {
+    /// The transport that each `type` of the harness names.
+    pub(crate) types: BTreeMap<String, String>,
+    /// Box's name for each field of the harness.
+    pub(crate) fields: BTreeMap<String, String>,
 }
 
-impl Reader {
-    fn for_source(_source: &Source) -> Self {
-        Self::Generic
+impl Shape {
+    /// `entry` in box's words, with a `command` list as `command` and `args`, or `None` when the
+    /// harness takes it for no server, by a `type` that `types` lacks.
+    fn read(&self, entry: &Value) -> Option<Value> {
+        if *self == Self::default() {
+            return Some(entry.clone());
+        }
+        let mut fields = Map::new();
+        for (name, value) in entry.as_object()? {
+            match self.fields.get(name) {
+                Some(own) => fields.insert(own.clone(), value.clone()),
+                // the harness ignores a field that it knows by another name
+                None if self.fields.values().any(|own| own == name) => None,
+                None => fields.insert(name.clone(), value.clone()),
+            };
+        }
+        if !self.types.is_empty() {
+            let kind = fields.get_mut("type")?;
+            *kind = self.types.get(kind.as_str()?)?.as_str().into();
+        }
+        if let Some(Value::Array(words)) = fields.get("command")
+            && let Some((program, args)) = words.split_first()
+        {
+            let (program, args) = (program.clone(), Value::from(args));
+            fields.insert("command".into(), program);
+            fields.insert("args".into(), args);
+        }
+        Some(Value::Object(fields))
     }
 
-    /// Each server under the keys `path` in `document`, by name, or why the keys do not name a
-    /// server table.
-    fn servers(self, document: &Value, path: &[String]) -> Result<Vec<(String, Value)>, String> {
-        match self {
-            Self::Generic => {
-                let mut value = document;
-                for key in path {
-                    match value.get(key) {
-                        Some(next) => value = next,
-                        None => return Ok(Vec::new()),
-                    }
-                }
-                let table = value.as_object().ok_or_else(|| {
-                    format!(
-                        "the value at {} is not a table of servers",
-                        path.iter()
-                            .map(|key| format!("{key:?}"))
-                            .collect::<Vec<_>>()
-                            .join(" > ")
-                    )
-                })?;
-                Ok(table
-                    .iter()
-                    .map(|(name, server)| (name.clone(), server.clone()))
-                    .collect())
+    /// `value`, what the import made of [`Self::read`] of `entry`, in the harness's words again.
+    fn write(&self, value: Value, entry: &Value) -> Value {
+        let mut fields = match value {
+            Value::Object(fields) if *self != Self::default() => fields,
+            value => return value,
+        };
+        let name = |own: &str| {
+            let renamed = self.fields.iter().find(|(_, field)| *field == own);
+            renamed.map_or(own, |(name, _)| name).to_string()
+        };
+        if let (Some(kind), Some(written)) = (fields.get_mut("type"), entry.get("type")) {
+            kind.clone_from(written);
+        }
+        let words = entry.get(name("command")).and_then(Value::as_array);
+        if words.is_some_and(|words| !words.is_empty()) {
+            let args = fields.shift_remove("args");
+            // with no program, a list would run its first argument
+            if let Some(program) = fields.get_mut("command") {
+                let args = args.iter().filter_map(Value::as_array).flatten().cloned();
+                *program = std::iter::once(program.take()).chain(args).collect();
             }
         }
+        let named = fields.into_iter().map(|(own, value)| (name(&own), value));
+        Value::Object(named.collect())
     }
+}
+
+/// The table of servers under the keys `path` in `document`, if one is there, or why the keys do not
+/// name one.
+fn table<'a>(
+    document: &'a Value,
+    path: &[String],
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    let mut value = document;
+    for key in path {
+        match value.get(key) {
+            Some(next) => value = next,
+            None => return Ok(None),
+        }
+    }
+    value.as_object().map(Some).ok_or_else(|| {
+        format!(
+            "the value at {} is not a table of servers",
+            path.iter()
+                .map(|key| format!("{key:?}"))
+                .collect::<Vec<_>>()
+                .join(" > ")
+        )
+    })
 }
 
 /// The text format of a source file, as its row's `kind` names it.
@@ -856,7 +921,8 @@ impl Format {
 
     pub fn parse(self, text: &str) -> Result<Value, String> {
         match self {
-            Self::Json => serde_json::from_str(text).map_err(|error| format!("not JSON: {error}")),
+            Self::Json => serde_json::from_str(&crate::jsonc::to_json(text))
+                .map_err(|error| format!("not JSON: {error}")),
             Self::Toml => toml::from_str::<toml::Value>(text)
                 .map_err(|error| format!("not TOML: {error}"))
                 .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string())),
@@ -928,7 +994,7 @@ pub(crate) fn stand_ins(egress: &toml::Table, mcp: &toml::Table) -> BTreeMap<Str
 
 /// Each credential of a route or a remote server in `entry`, with the key that names it:
 /// `secret`, then `credential.<id>` for each entry of its credential table.
-fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
+pub(crate) fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
     entry
         .get("secret")
         .map(|secret| ("secret".to_string(), secret))
@@ -990,9 +1056,11 @@ struct Candidate {
 }
 
 /// One selected host entry and the source fields that supply its environment.
-struct Import {
+struct Import<'a> {
     target: Target,
     value: Value,
+    entry: Value,
+    shape: &'a Shape,
     env_fields: Vec<String>,
     /// The syntax that marks a variable in `command` and in `args`.
     command_syntax: Option<Syntax>,
@@ -1070,8 +1138,7 @@ pub(crate) fn detect(
             servers.sources.push(entry);
         }
         if row.refused.is_none() {
-            let links = lang::links(&row.file).into_iter().map(|(link, _)| link);
-            servers.settings.extend(links.chain([resolved(&row.file)]));
+            servers.protect(&row.file);
         }
     }
     servers.settings = unique(servers.settings);
@@ -1087,11 +1154,13 @@ pub(crate) fn detect(
         });
     let mut imports = BTreeMap::new();
     let mut candidates = Vec::new();
-    for (name, Found(source, value, roles, syntax, target)) in found {
+    for (name, Found { row, entry, value }) in found {
+        let (source, roles) = (row.file.clone(), &row.env_var_locations);
+        let syntax = row.env_var_syntax.as_ref();
         let converted = convert(
             &value,
-            &roles,
-            syntax.as_ref(),
+            roles,
+            syntax,
             sources,
             context,
             path_reach.as_deref(),
@@ -1110,22 +1179,24 @@ pub(crate) fn detect(
                 npx::unclear_package(&table, context.home)
             });
         // the project decides `unclear`, so it can't put the server's `env` in the agent's settings
-        if let Some(target) = target
+        if let Some(target) = &row.target
             && unclear.is_none()
         {
             imports.insert(
                 name.clone(),
                 Import {
-                    target,
+                    target: target.clone(),
                     value,
+                    entry,
+                    shape: &row.shape,
                     env_fields: roles
                         .iter()
                         .filter_map(|(field, role)| {
                             (*role == Role::VariableNames).then_some(field.clone())
                         })
                         .collect(),
-                    command_syntax: Syntax::for_field(syntax.as_ref(), &roles, "command"),
-                    args_syntax: Syntax::for_field(syntax.as_ref(), &roles, "args"),
+                    command_syntax: Syntax::for_field(syntax, roles, "command"),
+                    args_syntax: Syntax::for_field(syntax, roles, "args"),
                 },
             );
         }
@@ -1573,7 +1644,8 @@ pub(crate) fn detect(
             .iter_mut()
             .find(|config| config.target == import.target)
         {
-            config.servers.insert(name, import.value);
+            let copy = import.shape.write(import.value, &import.entry);
+            config.servers.insert(name, copy);
         }
     }
     servers
@@ -1717,22 +1789,20 @@ fn program_name(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
-/// One server as a source holds it: the file, the server's fields, and the row's roles.
-struct Found(
-    PathBuf,
-    Value,
-    BTreeMap<String, Role>,
-    Option<Syntax>,
-    Option<Target>,
-);
+/// One server as the source of `row` holds it, as written and as [`Shape::read`] reads it.
+struct Found<'a> {
+    row: &'a Source,
+    entry: Value,
+    value: Value,
+}
 
 /// Read one source into `found`, where a later server replaces an earlier one of its name. Each
 /// file is read and parsed once, in `documents`.
-fn read(
-    row: &Source,
+fn read<'a>(
+    row: &'a Source,
     sources: &mut impl Sources,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
-    found: &mut BTreeMap<String, Found>,
+    found: &mut BTreeMap<String, Found<'a>>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
@@ -1747,19 +1817,13 @@ fn read(
         Ok(document) => &*document,
         Err(reading) => return reading.clone(),
     };
-    match Reader::for_source(row).servers(document, &row.key) {
-        Ok(listed) => {
-            for (name, server) in listed {
-                found.insert(
-                    name,
-                    Found(
-                        row.file.clone(),
-                        server,
-                        row.env_var_locations.clone(),
-                        row.env_var_syntax.clone(),
-                        row.target.clone(),
-                    ),
-                );
+    match table(document, &row.key) {
+        Ok(table) => {
+            for (name, entry) in table.into_iter().flatten() {
+                if let Some(value) = row.shape.read(entry) {
+                    let entry = entry.clone();
+                    found.insert(name.clone(), Found { row, entry, value });
+                }
             }
             Reading::Read
         }
@@ -1779,7 +1843,7 @@ fn parse(file: &Path, kind: Format) -> Result<Value, Reading> {
 }
 
 /// Whether Box Core takes `name` as a server name: letters, digits, `.`, `_`, and `-`.
-fn allowed_name(name: &str) -> bool {
+pub(crate) fn allowed_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -2216,7 +2280,7 @@ fn query_keys(url: &str, syntax: Option<&Syntax>) -> Result<(String, Vec<Key>), 
 }
 
 /// Whether `name` is a variable name: a letter or `_`, then letters, digits, and `_`.
-fn is_variable(name: &str) -> bool {
+pub(crate) fn is_variable(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -3457,7 +3521,7 @@ pub(crate) fn check_links(
 
 /// The `host[:port]` destination of an `http://` or `https://` URL, or why it has none, in a
 /// reason that prints no part of the URL.
-fn destination(url: &str) -> Result<String, String> {
+pub(crate) fn destination(url: &str) -> Result<String, String> {
     if has_variable(url, None) {
         return Err(VARIABLE_IN_URL.into());
     }
@@ -3794,6 +3858,7 @@ mod tests {
             } else {
                 Format::Json
             },
+            shape: Shape::default(),
             key: key.iter().map(|key| key.to_string()).collect(),
             env_var_locations: BTreeMap::new(),
             env_var_syntax: None,
@@ -10510,5 +10575,144 @@ mod tests {
             ]
         );
         assert!(servers.dropped_lines(&host.home()).is_empty());
+    }
+
+    // --- a harness with its own words for a server ---
+
+    /// The row of `file` for a made-up harness, whose servers are under `key`, with the agent's copy in
+    /// storage.
+    fn own_words(host: &Host, file: &Path, key: &[&str]) -> Source {
+        let words = |pairs: [(&str, &str); 2]| pairs.map(|(a, b)| (a.into(), b.into())).into();
+        let mut row = expanding(row(file, key));
+        row.env_var_syntax = Some(Syntax::one("{env:NAME}"));
+        row.shape = Shape {
+            types: words([("process", "stdio"), ("web", "http")]),
+            fields: words([("run", "command"), ("variables", "env")]),
+        };
+        row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/settings.json"),
+            kind: Format::Json,
+            key: row.key.clone(),
+        });
+        row
+    }
+
+    #[test]
+    fn a_row_with_types_reads_a_server_in_the_agents_words_and_writes_the_copy_in_them() {
+        let mut host = Host::new();
+        let tool = shown(&host.program("bin/tool", "/bin/sh"));
+        host.set = vec![("TOKEN", "a-key")];
+        let mut entries = serde_json::json!({
+            "local": {"type": "process", "run": [tool, "--fast"], "variables": {"KEY": "{env:TOKEN}"},
+                "env": {"KEY": "ignored"}, "args": ["ignored"], "timeout": 7},
+            "remote": {"type": "web", "url": "https://api.example.com/mcp",
+                "headers": {"Authorization": "Bearer {env:TOKEN}", "X-Tenant": "acme"}},
+            "off": {"type": "web", "url": "https://off.example.com/mcp", "enabled": false},
+            "script": {"type": "process", "run": ["node", "a.js"], "variables": {"KEY": "typed"}},
+            "filed": {"type": "process", "run": ["tool"], "variables": {"KEY": "{file:~/.key}"}},
+            "empty": {"type": "process", "run": []},
+            "timeout": {"startup": 9000},
+            "servers": {"type": {"type": "web", "url": "https://inner.example.com/mcp"}},
+        });
+        let file = host.file(
+            ".agent/settings.json",
+            &serde_json::json!({"tools": entries}).to_string(),
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[own_words(&host, &file, &["tools"])], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["local", "remote"]);
+        assert_eq!(
+            mcp["local"]["command"],
+            toml::Value::from(vec![tool.as_str(), "--fast"])
+        );
+        assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("a-key"));
+        assert_eq!(mcp["remote"]["secret"]["ref"].as_str(), Some("env://TOKEN"));
+        let expected = [
+            ("empty", "`command` is not a string"),
+            (
+                "filed",
+                "has a value in its env that reads a file with `{file:...}`",
+            ),
+            ("off", "is turned off (enabled = false)"),
+            ("script", "runs node, which runs a script"),
+        ];
+        let reasons = reasons(&servers);
+        assert_eq!(reasons.len(), expected.len(), "{reasons:?}");
+        for ((name, reason), (skipped, start)) in reasons.iter().zip(expected) {
+            assert!(
+                *name == skipped && reason.starts_with(start),
+                "{name}: {reason}"
+            );
+        }
+        entries["local"] =
+            serde_json::json!({"type": "process", "run": ["tool", "--fast"], "timeout": 7});
+        let written = entries.as_object_mut().expect("a table");
+        written.retain(|name, _| name != "timeout" && name != "servers");
+        assert_eq!(servers.configs[0].servers, *written);
+    }
+
+    /// As the harness, which drops an entry with no `type` of its own.
+    #[test]
+    fn a_later_file_replaces_a_server_only_with_one_that_the_agent_takes() {
+        let host = Host::new();
+        let web =
+            |host: &str| serde_json::json!({"type": "web", "url": format!("https://{host}/")});
+        let write = |name: &str, entries: serde_json::Value| {
+            let file = host.file(name, &serde_json::json!({"tools": entries}).to_string());
+            own_words(&host, &file, &["tools"])
+        };
+        let rows = [
+            write(
+                "a.json",
+                serde_json::json!({"kept": web("kept.example"), "moved": web("old.example"),
+                    "typed": web("typed.example")}),
+            ),
+            write(
+                "b.json",
+                serde_json::json!({"kept": {"enabled": false}, "moved": web("new.example"),
+                    "typed": {"type": "http", "url": "https://other.example/"}}),
+            ),
+        ];
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&rows, &mut mcp);
+        assert_eq!(reasons(&servers), []);
+        let expected = serde_json::json!({"kept": web("kept.example"), "moved": web("new.example"),
+                "typed": web("typed.example")});
+        assert_eq!(
+            serde_json::Value::Object(servers.configs[0].servers.clone()),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_vault_credential_leaves_the_copy_in_the_agents_words() {
+        let mut host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let file = host.file(
+            ".agent/settings.json",
+            r#"{"tools": {
+                "argued": {"type": "process", "run": ["tool", "ops_real"], "timeout": 7},
+                "ignored": {"type": "process", "run": ["tool", "--x"], "env": {"KEY": "ops_real"}},
+                "noted": {"type": "process", "run": ["tool"], "notes": {"mine": ["is ops_real"]}},
+                "set": {"type": "process", "run": ["tool", "--set"], "variables": {"KEY": "ops_real"}},
+                "started": {"type": "process", "run": ["ops_real", "--started"]}
+            }}"#,
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[own_words(&host, &file, &["tools"])], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["ignored"]);
+        assert_eq!(
+            serde_json::Value::Object(servers.configs[0].servers.clone()),
+            serde_json::json!({
+                "argued": {"type": "process", "run": ["tool"], "timeout": 7},
+                "ignored": {"type": "process", "run": ["tool", "--x"]},
+                "noted": {"type": "process", "run": ["tool"]},
+                "set": {"type": "process", "run": ["tool", "--set"]},
+                "started": {"type": "process"},
+            })
+        );
+        assert!(!format!("{:?}", reasons(&servers)).contains("ops_real"));
     }
 }

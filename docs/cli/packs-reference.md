@@ -18,10 +18,12 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[requires]` | Every pack. | What the pack needs of the `box` that reads it, such as its oldest version. See [`[requires]`](profiles-reference.md#requires). |
 | `[inputs.<name>]` | Every pack. | The [inputs](#inputs) the pack declares. |
 | `[run]` | Agent and tool packs. | How the program starts: an [agent pack's](#an-agent-packs-run) or a [tool pack's](#tool-packs) keys. |
+| `[saved-logins]` | Agent packs that ship with `box`. | Where the agent saves the provider keys that you give it. See [The keys saved in the agent](#the-keys-saved-in-the-agent). |
 | `[env]`, `[filesystem]` | Agent and tool packs. | The program's variables and the files it can reach, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
 | `[[mcp-servers]]` | Agent and support packs. | The files on your machine that hold the agent's [MCP servers](#mcp-servers-in-a-pack). |
+| `[[model-providers]]` | Agent and support packs. | Where the agent's settings on your machine hold [the model providers that you added](#model-providers-in-a-pack). |
 | `[mcp.<name>]` | Agent and support packs. | Only `filesystem`, `network`, and `mach` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
 | `[agent]` | Support packs. | Agent settings, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[tool.<name>]` | Agent and support packs. | A [tool table](profiles-reference.md#a-tool-table-in-the-full-form), or additions to a tool. |
@@ -67,6 +69,36 @@ A pack can select [incoming storage mounts](profiles-reference.md#incoming-stora
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### The keys saved in the agent
+
+`[saved-logins]` names the SQLite database where the agent saves the keys that you give it, and what to
+ask it. `login` on a route names the provider there:
+
+```toml
+[saved-logins]
+database = "~/.my-agent/logins.db"
+providers = "select json_group_object(provider, key is not null) from login"
+key = "select key from login where provider = '{ref}'"
+
+[egress.openrouter]
+destinations = ["openrouter.ai"]
+secret.ref = "env://OPENROUTER_API_KEY"
+login = "openrouter"
+optional = true
+```
+
+| Key | What it does |
+| --- | --- |
+| `database` | The file, under your home. A file that isn't there means no saved keys. |
+| `providers` | The SQL whose answer is a JSON object with each provider: `1` for a login with a key, and `0` for any other login. It never answers with a key. |
+| `key` | The SQL whose answer is the key of one provider, whose name `box` writes in place of `{ref}`. |
+
+When the database has a key for the provider, a run uses it in place of the variable, and the agent gets
+the placeholder in that same variable. Only the packs that ship with `box` can hold `[saved-logins]` or
+`login`, and such a route has no placeholder in its hosts: otherwise a profile or a pack could send your
+saved keys to a host of its own.
+[A key saved in the agent](credentials.md#a-key-saved-in-the-agent) says which logins stay out.
 
 ## `[pack]`
 
@@ -189,7 +221,10 @@ A provider pack is a support pack with the `[egress.<name>]` route to a model ho
 `secret.ref` for its key, such as `@box/bedrock`. It declares nothing else to say that it is one.
 [Write a provider pack](packs.md#write-a-provider-pack) shows one.
 
-A profile names one provider beside its agent pack. `box` adds no check that the two work
+A profile names one provider beside its agent pack. For an agent that finds its providers by key,
+such as OpenCode, it can name several: each route sets
+[`optional`](profiles-reference.md#routes-and-other-hosts), and a run leaves out the ones whose key
+isn't set. `box` adds no check that the packs work
 together, and `box profile create` never picks a provider. A profile still fails to resolve when a
 pack reads an input that no pack declares, when two packs declare one route, or when two packs'
 routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
@@ -223,11 +258,13 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 | Key | What it does |
 | --- | --- |
 | `file` | Required. The file that holds the servers. It is a [path](profiles-reference.md#paths), and its name does not matter. |
-| `kind` | Required. `"json"` or `"toml"`. |
+| `kind` | Required. `"json"` or `"toml"`. A JSON file can hold comments and trailing commas. |
 | `key` | Required. The keys that lead to the table of servers, one for each level, such as `["mcp_servers"]`. A key can hold a placeholder. |
 | `env-var-locations` | Which server settings hold a variable, and how: each setting gets one of the roles below. `references` goes only on `command`, `args`, or `env`. |
 | `env-var-syntax` | How the agent writes a variable, with `NAME` where the name goes, such as `"${NAME}"`, or a list of forms, such as `["${NAME}", "$NAME"]`. A form like `$NAME`, with nothing after the name, takes no `:-default`. Required by `header-references` and `references`. With it, `box` also reads a key in the URL's query, such as `?api_key=${NAME}`. |
 | `command-prefix` | The text that starts a setting the agent runs as a command, such as `"!"`. `box` declares no server with such a setting. Needs `env-var-syntax`. |
+| `types` | For an agent that names its kinds of server differently: each `type` that it writes, with `stdio` or `http`, such as `{ local = "stdio", remote = "http" }`. See [An agent with its own names](#an-agent-with-its-own-names). |
+| `fields` | For an agent that names a setting differently: its name, with the name `box` reads, such as `{ environment = "env" }`. |
 | `target` | A file below a storage directory, such as `config/.claude.json`. Without it, the row declares servers but writes nothing into the agent's settings. |
 | `target-key` | Required with `target`. The key in `target` that holds the servers: a top-level key, such as `mcpServers`, or a list of keys, one for each level, such as `["projects", "${{ workspace }}", "mcpServers"]`. |
 | `when` | Read the file only when the condition holds, as in [`when`](profiles-reference.md#when). When it does not hold, the row adds nothing and leaves the stored file alone. |
@@ -256,6 +293,80 @@ The first three roles are for a server at a URL, and the last two for a server o
 its variables, and why it declares none for some, and
 [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
 has the fixes.
+
+### An agent with its own names
+
+`box` reads a server's `type`, `command`, `args`, `env`, `url`, `enabled`, and `disabled`. When your agent
+uses other names for them, `types` and `fields` say which:
+
+```toml
+[[mcp-servers]]
+file = "${{ home }}/.acme/settings.json"
+kind = "json"
+key = ["mcp"]
+target = "config/settings.json"
+target-key = "mcp"
+types = { local = "stdio", remote = "http" }   # "type": "local" is a server on your machine
+fields = { environment = "env" }               # the agent's name for env
+env-var-locations = { command = "references", args = "references", env = "references", headers = "header-references" }
+env-var-syntax = "{env:NAME}"
+```
+
+In `env-var-locations`, `command`, `args`, and `env` keep the names that `box` reads. In a row with `types` or
+`fields`, `command` can also be one list, of the program and its arguments. The agent's copy keeps the agent's
+names and that list. With `types`, an entry with another `type` or with none is no server, such as a timeout for
+all servers. It stays out of the box, with no line about it.
+
+## `[[model-providers]]` in a pack
+
+A `[[model-providers]]` row says where the agent's settings on your machine hold the model providers that
+you added yourself, such as your company's gateway. For each one, `box run` adds a route to the address in
+your settings, with the key that you saved in the agent or that a variable holds. It writes the provider into
+the agent's settings in storage, where the agent finds the placeholder.
+
+This row is for an agent whose `~/.my-agent/settings.json` holds
+`{ "models": { "work": { "url": "https://llm.example.com/v1", "apiKey": "{env:WORK_KEY}" } } }`:
+
+```toml
+[[model-providers]]
+files = ["${{ home }}/.my-agent/settings.json"]
+key = ["models"]                       # the table of providers,
+target = "config/settings.json"        # and the agent's own file, which gets the same table
+address = [["url"]]                    # where one provider has its address,
+api-key = ["apiKey"]                   # and the variable of its key
+headers = ["headers"]
+env-var-syntax = "{env:NAME}"
+plain = ["name", "X-Title"]            # fields and headers that never hold a key
+```
+
+| Key | What it does |
+| --- | --- |
+| `files` | Required. The settings files. Each one is a [path](profiles-reference.md#paths). A provider that stands in two of them, or in the tables of two rows, stays out. |
+| `key` | Required. The keys that lead to the table of providers, one for each level. Each run writes this table in `target` again, as a whole. |
+| `target` | Required. The target of a [`[[storage.files]]`](#copy-files-into-storage) row that has a `kind`. The files have that format too, and JSON can hold comments. |
+| `address` | Required. Each place where a provider can have its URL, as a list of key lists. The first one that is there counts. |
+| `variables` | The keys that lead to the provider's list of variables that can hold the key. Anything but a list of names there keeps the provider out. The first one that your shell sets counts, before `api-key`. A key that you [saved in the agent](#the-keys-saved-in-the-agent) comes before both, when the row has `variables`: `box` then puts a variable of its own there. |
+| `api-key` | Required. The keys that lead to the text of the key, which must name a variable. |
+| `headers` | The keys that lead to the provider's table of headers. The text of each header must name a variable, after `Bearer`, `Basic`, or `Token` if you like, unless `plain` lists the header. |
+| `package`, `canonical`, `key-headers` | For an agent that sends the key in a header of the provider's API. `package` leads to the field that picks the API, and `key-headers` maps each of its values to a header, such as `{ "claude-api" = "x-api-key" }`. A provider without that field stands for another one, which the field at `canonical` names, or for the one of its own name. It takes the header of the route that `box` ships for that provider, or else the one that `key-headers` gives for that name. The name `""` in `key-headers` is for a provider that the agent doesn't know. Without `key-headers`, the key goes in `Authorization`, after `Bearer`. |
+| `env-var-syntax` | How a text in the settings names a variable, with `NAME` where the name goes, such as `"{env:NAME}"`. Without it, each key and header is the name of a variable. |
+| `plain` | The fields and headers whose text is never a key. A header with a list or a table in it still keeps the provider out. |
+| `when` | Read the files only when the condition holds, as in [`when`](profiles-reference.md#when). |
+
+A provider without an address and without a key comes in as it is. A provider with an address and no key
+gets a route that adds no key.
+
+`box` can't tell a key from any other text, so it guesses nothing: when a provider holds text in a field
+that `plain` doesn't list and that no key of the row names, the whole provider stays out. So does one whose
+key is text. A number counts as text in a header and in the fields that `api-key` and `variables` name. In any
+other field it comes in, because limits and prices are numbers. The run prints one line for a provider that
+stays out, with the field and never its text.
+[A provider in the agent's settings](credentials.md#a-provider-in-the-agents-settings) lists the other
+reasons. `box` reads the files of a row by the rules for
+[`[[mcp-servers]]`](#mcp-servers-in-a-pack): none in your project, or anywhere else that a box can write. It
+also reads none that has a second name (a hard link), because that name can be in such a place.
+A key that the agent saved goes to such a provider only when each row is in a pack that ships with `box`, and
+your profile doesn't choose the folder of the files.
 
 ## Storage
 
@@ -291,7 +402,7 @@ optional = true
 | `when` | Copy only when the condition holds, as in [`when`](profiles-reference.md#when). |
 | `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. When the row's `when` stops holding, the copy stays in storage: while a file that `box` copied is still there, each `box run` and `box profile show` name it, with the path in storage to delete and, when the `when` is a `{ variable, equals }` on an input, the option that copies it again. They name nothing when the row's `source` has a placeholder with no value, such as an input that is not set: delete what is at the row's `target` in storage to take that copy out. |
 | `exclude` | Names that a folder copy leaves out, such as `["mcp.json"]`. Each is one file or folder name, with no `/` and no `*`, `?`, or `[`: a name is matched whole, not as a pattern, and without regard to case. The copy leaves out every entry of that name at any depth, on the first copy and on each `sync`. An `exclude` added to a row whose copy is already in storage does not delete what it names from the box: each `box run` and `box profile show` name the file it kept until you delete it in storage. Only on a row with `sync = true`, and not on a row with `kind`, `keep`, `set`, or `fill`. A source that is one file stops the run. |
-| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. |
+| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. A JSON file can hold comments and trailing commas. `box` writes the copy without them. |
 | `keep` | The values to copy, as a list of key lists. Without it, the whole file is copied. See [Copy only part of a settings file](#copy-only-part-of-a-settings-file). |
 | `fill` | `true` adds each `keep` value that the copy lacks, on every run. See [Add missing values on every run](#add-missing-values-on-every-run). |
 | `[[storage.files.set]]` | Rows of `key` and `value` that write a value into the copy on every run. See [Set a value in the copy on every run](#set-a-value-in-the-copy-on-every-run). |

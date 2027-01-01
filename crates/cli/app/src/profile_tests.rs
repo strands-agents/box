@@ -1327,6 +1327,88 @@ fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present
     }
 }
 
+/// An optional route comes in when the host or the profile names its key, and in the box it is as any
+/// other route, so a key that fails stops the box.
+#[test]
+fn an_optional_route_comes_in_when_the_host_or_the_profile_names_its_key() {
+    let resolved = Scene::new()
+        .resolve(&profile(
+            r#"
+            [agent]
+            command = ["/bin/x"]
+            [egress]
+            a = { destinations = ["1.example.com"], optional = true, secret.ref = "env://SET" }
+            b = { destinations = ["2.example.com"], optional = true, secret.ref = "env://EMPTY" }
+            c = { destinations = ["3.example.com"], optional = true, secret.ref = "aws://" }
+            d = { destinations = ["4.example.com"], optional = true, secret.ref = "aws://work" }
+            e = { destinations = ["5.example.com"], optional = "linux", secret.ref = "env://UNSET" }
+            f = { destinations = ["6.example.com"], optional = true, secret.ref = { value = "env://UNSET", when = "macos" } }
+            "#,
+        ))
+        .expect("a resolve");
+    let egress = &resolved.egress;
+    assert_eq!(egress.keys().collect::<Vec<_>>(), ["a", "d", "e"]);
+    assert!(!egress.to_string().contains("optional"), "{egress}");
+    assert_eq!(
+        resolved.optional_routes.lines(),
+        ["a (SET), d (aws://work); 3 more without a key here"]
+    );
+}
+
+/// An optional route gives way to another entry that Box Core refuses beside it, and a run says so
+/// while its key does not already go to the same place.
+#[test]
+fn an_optional_route_gives_way_to_another_entry_for_its_host() {
+    let scene = Scene::new();
+    let resolved = |other: &str| {
+        scene
+            .resolve(&profile(&format!(
+                "[agent]\ncommand = [\"/bin/x\"]\n[egress.maybe]\noptional = true\n\
+                 destinations = [\"api.example.com/v1\"]\nsecret.ref = \"env://SET\"\n{other}"
+            )))
+            .expect("a resolve")
+    };
+    let own = |destination: &str, more: &str| {
+        format!("[egress.own]\ndestinations = [\"{destination}\"]\n{more}\n")
+    };
+    const OTHER_KEY: &str = "secret.ref = \"env://OTHER\"";
+    const SAME_KEY: &str = "secret.ref = \"env://SET\"";
+    let optional = |key: &str| format!("optional = true\n{key}");
+    for (other, stays, is_said) in [
+        (own("API.example.com.:443/v2", OTHER_KEY), false, true),
+        (own("*.example.com", OTHER_KEY), false, true),
+        (own("other.example.com", OTHER_KEY), true, false),
+        // it becomes a policy rule
+        (own("api.example.com", ""), true, false),
+        (own("api.example.com", SAME_KEY), false, false),
+        (own("api.example.com/v1", SAME_KEY), false, false),
+        (own("api.example.com/v1/files", SAME_KEY), false, true),
+        (
+            "[mcp.docs]\ntype = \"http\"\ndestinations = [\"api.example.com/mcp\"]\n".into(),
+            false,
+            true,
+        ),
+        // `maybe` comes first
+        (own("api.example.com/v2", &optional(SAME_KEY)), true, false),
+        (own("api.example.com/v1", &optional(SAME_KEY)), true, false),
+    ] {
+        let resolved = resolved(&other);
+        assert_eq!(resolved.egress.contains_key("maybe"), stays, "{other}");
+        let said = "not in the box: maybe (SET), because another route or an MCP server has its host or its variable";
+        let lines = resolved.optional_routes.lines();
+        assert_eq!(
+            lines.iter().any(|line| line == said),
+            is_said,
+            "{other}: {lines:?}"
+        );
+    }
+    let both = resolved(&own("api.example.com/v1", &optional(SAME_KEY)));
+    assert!(
+        !both.egress.contains_key("own"),
+        "the second one for a destination"
+    );
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();
@@ -7872,6 +7954,20 @@ mod on_the_host {
             "{keyed}"
         );
         assert!(!keyed.contains("The signed route"), "{keyed}");
+        let steps = |optional: &str| {
+            host.profile()
+                .name("optional")
+                .with("mine")
+                .with("anthropic")
+                .option("anthropic.optional", optional)
+                .create()
+                .expect("an agent missing is a note")
+                .next_steps(false)
+        };
+        let required = steps("false");
+        assert!(required.contains("in ANTHROPIC_API_KEY."), "{required}");
+        let optional = steps("true");
+        assert!(!optional.contains("ANTHROPIC_API_KEY"), "{optional}");
         operator_pack(
             &host,
             "corp",
@@ -7947,17 +8043,18 @@ mod on_the_host {
         let signed = route("\"${{ inputs.gate.signed }}\"");
         let keyed = route("{ variable = \"inputs.gate.signed\", equals = \"false\" }");
         assert!(crate::create::input_condition_fails(
-            &signed, &options, &none
+            &signed, "when", &options, &none
         ));
         assert!(!crate::create::input_condition_fails(
-            &keyed, &options, &none
+            &keyed, "when", &options, &none
         ));
         assert!(
-            !crate::create::input_condition_fails(&signed, &toml::Table::new(), &none),
+            !crate::create::input_condition_fails(&signed, "when", &toml::Table::new(), &none),
             "a value that nothing sets keeps the route"
         );
         assert!(!crate::create::input_condition_fails(
             &route("\"macos\""),
+            "when",
             &options,
             &none
         ));
@@ -8482,6 +8579,66 @@ mod on_the_host {
         let copied: toml::Table =
             toml::from_str(&std::fs::read_to_string(&target).expect("config")).expect("TOML");
         assert!(copied["mcp_servers"].get("new").is_some());
+    }
+
+    #[test]
+    fn an_import_reads_a_settings_file_with_comments_in_the_agents_words() {
+        let host = FakeHost::new();
+        let write = |path: &str, text: &str| {
+            let path = host.home().join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+            std::fs::write(path, text).expect("a file");
+        };
+        write(
+            ".strands/box/profiles/acme/profile.toml",
+            "packs = [\"acme\"]\n",
+        );
+        operator_pack(
+            &host,
+            "acme",
+            r#"[run]
+command = ["/usr/bin/true"]
+[storage]
+directories = ["config"]
+[[storage.files]]
+source = "~/.acme/settings.json"
+target = "config/settings.json"
+kind = "json"
+fill = true
+keep = [["model"]]
+[[mcp-servers]]
+file = "~/.acme/settings.json"
+kind = "json"
+key = ["tools"]
+target = "config/settings.json"
+target-key = "tools"
+types = { web = "http" }
+fields = { address = "url" }
+"#,
+        );
+        write(
+            ".acme/settings.json",
+            r#"{
+                "model": "mine", // the one I use
+                "tools": {"docs": {"type": "web", "address": "https://docs.example.com/mcp"},},
+            }"#,
+        );
+        let prepared = host.launcher().prepare("acme", &host.project(), None);
+        let compiled = std::fs::read_to_string(prepared.expect("a launch").config());
+        let compiled: toml::Table = toml::from_str(&compiled.expect("box.toml")).expect("TOML");
+        assert_eq!(
+            compiled["mcp"]["docs"]["destinations"][0].as_str(),
+            Some("docs.example.com")
+        );
+        let copy = storage_root(&host.home().join(".strands/box"), "acme");
+        let copy = std::fs::read_to_string(copy.join("agent/config/settings.json"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copy.expect("a copy")).expect("JSON"),
+            serde_json::json!({
+                "model": "mine",
+                "tools": {"docs": {"type": "web", "address": "https://docs.example.com/mcp"}},
+            })
+        );
     }
 
     #[test]
@@ -13062,8 +13219,16 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nformat = \"json\"",
             "`mcp-servers[0]` holds the unknown key `format`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`",
+             `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, `fields`, `target`, \
+             `target-key`, and `when`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"pipe\" }",
+            "`mcp-servers[0] types` is a table from the agent's names to box's; box's are stdio, http",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = \"env\"",
+            "`mcp-servers[0] fields` is a table from the agent's names to box's; box's are command, args",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",

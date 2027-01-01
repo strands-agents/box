@@ -58,7 +58,7 @@ agent, from `~/.strands/box/packs/team-agent/pack.toml`:
 [pack]
 name = "team-agent"
 version = 1              # raise it when the pack changes
-kind = "agent"           # a profile that uses it names one model provider and no other agent
+kind = "agent"           # a profile that uses it names no other agent
 extend = ["@box/base"]   # the settings and tools that every shipped agent pack uses
 
 [requires]
@@ -216,7 +216,9 @@ read = ["${{ home }}/team/handbook"]  # the agent's file tools can also read the
 A profile then lists `team-claude` in place of `@box/claude`. Two packs that each extend
 `@box/claude` can't both go in one profile, but a third pack can extend the two
 ([What a pack holds](packs-reference.md#what-a-pack-holds)). An agent pack can also bring in the
-agent's own MCP servers ([`[[mcp-servers]]` in a pack](packs-reference.md#mcp-servers-in-a-pack)).
+agent's own MCP servers ([`[[mcp-servers]]` in a pack](packs-reference.md#mcp-servers-in-a-pack)), and
+the model providers that you added to its settings
+([`[[model-providers]]` in a pack](packs-reference.md#model-providers-in-a-pack)).
 
 An agent pack can tell its agent how the box works and where your profile is, each time the
 agent starts. Then, when the box blocks something, the agent should say so, name the path, program,

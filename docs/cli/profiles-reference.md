@@ -34,7 +34,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[telemetry]` | Where the box exports its records, such as to an OTLP collector. Box's [`[telemetry.<label>]` reference](../user/config.md#telemetrylabel) lists the keys. A target's `project`, `region`, `log_group`, and `log_stream` can hold [placeholders](#which-fields-take-a-placeholder), so a target can read them from your machine. So can its `destination`, unless it's a `file` target. |
 | `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` checks each element that holds `{ref}` once more for each reference that your profile names in that scheme, with the name of the reference in place of `{ref}`. When the completed element doesn't start with `/` or `~/`, `box` reads it as a path from `/`, where Box starts the program. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
 
-A profile holds no `extend`, `[inputs]`, `[pack]`, or `[[mcp-servers]]`, and `box` stops at any
+A profile holds no `extend`, `[inputs]`, `[pack]`, `[[mcp-servers]]`, or `[[model-providers]]`, and `box` stops at any
 other key it does not know. `box run` sets a few keys for each run, so `box` refuses a profile that
 holds one of them:
 
@@ -303,6 +303,7 @@ written.
 | `source`, and each key in `keep` | Each `[[storage.files]]` row |
 | `value`, and each key in `key` | Each `[[storage.files.set]]` row |
 | `file`, and each element of `key` | Each `[[mcp-servers]]` row |
+| Each element of `files` | Each `[[model-providers]]` row |
 
 A placeholder in any other field is an error. That includes `packs`, `plugins`, `extend`, the `secret` keys
 of a route or a telemetry target, a telemetry target's `kind`, `include`, `accepts`, and `headers`,
@@ -413,7 +414,7 @@ names the version to update to. A requirement that this `box` does not know is r
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
 cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
-the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
+the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` and `[[model-providers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
 
@@ -445,6 +446,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | The start of the placeholder key, such as `sk-ant-`, for an agent that checks the format of its key. The default is `strands_box_`. |
 | `secret.env` | The variable that holds the placeholder, or a list of variables that all hold it, such as `["GITHUB_TOKEN", "GH_TOKEN"]`. With an `env://` reference, the list names that variable too. |
 | `credential.<id>` | One of several credentials on the route, each a table with the keys of `secret`, such as `credential.app_key.ref` and `credential.app_key.header`. A route holds `secret` or `credential`, not both. Box's [Several credentials on one route](../user/egress.md#several-credentials-on-one-route) has the rules. |
+| `optional` | `true`, or a placeholder for a `bool` input. When the route's key isn't set, the box starts without the route instead of stopping. The key is the `env://` variable in the shell where you run `box run`, or for `aws://`, one of the AWS variables below. |
 
 For the other `secret` keys and `[[egress.<name>.backends]]`, see Box's
 [`[egress.<name>]` reference](../user/config.md#egressname).
@@ -453,6 +455,13 @@ With an `env://` reference, the agent gets one placeholder key for all the route
 routes in one pack, or in your profile, can read the same variable if they have the same
 `secret.phantom_prefix`, or none on both. Two packs cannot read one variable, because the
 placeholder works at every host that reads it.
+
+An optional `aws://` route comes in when your shell sets `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`,
+`AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, or
+`AWS_CONTAINER_CREDENTIALS_FULL_URI`. A profile in your AWS files alone doesn't count. An optional
+route whose `secret.ref` names its key itself, such as `aws://work`, always comes in. A key that is set
+and doesn't work stops the run. An optional route stays out when an MCP server in your profile or
+another route with a credential has its host.
 
 A route that holds only `destinations` is a route with no credential, such as the login service an
 agent signs in to:

@@ -407,6 +407,7 @@ mod trial {
                     observations: None,
                     resources: None,
                     install: None,
+                    saved_logins: None,
                     shared: None,
                 },
             )?;

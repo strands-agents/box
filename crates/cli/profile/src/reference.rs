@@ -402,6 +402,7 @@ fn resolve_tools(
     }
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
+    resolved.optional_routes = expanded.optional_routes;
     resolved.policy = policy;
     resolved.source_owners = owners;
     tools.dropped.extend(expanded.dropped);
@@ -413,6 +414,7 @@ fn resolve_tools(
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
     resolved.tools = tools;
+    resolved.provider_tables = expanded.provider_tables;
     Ok((resolved, expanded.mcp_sources))
 }
 

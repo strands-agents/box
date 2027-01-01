@@ -9,8 +9,11 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
+use crate::optional_routes::{OPTIONAL, OptionalRoutes, named_by};
+use crate::own_providers;
 use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
+use crate::saved_logins;
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
 use crate::storage_files::{LINK_STRAIGHT, Refusals, StorageFile};
 
@@ -35,6 +38,8 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    own_providers::TABLE,
+    saved_logins::TABLE,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -1359,12 +1364,20 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             BANNER,
         ]
     } else {
-        &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
+        &[
+            EXTEND,
+            INCLUDE,
+            "inputs",
+            "pack",
+            MCP_SERVERS,
+            own_providers::TABLE,
+        ]
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
         check_pack_conditions(&layer.table)?;
     }
+    saved_logins::check(layer)?;
     if let Some(key) = refused.iter().find(|key| layer.table.contains_key(**key)) {
         let reason = if layer.shared {
             format!("a pack holds no `{key}`; `{key}` belongs in a profile")
@@ -1437,7 +1450,16 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                own_providers::TABLE,
+                saved_logins::TABLE,
+            ],
         )
     } else {
         (
@@ -2449,6 +2471,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             collect_values(&section, &mut Vec::new(), &mut values).map_err(invalid)?;
         }
         check_mcp_rows(&table).map_err(invalid)?;
+        own_providers::rows(&table).map_err(invalid)?;
         refuse_duplicate_targets(&mut targets, &layer.name, &table).map_err(|reason| {
             Error::Profile {
                 path: root.clone(),
@@ -3836,6 +3859,7 @@ fn joins(at: &[String]) -> bool {
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]
         || at == [MCP_SERVERS]
+        || at == [own_providers::TABLE]
         || at == ["agent", "ingress"]
         || matches!(at, [mcp, _, mach, list] if mcp == "mcp" && mach == MACH && MACH_LISTS.contains(&list.as_str()))
 }
@@ -3861,12 +3885,13 @@ struct McpRow<'a> {
     keys: Vec<String>,
     env_var_locations: BTreeMap<String, mcp::Role>,
     env_var_syntax: Option<mcp::Syntax>,
+    shape: mcp::Shape,
     target: Option<(String, Vec<String>)>,
     when: Option<&'a toml::Value>,
 }
 
 /// One `[[mcp-servers]]` row: its `file`, its `kind`, its `key` list, its `env-var-locations`, its
-/// `env-var-syntax`, and its `when`.
+/// `env-var-syntax`, its `types` and `fields`, and its `when`.
 fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     let row = row
         .as_table()
@@ -3880,6 +3905,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
                 | "env-var-locations"
                 | "env-var-syntax"
                 | "command-prefix"
+                | "types"
+                | "fields"
                 | "when"
                 | "target"
                 | "target-key"
@@ -3887,8 +3914,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     }) {
         return Err(format!(
             "`{at}` holds the unknown key `{key}`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`"
+             `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, `fields`, `target`, \
+             `target-key`, and `when`"
         ));
     }
     let forms = match row.get("env-var-syntax") {
@@ -3967,6 +3994,27 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
             env_var_locations.insert(field.clone(), role);
         }
     }
+    let words = |key: &str, known: &[&str]| -> Result<BTreeMap<String, String>, String> {
+        let refused = || {
+            let known = known.join(", ");
+            format!("`{at} {key}` is a table from the agent's names to box's; box's are {known}")
+        };
+        let table = row
+            .get(key)
+            .map(|table| table.as_table().ok_or_else(refused));
+        let entries = table.transpose()?.into_iter().flatten();
+        entries
+            .map(|(name, own)| match own.as_str() {
+                Some(own) if known.contains(&own) => Ok((name.clone(), own.to_string())),
+                _ => Err(refused()),
+            })
+            .collect()
+    };
+    let shape = mcp::Shape {
+        types: words("types", &["stdio", "http"])?,
+        // all but `type`, whose values `types` names
+        fields: words("fields", &mcp::KNOWN_FIELDS[1..])?,
+    };
     let file = string_field(row, "file", at)?.ok_or_else(|| format!("`{at}` needs `file`"))?;
     let kind = string_field(row, "kind", at)?
         .ok_or_else(|| format!("`{at}` needs `kind`, \"json\" or \"toml\""))?;
@@ -4020,6 +4068,7 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
         keys,
         env_var_locations,
         env_var_syntax,
+        shape,
         when: row.get("when"),
     })
 }
@@ -4267,8 +4316,10 @@ pub(crate) struct Expanded {
     pub(crate) storage: Storage,
     pub(crate) inputs: Vec<Input>,
     pub(crate) mcp_sources: Vec<mcp::Source>,
+    pub(crate) provider_tables: Vec<own_providers::Table>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    pub(crate) optional_routes: OptionalRoutes,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4340,6 +4391,7 @@ struct Resolver<'a, S> {
     /// Each optional `deny` or `deny_write` entry whose `when` holds: its process, list, key, and
     /// path.
     optional_denies: Vec<(String, String, String, PathBuf)>,
+    optional_routes: OptionalRoutes,
 }
 
 /// The character that stands for a pack's literal `*` in a path until it is matched.
@@ -4393,6 +4445,7 @@ pub(crate) fn expand(
             ));
         }
     };
+    let provider_rows = own_providers::rows(&table).map_err(refused)?;
     let mut tool_rows: Vec<(String, toml::Value)> = Vec::new();
     let mut tool_storage: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
     if let Some(toml::Value::Table(tools)) = table.get_mut("tool") {
@@ -4467,6 +4520,7 @@ pub(crate) fn expand(
         list: None,
         grants: Vec::new(),
         optional_denies: Vec::new(),
+        optional_routes: OptionalRoutes::default(),
     };
     let mut table = resolver.fill(table).map_err(|reason| Unresolved {
         reason,
@@ -4530,6 +4584,13 @@ pub(crate) fn expand(
     let mut files = files;
     files.extend(copies);
     files.retain(|file| !resolver.skipped.contains_key(&file.target));
+    let provider_tables = resolver
+        .provider_tables(provider_rows, &files, &refusals)
+        .map_err(|reason| Unresolved {
+            reason,
+            absent: resolver.absent,
+            tool: None,
+        })?;
     let storage = Storage {
         root: inputs.storage.to_path_buf(),
         directories: resolver.storage.values().cloned().collect(),
@@ -4547,12 +4608,19 @@ pub(crate) fn expand(
         hook_scripts: Vec::new(),
         refusals,
     };
+    let servers = table.get("mcp").and_then(toml::Value::as_table);
+    let servers = servers.cloned().unwrap_or_default();
+    if let Some(routes) = table.get_mut("egress").and_then(toml::Value::as_table_mut) {
+        resolver.optional_routes.keep_apart(routes, &servers);
+    }
     Ok(Expanded {
         table,
         storage,
         inputs: resolver.read,
         mcp_sources,
+        provider_tables,
         dropped: resolver.dropped,
+        optional_routes: resolver.optional_routes,
     })
 }
 
@@ -5950,6 +6018,73 @@ impl<S: Sources> Resolver<'_, S> {
         Ok(path)
     }
 
+    /// The host settings file `raw`, with the reason when `box` reads no `what` from it: it lies where a
+    /// box can write, is reached through such a place, or lies in a path that a secret source protects.
+    fn settings(
+        &mut self,
+        raw: &str,
+        at: &str,
+        what: &str,
+        refusals: &Refusals,
+    ) -> Result<(PathBuf, Option<String>), String> {
+        let (file, refused) = self.import_source(raw, at, refusals)?;
+        let refused = refused
+            .or_else(|| {
+                let reason = refusals.reach(&file).or_else(|| refusals.protects(&file))?;
+                Some(format!("{reason}; box reads no {what} from there"))
+            })
+            .or_else(|| {
+                let straight = format!(
+                    "box reads no {what} through there; to have it read, link straight to a place \
+                     outside it"
+                );
+                refusals.check_way(&file, &straight).err()
+            });
+        Ok((file, refused))
+    }
+
+    /// Each `[[model-providers]]` row, resolved, with the row of `files` that writes its target.
+    fn provider_tables(
+        &mut self,
+        rows: Vec<own_providers::Row>,
+        files: &[StorageFile],
+        refusals: &Refusals,
+    ) -> Result<Vec<own_providers::Table>, String> {
+        let mut tables = Vec::new();
+        for (index, row) in rows.into_iter().enumerate() {
+            let at = format!("{}[{index}]", own_providers::TABLE);
+            if let Some(when) = &row.when
+                && !self.when(when, &format!("{at} when"))?
+            {
+                continue;
+            }
+            let target = self.target(&row.target, &at)?.0;
+            let writes = |file: &StorageFile| file.target == target && file.edit.is_some();
+            let Some(copy) = files.iter().position(writes) else {
+                // the run says why that file is not written
+                if self.skipped.contains_key(&target) {
+                    continue;
+                }
+                return Err(format!(
+                    "`{at} target` is no target of a `[[storage.files]]` row with a `kind`"
+                ));
+            };
+            let mut settings = Vec::new();
+            for file in &row.files {
+                settings.push(self.settings(file, &format!("{at} files"), "provider", refusals)?);
+            }
+            let mut options = self.values.keys().map(|name| format!("inputs.{name}"));
+            let in_files = |name: String| row.files.iter().any(|file| file.contains(&name));
+            tables.push(own_providers::Table {
+                files: settings,
+                copy,
+                is_chosen: options.any(in_files),
+                row,
+            });
+        }
+        Ok(tables)
+    }
+
     /// Each `[[mcp-servers]]` row whose `when` holds, resolved, with the reason when its file lies
     /// where a box can write, is reached through such a place, or lies in a path that a secret
     /// source protects.
@@ -6013,6 +6148,7 @@ impl<S: Sources> Resolver<'_, S> {
                     active,
                     file: PathBuf::new(),
                     kind: written.kind,
+                    shape: written.shape,
                     key: Vec::new(),
                     env_var_locations: written.env_var_locations,
                     env_var_syntax: written.env_var_syntax,
@@ -6020,31 +6156,19 @@ impl<S: Sources> Resolver<'_, S> {
                 });
                 continue;
             }
+            let place = format!("{at} file");
             let (file, refused) =
-                self.import_source(&written.file, &format!("{at} file"), refusals)?;
+                self.settings(&written.file, &place, "MCP configuration", refusals)?;
             let mut keys = Vec::new();
             for (place, key) in written.keys.iter().enumerate() {
                 keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
             }
-            let refused = refused
-                .or_else(|| {
-                    refusals
-                        .reach(&file)
-                        .or_else(|| refusals.protects(&file))
-                        .map(|reason| {
-                            format!("{reason}; box reads no MCP configuration from there")
-                        })
-                })
-                .or_else(|| {
-                    let straight = "box reads no MCP configuration through there; to have it \
-                                    read, link straight to a place outside it";
-                    refusals.check_way(&file, straight).err()
-                });
             sources.push(mcp::Source {
                 target,
                 active,
                 file,
                 kind: written.kind,
+                shape: written.shape,
                 key: keys,
                 env_var_locations: written.env_var_locations,
                 env_var_syntax: written.env_var_syntax,
@@ -6325,6 +6449,22 @@ impl<S: Sources> Resolver<'_, S> {
                         unwrap.push((key.clone(), value));
                     }
                 }
+                if at.as_slice() == ["egress"] {
+                    for (key, item) in table.iter_mut() {
+                        let Some(route) = item.as_table_mut().filter(|_| !off.contains(key)) else {
+                            continue;
+                        };
+                        route.remove(saved_logins::LOGIN);
+                        if !self.is_optional(key, route)? {
+                            continue;
+                        }
+                        let place = named_by(route, |name| self.sources.env(name));
+                        if place.is_none() {
+                            off.push(key.clone());
+                        }
+                        self.optional_routes.add(key, place);
+                    }
+                }
                 for key in off {
                     table.remove(&key);
                 }
@@ -6373,6 +6513,15 @@ impl<S: Sources> Resolver<'_, S> {
             *entries = selected;
         }
         Ok(())
+    }
+
+    /// Whether the route `name` is optional, which its `optional` says and which this takes out.
+    fn is_optional(&mut self, name: &str, route: &mut toml::Table) -> Result<bool, String> {
+        match route.remove(OPTIONAL) {
+            None => Ok(false),
+            Some(toml::Value::Boolean(optional)) => Ok(optional),
+            Some(condition) => self.when(&condition, &format!("egress.{name} {OPTIONAL}")),
+        }
     }
 
     /// The value of the host variable that an `env` entry `{ from = "env:<NAME>" }` names, escaped

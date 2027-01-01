@@ -4,9 +4,17 @@ name = "@box/openai"
 version = 1
 kind = "support"
 
+# For an agent that finds its providers by key, as OpenCode does.
+[inputs.openai.optional]
+description = "Start the box without this provider when its key isn't set, instead of stopping."
+type = "bool"
+default = false
+
 # The box adds your API key to each request, as `Authorization: Bearer`. The agent gets a stand-in
 # value that starts with sk-, so a harness that checks the key's format accepts it.
 [egress.openai]
+optional = "${{ inputs.openai.optional }}"
+login = "openai"
 destinations = ["api.openai.com"]
 secret.ref = "env://OPENAI_API_KEY"
 secret.phantom_prefix = "sk-"
