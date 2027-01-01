@@ -448,7 +448,7 @@ fn relay(
     };
     let mut view: Option<OpenView> = None;
     let mut opening: Option<Instant> = None;
-    let mut suspending: Option<Instant> = None;
+    let mut suspending: Option<(Instant, suspend::Signals)> = None;
     // When the user read that policy is off, on the way from the view back to the agent.
     let mut told: Option<Instant> = None;
     let mut nudge: Option<Instant> = None;
@@ -558,7 +558,7 @@ fn relay(
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.suspend) {
-            suspending = Some(Instant::now());
+            suspending = Some((Instant::now(), suspend::listen()?));
             opening = None;
             input.toggle_view = false;
             input.open = false;
@@ -603,11 +603,11 @@ fn relay(
         }
         if !master_closed
             && output.is_empty()
-            && suspending.is_some_and(|at| may_open(&terminal.output_state, at))
+            && let Some((_, signals)) =
+                suspending.take_if(|(at, _)| may_open(&terminal.output_state, *at))
         {
-            suspending = None;
             told = None;
-            if !pause(terminal, &mut output, master)? {
+            if !pause(terminal, &mut output, master, signals)? {
                 // Nothing here touches the terminal any more
                 pending_input.close();
                 finishing = true;
@@ -758,7 +758,9 @@ fn relay(
                 },
                 // An agent that prints without a break would put a pause off for ever
                 events: (if phase != DisplayPhase::Ready
-                    && !suspending.is_some_and(|at| may_open(&terminal.output_state, at))
+                    && !suspending
+                        .as_ref()
+                        .is_some_and(|(at, _)| may_open(&terminal.output_state, *at))
                     && held < HELD_LIMIT
                     && output.len()
                         + native_startup
@@ -1000,9 +1002,13 @@ fn close_view(
 }
 
 /// Pause the run until the shell's `fg`, and give the host back the agent's modes. Return false when the
-/// run ends instead, and leave the terminal to the shell.
-fn pause(terminal: &mut Terminal, output: &mut Vec<u8>, master: &File) -> io::Result<bool> {
-    let signals = suspend::listen()?;
+/// run ends instead, also by one of `signals` that came since the key, and leave the terminal to the shell.
+fn pause(
+    terminal: &mut Terminal,
+    output: &mut Vec<u8>,
+    master: &File,
+    signals: suspend::Signals,
+) -> io::Result<bool> {
     let mut leave = terminal.output_state.leave();
     if terminal.output_state.alternate().is_none() {
         // below the agent's last lines, which can lie under its cursor

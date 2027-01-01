@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd as _;
 use std::time::Duration;
 
 use nix::libc;
-use signal_hook::iterator::Signals;
+pub(super) use signal_hook::iterator::Signals;
 
 /// How often a run looks for the signal that woke it, and how many times before it takes that it did not
 /// stop. Counted and not timed, because no step passes while the run is stopped.
