@@ -17,12 +17,13 @@ use containment::{ContainmentConfig, ContainmentWarning, Network, Operation, Sco
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
+use crate::paths::{disk_identity, lies_within, respelled_under};
 use crate::record::config::filesystem::{
     self, DirectGrant, DirectReach, FilesystemContext, OtherWrite, SearchPath,
 };
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
-use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
+use crate::record::layout::{BoxRoot, StateFile};
 use crate::run::contain::executable;
 use crate::run::contain::runtime_minimum::{self, MinimumCell};
 use crate::run::hosted::Attachment;
@@ -248,7 +249,7 @@ fn with_context<T>(
     protected_sources: &[AuthoritySource],
     judge: impl FnOnce(&FilesystemContext<'_>) -> Result<T, ConfigError>,
 ) -> Result<T, BoxError> {
-    let operator_home = crate::record::layout::operator_home_directory()?;
+    let operator_home = crate::paths::operator_home_directory()?;
     // Canonical, because a `~/` entry resolves against it and carries the identity the kernel
     // checks.
     let canonical_home = operator_home
@@ -258,7 +259,7 @@ fn with_context<T>(
     let policy = tables
         .policy
         .as_deref()
-        .map(crate::record::layout::resolved_to_its_deepest_existing_ancestor);
+        .map(crate::paths::resolved_to_its_deepest_existing_ancestor);
     let mut authority_directories: Vec<PathBuf> = Vec::new();
     for directory in protected_sources
         .iter()
@@ -330,11 +331,11 @@ fn upstream_trust_paths(
         // a write to the link's target is judged.
         let sits = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => {
-                crate::record::layout::resolved_to_its_deepest_existing_ancestor(parent).join(name)
+                crate::paths::resolved_to_its_deepest_existing_ancestor(parent).join(name)
             }
             _ => path.clone(),
         };
-        let resolves = crate::record::layout::resolved_to_its_deepest_existing_ancestor(&path);
+        let resolves = crate::paths::resolved_to_its_deepest_existing_ancestor(&path);
         for candidate in [sits, resolves] {
             if !paths.contains(&candidate) {
                 paths.push(candidate);
@@ -453,7 +454,7 @@ pub(crate) struct Boundary {
 pub(crate) fn places_of(folders: impl IntoIterator<Item = PathBuf>) -> SearchPath {
     let mut places = SearchPath::default();
     for entry in folders {
-        let (end, way) = crate::record::layout::end_and_way(&entry);
+        let (end, way) = crate::paths::end_and_way(&entry);
         places.directories.push(end);
         places.names.extend(way);
     }
@@ -473,10 +474,10 @@ impl Boundary {
         let attachment = site.attachment;
         let table = launch.table;
 
-        let operator_home = crate::record::layout::operator_home_directory()?;
+        let operator_home = crate::paths::operator_home_directory()?;
         let declared_home = spec.env.get("HOME").map(PathBuf::from);
         if let Some(declared) = &declared_home {
-            crate::record::layout::refuse_home_in_box_state(declared, layout.root(), table)?;
+            crate::record::home::refuse_home_in_box_state(declared, layout.root(), table)?;
         }
         let home = declared_home.unwrap_or_else(|| operator_home.clone());
         let declared_search_path: OsString = spec.search_path();
@@ -997,9 +998,8 @@ impl Boundary {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let containment_config = layout.containment_config("active");
-        let containment_config_file =
-            layout.write_private_opened_file(&containment_config, &config_json, 0o600)?;
+        let containment_config = layout.state_path(&StateFile::CONTAINMENT);
+        let containment_config_file = layout.write(&StateFile::CONTAINMENT, &config_json)?;
 
         // Only the spec's own arguments expand. The trailing argv is what the operator typed, and a
         // prompt holding `${...}` is prompt text rather than a token.
@@ -5140,12 +5140,12 @@ mod tests {
         std::fs::write(&policy, "").expect("a policy");
         let spelled = fixture.path("project/src/../.strands-box/policy.dw");
         assert_eq!(
-            crate::record::layout::resolved_to_its_deepest_existing_ancestor(&spelled),
+            crate::paths::resolved_to_its_deepest_existing_ancestor(&spelled),
             policy
         );
         let absent = fixture.path("project/src/../.strands-box/later/policy.dw");
         assert_eq!(
-            crate::record::layout::resolved_to_its_deepest_existing_ancestor(&absent),
+            crate::paths::resolved_to_its_deepest_existing_ancestor(&absent),
             policy.parent().unwrap().join("later/policy.dw")
         );
     }
@@ -5506,7 +5506,7 @@ write = ["/Users/example/box-demo/aws-tmp"]
             assert!(
                 !leaf_cells
                     .iter()
-                    .any(|(path, _, _)| path.starts_with(fixture.root.run_directory())),
+                    .any(|(path, _, _)| path.starts_with(fixture.root.root().join("run"))),
                 "a leaf reaches nothing under the run directory: {leaf_cells:?}"
             );
             // A native-egress leaf may connect to any socket it can see, so the box directory must

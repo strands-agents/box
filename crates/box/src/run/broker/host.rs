@@ -130,14 +130,13 @@ pub(crate) struct BrokerHost {
 impl BrokerHost {
     /// Bind through the trusted helper without accepting or processing any request.
     pub(crate) fn bind(layout: &BoxRoot) -> Result<std::os::unix::net::UnixListener, BoxError> {
-        let displayed_socket = layout.broker_socket();
-        if layout.path_exists(&displayed_socket)? {
+        if layout.has_broker_socket()? {
             return Err(ShellError::Serve {
                 source: io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!(
                         "broker socket already exists: {}",
-                        displayed_socket.display()
+                        layout.broker_socket().display()
                     ),
                 ),
             }

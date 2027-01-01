@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError, InstallationError};
+use crate::paths::{disk_identity, lies_within};
 use crate::record::config::filesystem::DirectReach;
-use crate::record::layout::{disk_identity, lies_within};
 
 #[cfg(target_os = "linux")]
 #[path = "installation_mounts.rs"]

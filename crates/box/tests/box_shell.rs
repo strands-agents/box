@@ -1124,7 +1124,7 @@ fn a_script_the_workload_cannot_read_is_refused_in_the_workload() {
 /// One image picks its role by filename, so an alias wearing `strands-box-sock-alias`
 /// would reach serve mode — where it takes a socket path and a policy file as
 /// arguments the workload would then control. The alias names are a fixed list in
-/// `layout.rs` rather than an input, which is what makes that impossible; this asserts
+/// `aliases.rs` rather than an input, which is what makes that impossible; this asserts
 /// the kernel agrees.
 #[test]
 fn the_shim_image_name_is_not_on_the_workloads_path() {

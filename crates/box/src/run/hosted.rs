@@ -35,7 +35,7 @@ use policy::{
 use crate::error::{BoxError, ConfigError, DaemonError};
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::{AuthoritySource, Record};
-use crate::record::layout::BoxRoot;
+use crate::record::layout::{BoxRoot, Folder};
 use crate::run::broker::BrokerHost;
 use crate::run::broker::complete::{DiscoveryCoordinator, DiscoveryDoor};
 use crate::run::broker::mcp::DiscoveryRegistryHost;
@@ -229,7 +229,7 @@ fn select_tool_with_commands(
 /// Whether `program` lies under one of `caller`'s own `exec` entries and under none of its `deny`
 /// entries, each judged by its identity.
 fn caller_exec_covers(caller: &ProcessSpec, program: &Path) -> bool {
-    let operator_home = crate::record::layout::operator_home_directory().ok();
+    let operator_home = crate::paths::operator_home_directory().ok();
     let expanded = |entry: &Path| -> Option<PathBuf> {
         let spelled = entry.to_string_lossy();
         // `~` and `~/…` are both home-relative, so neither reaches `canonicalize` as a literal.
@@ -658,7 +658,7 @@ fn caller_directory(requested: &Path, tool: &ProcessSpec, agent_workspace: &Path
     let Ok(resolved) = requested.canonicalize() else {
         return agent_workspace.to_path_buf();
     };
-    let operator_home = crate::record::layout::operator_home_directory().ok();
+    let operator_home = crate::paths::operator_home_directory().ok();
     let lists = &tool.filesystem;
     let mut roots = lists
         .read
@@ -815,8 +815,7 @@ impl HostedBox {
             else {
                 continue;
             };
-            let Ok(opened) = crate::record::layout::open_without_following(program.granted_path())
-            else {
+            let Ok(opened) = crate::paths::open_without_following(program.granted_path()) else {
                 continue;
             };
             bindings.declare_server(
@@ -857,17 +856,16 @@ impl HostedBox {
         // Whatever a previous owner left is stale, because the lock above just proved nothing of
         // this box is running.
         BoxLive::withdraw(root);
-        root.remove_file(&root.broker_socket())?;
+        root.remove_broker_socket()?;
         // Re-created rather than assumed, each singly, so its mode is explicit and a symlink at
         // either name is refused rather than followed.
-        let trust = root.trust_directory();
-        for directory in [root.run_directory(), trust.clone()] {
-            root.create_child_directory(&directory)?;
+        for folder in [Folder::Run, Folder::Trust] {
+            root.make(folder)?;
         }
         // **Both directories are CLEARED, not merely re-created.** Every cached containment config
         // names a proxy port that is about to change, and every certificate in `trust/` was minted
-        root.clear_directory(&root.containment_directory())?;
-        root.clear_directory(&trust)?;
+        root.clear(Folder::Containment)?;
+        root.clear(Folder::Trust)?;
         let trust_certificate = Arc::new(root.open_trust_certificate()?);
 
         let telemetry_port = collector.port();
@@ -967,7 +965,7 @@ impl HostedBox {
         crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {
-                intercept_ca_dir: Some(trust.clone()),
+                intercept_ca_dir: Some(root.trust_directory()),
                 // The gateway serves only a caller that presents this run's token.
                 expected_token: Some(caller.proxy_credentials()),
                 // The servers the gateway frames are the servers the policy door tracks.
@@ -1011,7 +1009,7 @@ impl HostedBox {
         let proxy_port = proxy
             .port()
             .ok_or_else(|| BoxError::from(DaemonError::NoProxyPort))?;
-        require_no_private_key(root, &trust)?;
+        require_no_private_key(root)?;
         let trust_bundle = proxy
             .intercept_ca_path()
             .map(|path| -> Result<TrustBundle, BoxError> {
@@ -1185,7 +1183,7 @@ impl HostedBox {
         let mut sources = Vec::new();
         if let Some(text) = root.read_policy()? {
             sources.push(policy::Policy {
-                origin: root.policy(),
+                origin: root.state_path(&crate::record::layout::StateFile::POLICY),
                 text,
             });
         }
@@ -1382,13 +1380,10 @@ fn host_loopback_overrides() -> Vec<(String, std::net::IpAddr)> {
 const PRIVATE_KEY_LABEL: &[u8] = b"PRIVATE KEY";
 
 /// Refuse to serve when the workload-readable trust directory holds key material.
-fn require_no_private_key(root: &BoxRoot, trust: &Path) -> Result<(), BoxError> {
-    let entries = root.directory_entry_names(trust)?;
-    for entry in entries {
-        let path = trust.join(entry);
-        // **An unreadable entry is refused, not skipped.** This directory is a read grant for the
-        // workload, so a file whose bytes the box cannot inspect is a file it cannot clear.
-        let bytes = root.read_bytes(&path)?;
+fn require_no_private_key(root: &BoxRoot) -> Result<(), BoxError> {
+    // **An unreadable entry is refused, not skipped.** This directory is a read grant for the
+    // workload, so a file whose bytes the box cannot inspect is a file it cannot clear.
+    for (path, bytes) in root.read_trust()? {
         // Searched as bytes. `from_utf8_lossy` allocates a full replacement copy of anything that
         // is not valid UTF-8, and a DER file costs up to three times its size that way.
         if bytes
@@ -1411,6 +1406,7 @@ fn require_no_private_key(root: &BoxRoot, trust: &Path) -> Result<(), BoxError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::layout::StateFile;
 
     #[test]
     fn reserved_name_maps_to_ipv4_loopback() {
@@ -1428,9 +1424,30 @@ mod tests {
         let home = tempfile::tempdir().expect("operator home");
         let root = crate::record::layout::testing::box_root(home.path(), "trust-inspection");
         let trust = root.trust_directory();
-        require_no_private_key(&root, &trust).expect("empty trust directory is inspectable");
+        require_no_private_key(&root).expect("empty trust directory is inspectable");
         std::fs::remove_dir(&trust).expect("remove trust directory");
-        require_no_private_key(&root, &trust).expect_err("missing trust directory is refused");
+        require_no_private_key(&root).expect_err("missing trust directory is refused");
+    }
+
+    #[test]
+    fn a_private_key_or_an_unreadable_file_in_the_trust_directory_is_refused() {
+        let home = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(home.path(), "trust-contents");
+        let trust = root.trust_directory();
+        std::fs::write(trust.join("cert.pem"), "BEGIN CERTIFICATE").expect("a certificate");
+        require_no_private_key(&root).expect("a certificate is public");
+
+        let other = trust.join("other");
+        std::fs::write(&other, b"\xff BEGIN EC PRIVATE KEY").expect("a key");
+        let error = require_no_private_key(&root).expect_err("a key is refused");
+        assert!(
+            error.to_string().contains("other holds a private key"),
+            "{error}"
+        );
+
+        std::fs::remove_file(&other).expect("the key is removed");
+        std::os::unix::fs::symlink(trust.join("cert.pem"), &other).expect("a link");
+        require_no_private_key(&root).expect_err("a file that Box cannot open is refused");
     }
 
     /// A record declaring every server named, so each gets an alias.
@@ -1516,7 +1533,7 @@ mod tests {
             root,
             &policy::Operator::unanchored(),
             vec![policy::Policy {
-                origin: root.policy(),
+                origin: root.state_path(&StateFile::POLICY),
                 text: text.to_string(),
             }],
             grammars,
@@ -2043,7 +2060,7 @@ mod tests {
                 "the unreadable server remains executable"
             );
             assert!(
-                crate::record::layout::open_without_following(&server).is_err(),
+                crate::paths::open_without_following(&server).is_err(),
                 "this control requires a server file the test user cannot read"
             );
             let engine = bind(&root, &record, PERMITS);
@@ -2228,7 +2245,7 @@ mod tests {
             root,
             record,
             vec![policy::Policy {
-                origin: root.policy(),
+                origin: root.state_path(&StateFile::POLICY),
                 text: r#"permit (principal, action == Box::Action::"mcp:call", resource);
 permit (principal, action == Box::Action::"shell:spawn", resource);
 permit (principal, action == alpha::Action::"read", resource);"#
@@ -2298,7 +2315,7 @@ when temporal {
         let root = crate::record::layout::testing::box_root(operator.path(), "codex");
         let record = record_with_mcp(&root, Vec::new());
         let sources = vec![policy::Policy {
-            origin: root.policy(),
+            origin: root.state_path(&StateFile::POLICY),
             text: SOURCE.to_string(),
         }];
         let file = operator.path().join("read-marker");
@@ -2417,7 +2434,7 @@ when temporal {
         let root = crate::record::layout::testing::box_root(operator.path(), "codex");
         let record = record_with_mcp(&root, Vec::new());
         let sources = vec![policy::Policy {
-            origin: root.policy(),
+            origin: root.state_path(&StateFile::POLICY),
             text: SOURCE.to_string(),
         }];
         let (mut hosted, _collector, engine) =
@@ -3524,7 +3541,7 @@ while :; do :; done"#
             &root,
             &record,
             vec![policy::Policy {
-                origin: root.policy(),
+                origin: root.state_path(&StateFile::POLICY),
                 text: "permit (principal, action, resource);".to_string(),
             }],
         );

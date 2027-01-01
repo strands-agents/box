@@ -1,6 +1,6 @@
 //! Why a box refused to run, or stopped running.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why a box refused to run or reload, or stopped running.
 #[derive(Debug)]
@@ -655,6 +655,29 @@ pub(crate) enum LayoutError {
 
     #[error("box path is not a directory: {path}")]
     NotADirectory { path: PathBuf },
+}
+
+impl LayoutError {
+    /// Name `path` in the refusal for a failed open, create or write.
+    pub(crate) fn creating(path: &Path) -> impl Fn(std::io::Error) -> BoxError + '_ {
+        |source| {
+            let path = path.to_path_buf();
+            Self::Create { path, source }.into()
+        }
+    }
+
+    /// Name `path` in the refusal for a failed read.
+    pub(crate) fn reading(path: &Path) -> impl Fn(std::io::Error) -> BoxError + '_ {
+        |source| {
+            let path = path.to_path_buf();
+            Self::ReadDirectory { path, source }.into()
+        }
+    }
+
+    pub(crate) fn unsafe_directory(path: &Path, reason: impl Into<String>) -> BoxError {
+        let (path, reason) = (path.to_path_buf(), reason.into());
+        Self::UnsafeDirectory { path, reason }.into()
+    }
 }
 
 /// What a run found where this box's durable history belongs.

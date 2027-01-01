@@ -217,9 +217,9 @@ fn a_name_through_a_directory_mount_finds_its_underlying_installation() {
         names_at_mounts(std::slice::from_ref(&visible), fixture.identity(), &mounts).unwrap();
     assert!(names.contains(&fixture.installed), "{names:?}");
     assert!(
-        names.iter().any(|name| {
-            crate::record::layout::lies_within(name, &fixture.root.join("storage"))
-        })
+        names
+            .iter()
+            .any(|name| { crate::paths::lies_within(name, &fixture.root.join("storage")) })
     );
 }
 
@@ -239,11 +239,11 @@ fn a_file_mount_exposes_a_name_below_an_unrelated_writable_directory() {
     .unwrap();
     assert!(names.contains(&alias), "{names:?}");
     assert!(
-        names.iter().any(|name| {
-            crate::record::layout::lies_within(name, &fixture.root.join("workspace"))
-        })
+        names
+            .iter()
+            .any(|name| { crate::paths::lies_within(name, &fixture.root.join("workspace")) })
     );
-    assert!(!crate::record::layout::lies_within(
+    assert!(!crate::paths::lies_within(
         &fixture.installed,
         &fixture.root.join("workspace"),
     ));
@@ -268,11 +268,11 @@ fn a_directory_mount_exposes_a_name_below_an_unrelated_writable_directory() {
     .unwrap();
     assert!(names.contains(&alias), "{names:?}");
     assert!(
-        names.iter().any(|name| {
-            crate::record::layout::lies_within(name, &fixture.root.join("workspace"))
-        })
+        names
+            .iter()
+            .any(|name| { crate::paths::lies_within(name, &fixture.root.join("workspace")) })
     );
-    assert!(!crate::record::layout::lies_within(
+    assert!(!crate::paths::lies_within(
         &fixture.installed,
         &fixture.root.join("workspace"),
     ));
@@ -791,12 +791,9 @@ fn real_mount_aliases_preserve_link_counts_and_refuse_overlapping_write_grants()
     bind(&helper, &file_alias);
     bind(&directory, &directory_alias);
     let directory_helper = directory_alias.join("launcher");
-    let source_identity = crate::record::layout::disk_identity(&helper).unwrap();
+    let source_identity = crate::paths::disk_identity(&helper).unwrap();
     for alias in [&file_alias, &directory_helper] {
-        assert_eq!(
-            crate::record::layout::disk_identity(alias),
-            Some(source_identity)
-        );
+        assert_eq!(crate::paths::disk_identity(alias), Some(source_identity));
         assert_eq!(
             std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(alias).unwrap()),
             links_before,
@@ -943,7 +940,7 @@ fn real_mount_aliases_preserve_link_counts_and_refuse_overlapping_write_grants()
     )
     .unwrap();
     assert_eq!(
-        crate::record::layout::disk_identity(&hidden_alias),
+        crate::paths::disk_identity(&hidden_alias),
         Some(source_identity)
     );
     let error = installation

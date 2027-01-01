@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, DaemonError};
-use crate::record::layout::BoxRoot;
+use crate::record::layout::{BoxRoot, StateFile};
 
 /// The `live.json` format this build writes and accepts.
 pub(crate) const LIVE_VERSION: u32 = 4;
@@ -134,20 +134,21 @@ impl BoxLive {
         };
         let text = serde_json::to_string_pretty(&record)
             .map_err(|source| DaemonError::LiveParse { source })?;
-        root.write_this_run_file(&root.live_record(), &text, 0o600)
+        root.write(&StateFile::LIVE, &text)?;
+        Ok(())
     }
 
     /// Read the record, or `None` when there is none this build accepts.
     #[cfg(test)]
     pub(crate) fn read(root: &BoxRoot) -> Option<Self> {
-        let text = root.read_text(&root.live_record()).ok()?;
+        let text = root.read(&StateFile::LIVE).ok()?;
         let record: Self = serde_json::from_str(&text).ok()?;
         (record.version == LIVE_VERSION).then_some(record)
     }
 
     /// Remove the record. A missing file is success, because the point is that none remains.
     pub(crate) fn withdraw(root: &BoxRoot) {
-        let _ = root.remove_file(&root.live_record());
+        let _ = root.remove(&StateFile::LIVE);
     }
 }
 

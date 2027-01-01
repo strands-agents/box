@@ -11,15 +11,15 @@ use std::sync::Arc;
 use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError};
+use crate::paths::{
+    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
+    resolved_through_links,
+};
 use crate::record::config::Record;
 use crate::record::config::filesystem::{DirectReach, kept_trees};
 use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::secret_source::SecretSourceEntry;
-use crate::record::layout::{
-    disk_identity, end_and_way, lies_within, open_without_following, operator_home_directory,
-    resolved_through_links,
-};
 
 use super::aws_helpers::{AwsHelper, AwsHelpers};
 use super::contain::executable::{

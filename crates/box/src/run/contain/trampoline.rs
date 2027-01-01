@@ -803,8 +803,8 @@ fn open_without_following(path: &Path) -> Result<(File, File), TrampolineError> 
         path: path.to_path_buf(),
         reason,
     };
-    let executable = crate::record::layout::open_without_following(path)
-        .map_err(|error| open(error.to_string()))?;
+    let executable =
+        crate::paths::open_without_following(path).map_err(|error| open(error.to_string()))?;
     let reader = executable
         .try_clone()
         .map_err(|error| open(error.to_string()))?;

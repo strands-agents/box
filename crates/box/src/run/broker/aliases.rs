@@ -6,24 +6,70 @@
 //! | `bin/<name>` | one hard link to that image per interpreter name and per MCP server |
 //! | `private/alias-image.stamp` | the SHA-256 of the installed image the copy was taken from |
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::{BoxError, ShellError};
-use crate::record::layout::{ALIAS_IMAGE_FILE, BoxRoot};
+use crate::record::config::mcp::McpServer;
+use crate::record::layout::{ALIAS_IMAGE_FILE, BoxRoot, Folder, StateFile};
+use crate::run::broker::protocol::{PYTHON_ALIAS_NAMES, SHELL_ALIAS_NAMES};
 use crate::run::lock::Lock;
 
 /// The installed image's filename, which must sit beside the box executable.
 const ALIAS_IMAGE_NAME: &str = "strands-box-sock-alias";
+
+/// Every alias name: each shell, each Python, and each MCP program.
+fn alias_names(servers: &[McpServer]) -> impl Iterator<Item = &str> {
+    SHELL_ALIAS_NAMES
+        .into_iter()
+        .chain(PYTHON_ALIAS_NAMES)
+        .chain(mcp_programs(servers))
+}
+
+/// One name per declared program, however many servers share it.
+fn mcp_programs(servers: &[McpServer]) -> impl Iterator<Item = &str> {
+    let mut named = BTreeSet::new();
+    servers
+        .iter()
+        .map(McpServer::program)
+        .filter(move |program| named.insert(*program))
+}
+
+/// The alias paths, which the agent's sandbox gets as exec grants.
+impl BoxRoot {
+    #[cfg(test)]
+    pub(crate) fn all_aliases(&self, servers: &[McpServer]) -> Vec<PathBuf> {
+        self.in_bin(alias_names(servers))
+    }
+
+    pub(crate) fn shell_aliases(&self) -> Vec<PathBuf> {
+        self.in_bin(SHELL_ALIAS_NAMES)
+    }
+
+    pub(crate) fn python_aliases(&self) -> Vec<PathBuf> {
+        self.in_bin(PYTHON_ALIAS_NAMES)
+    }
+
+    pub(crate) fn mcp_aliases(&self, servers: &[McpServer]) -> Vec<PathBuf> {
+        self.in_bin(mcp_programs(servers))
+    }
+
+    fn in_bin<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
+        let bin = self.bin_directory();
+        names.into_iter().map(|name| bin.join(name)).collect()
+    }
+}
 
 /// Place one alias per conventional shell name in the box's `bin/`.
 ///
 /// The run lock proves no workload of this box is executing an alias name while one is replaced.
 pub(crate) fn materialize(
     layout: &BoxRoot,
-    servers: &[crate::record::config::mcp::McpServer],
+    servers: &[McpServer],
     owner: &Lock,
 ) -> Result<(), BoxError> {
     let installation = crate::run::installation::TrustedInstallation::load()?;
@@ -35,7 +81,7 @@ pub(crate) fn materialize(
 /// the workload has exited.
 fn materialize_opened(
     layout: &BoxRoot,
-    servers: &[crate::record::config::mcp::McpServer],
+    servers: &[McpServer],
     installed: &Path,
     source: &File,
     _owner: &Lock,
@@ -54,61 +100,49 @@ fn materialize_opened(
     // The box's own image is cloned once and kept across runs; only an installed image with other
     // bytes replaces it.
     let image = layout.alias_image();
-    let recorded = layout.read_text(&layout.alias_stamp()).ok();
-    if recorded.as_deref() != Some(digest.as_str()) || layout.file_identity(&image)?.is_none() {
-        layout
-            .install_private_image(source, &image, 0o500)
-            .map_err(|error| {
-                materialize_error(&image, format!("place the box's alias image: {error}"))
-            })?;
+    let recorded = layout.read(&StateFile::ALIAS_STAMP).ok();
+    if recorded.as_deref() != Some(digest.as_str())
+        || layout.alias_identity(ALIAS_IMAGE_FILE)?.is_none()
+    {
+        layout.install_alias_image(source).map_err(|error| {
+            materialize_error(&image, format!("place the box's alias image: {error}"))
+        })?;
     }
     let identity = layout
-        .file_identity(&image)?
+        .alias_identity(ALIAS_IMAGE_FILE)?
         .ok_or_else(|| materialize_error(&image, "the placed image is absent".to_string()))?;
 
-    // Shell and Python names alike: one image serves both, dispatching on its own filename, so
-    // materializing is identical and the loop is shared. A name already linked to this box's image
-    // is left alone.
-    for alias in layout.all_aliases(servers) {
-        if layout.file_identity(&alias)? == Some(identity) {
+    // Shell and Python names alike: one image serves both, dispatching on its own filename. A name
+    // already linked to this box's image is left alone.
+    for name in alias_names(servers) {
+        if layout.alias_identity(name)? == Some(identity) {
             continue;
         }
         layout
-            .link_file(&image, &alias)
+            .link_alias(name)
             .map_err(|error| ShellError::Materialize {
-                path: alias,
+                path: layout.bin_directory().join(name),
                 reason: format!("place the Shell alias: {error}"),
             })?;
     }
 
     // **An alias for a server the operator removed is unlinked, not left behind.**
-    let placed: std::collections::BTreeSet<_> = layout
-        .all_aliases(servers)
-        .into_iter()
-        .filter_map(|path| path.file_name().map(std::ffi::OsStr::to_os_string))
-        .chain(std::iter::once(std::ffi::OsString::from(ALIAS_IMAGE_FILE)))
+    let placed = alias_names(servers)
+        .chain([ALIAS_IMAGE_FILE])
+        .map(OsString::from)
         .collect();
-    if let Ok(entries) = layout.directory_entry_names(&layout.bin_directory()) {
-        for entry in entries {
-            if !placed.contains(&entry) {
-                // A failure here is not fatal: the box still serves, and the next `run` retries.
-                let _ = layout.remove_file(&layout.bin_directory().join(entry));
-            }
-        }
-    }
+    // A failure here is not fatal: the box still serves, and the next `run` retries.
+    let _ = layout.remove_all_but(Folder::Bin, &placed);
 
     // **The stamp is written LAST**, after every alias is in place, so an interrupted
     // materialization reads as stale.
-    layout.write_private_file(&layout.alias_stamp(), &digest, 0o600)?;
+    layout.write(&StateFile::ALIAS_STAMP, &digest)?;
 
     Ok(())
 }
 
 /// Whether the placed aliases came from a different installed image than the one on disk now.
-pub(crate) fn is_stale(
-    layout: &BoxRoot,
-    servers: &[crate::record::config::mcp::McpServer],
-) -> bool {
+pub(crate) fn is_stale(layout: &BoxRoot, servers: &[McpServer]) -> bool {
     let Ok(installed) = installed_image() else {
         // No installed image is a failure `materialize` reports with a name and a reason, so it
         // is not this function's to guess at.
@@ -117,29 +151,22 @@ pub(crate) fn is_stale(
     is_stale_against(layout, servers, &installed)
 }
 
-fn is_stale_against(
-    layout: &BoxRoot,
-    servers: &[crate::record::config::mcp::McpServer],
-    installed: &Path,
-) -> bool {
-    let Ok(current) = crate::record::layout::open_without_following(installed)
-        .and_then(|image| image_digest(&image))
+fn is_stale_against(layout: &BoxRoot, servers: &[McpServer], installed: &Path) -> bool {
+    let Ok(current) =
+        crate::paths::open_without_following(installed).and_then(|image| image_digest(&image))
     else {
         return false;
     };
-    if layout.read_text(&layout.alias_stamp()).ok().as_deref() != Some(current.as_str()) {
+    if layout.read(&StateFile::ALIAS_STAMP).ok().as_deref() != Some(current.as_str()) {
         return true;
     }
     // The stamp matches, so the box's image came from this installed image. Every alias must
     // still be a link to it: a declared MCP server added since the last `materialize` has no
     // alias yet, and a name replaced by another file is not this box's image.
-    let Ok(Some(identity)) = layout.file_identity(&layout.alias_image()) else {
+    let Ok(Some(identity)) = layout.alias_identity(ALIAS_IMAGE_FILE) else {
         return true;
     };
-    layout
-        .all_aliases(servers)
-        .into_iter()
-        .any(|alias| layout.file_identity(&alias).ok().flatten() != Some(identity))
+    alias_names(servers).any(|name| layout.alias_identity(name).ok().flatten() != Some(identity))
 }
 
 /// The SHA-256 of the installed image's bytes, as the stamp records it.
@@ -225,12 +252,12 @@ mod tests {
 
     fn materialize_from(
         layout: &BoxRoot,
-        servers: &[crate::record::config::mcp::McpServer],
+        servers: &[McpServer],
         installed: &Path,
         owner: &Lock,
     ) -> Result<(), BoxError> {
-        let source = crate::record::layout::open_without_following(installed)
-            .expect("the fixture image opens");
+        let source =
+            crate::paths::open_without_following(installed).expect("the fixture image opens");
         materialize_opened(layout, servers, installed, &source, owner)
     }
 
@@ -313,7 +340,7 @@ mod tests {
         );
         assert_eq!(
             layout
-                .read_text(&layout.alias_stamp())
+                .read(&StateFile::ALIAS_STAMP)
                 .expect("the stamp reads"),
             digest
         );
@@ -346,7 +373,7 @@ mod tests {
         );
         assert_eq!(
             layout
-                .read_text(&layout.alias_stamp())
+                .read(&StateFile::ALIAS_STAMP)
                 .expect("the stamp reads"),
             digest
         );
@@ -454,7 +481,8 @@ mod tests {
         assert!(!is_stale_against(&layout, &servers, &installed));
 
         // A stamp naming a different image is what a rebuilt install looks like.
-        std::fs::write(layout.alias_stamp(), "0 0.000000000").expect("stand in for an older image");
+        std::fs::write(layout.state_path(&StateFile::ALIAS_STAMP), "0 0.000000000")
+            .expect("stand in for an older image");
         assert!(is_stale_against(&layout, &servers, &installed));
         materialize_from(&layout, &servers, &installed, &owner).expect("re-place everything");
         assert!(!is_stale_against(&layout, &servers, &installed));

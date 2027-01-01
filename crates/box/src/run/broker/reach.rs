@@ -29,9 +29,9 @@ use std::path::{Component, Path, PathBuf};
 
 use policy::{PathRefusal, PathResolver};
 
+use crate::paths::{disk_identity, folded, has_ancestor_among, lies_within};
 use crate::record::config::AuthoritySource;
 use crate::record::config::filesystem::SearchPath;
-use crate::record::layout::{disk_identity, folded, has_ancestor_among, lies_within};
 use crate::run::broker::invalid_input;
 use crate::run::commands::CommandMutationRefusal;
 
@@ -527,7 +527,7 @@ impl Reach {
             return Err(Refused::new(reported_as, AUTHORITY_SOURCE));
         }
 
-        // No exception for a home: `layout::refuse_home_in_box_state` refuses one here first.
+        // No exception for a home: `home::refuse_home_in_box_state` refuses one here first.
         if self.forbidden.iter().any(|root| approved.starts_with(root))
             || has_ancestor_among(approved, &self.forbidden_identities)
         {
@@ -631,7 +631,7 @@ const AUTHORITY_SOURCE: &str =
 
 /// The roots no interpreter path may resolve into, whatever policy permits.
 fn forbidden_roots() -> Vec<PathBuf> {
-    crate::record::layout::reserved_host_roots()
+    crate::record::home::reserved_host_roots()
 }
 
 /// Why the reachable set refused a path, named in the caller's own spelling.

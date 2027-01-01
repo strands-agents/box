@@ -17,9 +17,9 @@ use containment::{ContainmentConfig, Operation, PreparedFilesystemPath, Scope};
 
 use crate::GrantRefusal;
 use crate::error::{BoxError, ConfigError};
+use crate::paths::{lies_within, resolved_to_its_deepest_existing_ancestor};
 use crate::record::config::process::{Filesystem, Grant};
 use crate::record::config::secret_source::{ProtectedPath, Spelled};
-use crate::record::layout::{lies_within, resolved_to_its_deepest_existing_ancestor};
 
 /// One host path a process's own syscalls reach, with no policy decision in the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -798,9 +798,8 @@ fn write_protection(
 /// Judge a read grant on `path` as a box judges a `read` entry, and return whether it lies in a
 /// credential store.
 pub(crate) fn judge_read_grant(path: &Path) -> Result<bool, (GrantRefusal, BoxError)> {
-    let home = crate::record::layout::canonical(
-        &crate::record::layout::operator_home_directory()
-            .map_err(|error| (GrantRefusal::Other, error))?,
+    let home = crate::paths::canonical(
+        &crate::paths::operator_home_directory().map_err(|error| (GrantRefusal::Other, error))?,
     );
     let context = FilesystemContext {
         table: "check_read_grant",
