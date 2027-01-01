@@ -4,6 +4,7 @@
 mod support;
 
 mod bedrock;
+mod bunx;
 mod cargo;
 mod claude;
 mod claude_subscription;

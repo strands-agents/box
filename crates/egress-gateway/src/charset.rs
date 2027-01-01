@@ -1,9 +1,10 @@
-//! The charset a `Content-Type` names, and whether a scan of a body's bytes can find a value in it.
+//! The charset a `Content-Type` names, whether it is UTF-8, and whether a scan of a body's bytes can find a value in it.
 //!
 //! | Rule | Where it lives |
 //! | --- | --- |
 //! | A scan looks for a value's bytes as written and with zero bytes between its characters, so it finds a value in a body in any charset that writes an ASCII character as its own byte, alone or beside zero bytes; a few charsets write it as other bytes or put bytes between two characters, and a body in one of those cannot be scanned | [`hides_ascii`] knows the names of those charsets, and every other name, known or not, is one the scan reads |
 //! | Clients differ in where in a `Content-Type` they find a charset, so a name is taken from every place a client could find one | [`named_in`] takes what follows the next `=` after every `charset` in the value, up to the next `;`, or up to a `,` that a second media type follows, without quotes, and a value that starts with a quote up to the quote that closes it |
+//! | A JSON message is read as UTF-8, so a request that names any other charset for one is not the message that was read | [`is_utf8`] matches `utf-8` and `utf8` alone, as a whole name in any letter case, so a value with anything added to one of them is another charset |
 
 /// The parts of a charset name that mark a charset the scan cannot read, in a name's letters and
 /// digits in lower case: UTF-7 writes any character as base64 text, an EBCDIC charset writes every
@@ -205,6 +206,14 @@ pub(crate) fn hides_ascii(charset: &str) -> bool {
         || PAGE_PREFIXES.iter().find_map(page).is_some()
         || WINDOWS_PREFIXES.iter().find_map(windows_page).is_some()
         || registry_page().is_some()
+}
+
+/// Whether `charset` is a name of UTF-8, `utf-8` or `utf8`, in any letter case, without the
+/// ASCII whitespace around it.
+#[cfg(any(test, feature = "tls-intercept"))]
+pub(crate) fn is_utf8(charset: &str) -> bool {
+    let name = charset.trim_ascii();
+    name.eq_ignore_ascii_case("utf-8") || name.eq_ignore_ascii_case("utf8")
 }
 
 #[cfg(test)]
@@ -725,6 +734,32 @@ mod tests {
             "windows-1047",
         ] {
             assert!(!hides_ascii(charset), "{charset}");
+        }
+    }
+
+    /// UTF-8 has two names here, and a name with anything added to one of them is another
+    /// charset.
+    #[test]
+    fn only_the_two_names_of_utf8_are_utf8() {
+        for name in ["utf-8", "UTF-8", "Utf-8", "utf8", "UTF8", " utf-8\t"] {
+            assert!(is_utf8(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "utf-7",
+            "utf-16",
+            "utf-8,utf-7",
+            "utf-8 utf-7",
+            "utf-8''x",
+            "x-utf-8",
+            "utf_8",
+            "utf-80",
+            "unicode-1-1-utf-8",
+            "us-ascii",
+            "iso-8859-1",
+            "\u{feff}utf-8",
+        ] {
+            assert!(!is_utf8(name), "{name:?}");
         }
     }
 }

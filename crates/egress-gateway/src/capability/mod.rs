@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use credentials::{DestinationPattern, ResponseRedactor};
 
 pub use credential::CredentialCapability;
+#[cfg(feature = "tls-intercept")]
+pub(crate) use credential::content_encoding;
 pub use host::{is_bindable_host, normalize_host};
 
 use zeroize::Zeroizing;

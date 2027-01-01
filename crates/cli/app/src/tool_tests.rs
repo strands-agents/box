@@ -1779,10 +1779,17 @@ fn launcher_packs_import_as_tools_only_when_selected() {
             .expect("ordinary tool pack");
         let declared = tool(&generated, launcher);
         let reads = strings(&declared["filesystem"]["read"]);
-        if launcher != "uvx" {
+        // npx and pnpx are scripts that load their package from the folder above bin. uvx and
+        // bunx are one program file each, so they read only the folder that holds it.
+        if matches!(launcher, "npx" | "pnpx") {
             assert!(
                 reads.contains(&text(&trees.path("launchers"))),
                 "{launcher} can read its installation outside bin: {reads:?}"
+            );
+        } else {
+            assert!(
+                !reads.contains(&text(&trees.path("launchers"))),
+                "{launcher} reads no folder above bin: {reads:?}"
             );
         }
         let env = declared["env"].to_string();
