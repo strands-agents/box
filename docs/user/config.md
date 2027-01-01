@@ -1148,7 +1148,9 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
 `/usr/bin/cc`. A program often runs a helper by that name, so the name has to be there too.
 
 - The grant is the file the link resolves to, checked like any other entry.
-- The box shows that file at the link's name as well, read-only.
+- The box shows that file at the link's name as well, read-only. When an `exec` grant covers the file,
+  the agent can also start it by the link's name. On Linux, a program that finds its libraries or
+  other files from its own folder, such as `java`, has to be started by its real path.
 - The link must sit in its own real folder. A link reached through a linked folder is refused.
 - Two links to one file, such as `/usr/bin/cc` and `/usr/bin/gcc` on Ubuntu, are two entries. A
   link beside a `read` folder that holds its file is kept too, because the link's name is outside

@@ -278,6 +278,47 @@ fn a_read_entry_naming_a_link_to_a_file_reads_by_both_names() {
     );
 }
 
+/// **An `exec` entry on a file starts it by the name of a link that a read entry names.** A link to
+/// a file with no `exec` entry stays data.
+#[test]
+fn a_program_with_an_exec_entry_starts_by_the_name_of_its_link() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let request = Request::with_policy("program-link", PERMIT_EVERY_EFFECT);
+    let tools = request.operator_home().join("tools");
+    std::fs::create_dir(&tools).expect("a tools folder");
+    let linked = |name: &str| {
+        let program = Path::new("/usr/bin").join(name);
+        let program = program.canonicalize().expect("a system program");
+        let link = tools.join(name);
+        std::os::unix::fs::symlink(&program, &link).expect("a link to the program");
+        (program, link)
+    };
+    let (program, link) = linked("printf");
+    let (other, data) = linked("env");
+    assert_ne!(program, other, "one file with both programs proves nothing");
+    let box_ = request
+        .agent_read(&[link.as_path(), data.as_path()])
+        .agent_list("exec", &[&program.display().to_string()])
+        .expect();
+
+    let output = probe(
+        &box_,
+        &format!(
+            "{} 'LINK=%s\\n' started; {} printf 'DATA=%s\\n' started 2>/dev/null; echo \"status $?\"",
+            shell_quote(&link),
+            shell_quote(&data)
+        ),
+    );
+
+    assert_ran(&output);
+    let seen = stdout(&output);
+    assert!(seen.contains("LINK=started"), "{output:?}");
+    assert!(!seen.contains("DATA="), "{output:?}");
+    assert!(seen.contains("status 126"), "{output:?}");
+}
+
 /// **A link whose target path crosses a linked folder reads by its own name**, and nothing beside.
 #[test]
 fn a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names() {
