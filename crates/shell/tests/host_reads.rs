@@ -75,7 +75,8 @@ fn a_command_that_rewrites_the_file_it_reads_keeps_every_byte() {
     assert!(after.iter().all(|byte| *byte == b'b'), "every byte is new");
 }
 
-/// The message for an open that would empty a file a reader still has bytes to come from.
+/// The message for an open that would empty or write over a file a reader still has bytes to
+/// come from.
 const STILL_READ: &str =
     "this file is still being read; write to another file, then rename it over this one";
 
@@ -124,8 +125,18 @@ fn a_larger_file_still_read_under_another_name_is_not_emptied() {
 
 #[test]
 fn a_write_without_truncation_to_a_larger_file_still_read_is_refused() {
-    // `1<> f` opens for reading and writing, which cuts the file to what was written at the close.
+    // `1<> f` opens for reading and writing, and the write starts at the start of the file. A
+    // command that writes more than it has read would pass the read and then read its own output.
     assert_refused_and_whole("tr a b < f 1<> f", "f");
+}
+
+#[test]
+fn an_append_to_a_larger_file_still_read_adds_one_copy() {
+    // The read stops at the length the file had at its open, so the append never reaches it.
+    let (out, after, size) = on_a_larger_file("cat < f >> f");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert_eq!(after.len(), 2 * size);
+    assert!(after.iter().all(|byte| *byte == b'a'));
 }
 
 #[test]

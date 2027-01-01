@@ -504,8 +504,8 @@ fn open_file(
 /// Open the pinned file as a descriptor of `proc`.
 ///
 /// A read that fails past the first [`HOST_READ_AT_OPEN`] bytes, or finds the file shorter than
-/// it was at the open, reaches the command as the end of the file, so an open that would empty a
-/// file `readers` still holds is refused. A write reaches the host before the writer's `write`
+/// it was at the open, reaches the command as the end of the file, so an open that would empty or
+/// write over a file `readers` still holds is refused. A write reaches the host before the writer's `write`
 /// returns, so a command's status follows its bytes.
 pub(super) async fn open(
     proc: &mut Process,
@@ -515,8 +515,9 @@ pub(super) async fn open(
     readers: &Arc<Readers>,
     name: &str,
 ) -> io::Result<(Fd, Option<Writer>)> {
-    // A write that is not an append empties the file at the open, or cuts it to what was written
-    // at the close, so it is refused while a reader of this filesystem still has bytes of the
+    // A write that is not an append starts at the start of the file. It empties the file at the
+    // open, or can write over bytes the reader has not taken yet, which the reader then takes
+    // for the file's own. So it is refused while a reader of this filesystem still has bytes of the
     // file to come. `truncate` is asked on its own because `open_file` empties the file for it
     // whatever the other flags are.
     if (flags.truncate || (flags.write && !flags.append))

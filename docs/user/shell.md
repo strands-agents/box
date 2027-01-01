@@ -75,7 +75,9 @@ The Shell reads the first 1 MiB at the open and the rest as the command reads.
 While a command still has more of a file to read, the Shell refuses to open that file in a way that
 would empty or overwrite it. So `tr a b < f > f` and `cp f f` on a file larger than 1 MiB fail with
 `this file is still being read; write to another file, then rename it over this one`, exit `1`, and
-leave the file as it was. bash empties the file for `tr a b < f > f`.
+leave the file as it was. bash empties the file for `tr a b < f > f`. A write in place, as in
+`tr a b < f 1<> f`, is refused too: it starts at the start of the file and can get ahead of the
+read, and the command would then read what it wrote.
 
 A file of up to 1 MiB is rewritten whole. A file only slightly larger can be rewritten whole
 instead of refused, when the Shell has read all of it before the write opens. `cat f >> f` appends
