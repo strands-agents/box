@@ -1,7 +1,9 @@
 # Plugins
 
 A plugin declares a secret source: a host program that reads a secret for each reference in its
-scheme. Box Core runs it outside every sandbox, with the operator's rights. A pack holds data,
+scheme. With `kind = "enrichment"`, it declares an enrichment entry instead: a host program that
+labels each host the agent connects to, or each body it sends or receives, for policy to read.
+Box Core runs either program outside every sandbox, with the operator's rights. A pack holds data,
 and each program that a pack names runs in the box. So a plugin is its own kind of file, and only
 the profile lists one ([decisions.md](decisions.md#only-a-profile-lists-a-plugin)). The profile
 names each reference, and the agent holds a placeholder for it:
@@ -66,8 +68,10 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
 
 - `[plugin]` comes first. It holds the keys of `[pack]`: `name`, `version`, and `kind`, and
   `scheme`. A plugin can hold `[requires]`, which `lang::take_requires` checks as for a pack. Each shared key means what it means in `[pack]`, and
-  `lang::check_header` checks both headers. `kind = "secret-source"` is the one kind. `scheme` is a
-  string that is not empty.
+  `lang::check_header` checks both headers. `kind` is `"secret-source"` or `"enrichment"`. A secret
+  source's `scheme` is a string that is not empty. An enrichment plugin names no `scheme`; it
+  holds `entry`, `subject`, and `labels`, and optionally `min_confidence`, `max_body_bytes`, and
+  `skip_hosts` (`plugin::check_enrichment_header`).
 - The file holds `[plugin]`, `[inputs]`, `[run]`, `[env]`, and `[protect]`. A
   `[secret-source.<scheme>]` table in a plugin stops the load, and the message names the keys of
   a plugin. A `[filesystem]` table stops the load too, and the message names `[protect] paths`.
@@ -75,7 +79,8 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
   command`, and each placeholder in `[inputs]`, such as a `search` folder or a `default`, reads
   only the inputs of its own plugin and no program folder (`root` or `tool.<name>.root`), so no
   pack's input chooses the program.
-- `[run]` holds `command` and `output`, and `kind` decides that, as `[pack] kind` decides the keys
+- `[run]` holds `command` and `output`, or for an enrichment plugin `command`, `timeout`,
+  `start-timeout`, and `max-age`, and `kind` decides that, as `[pack] kind` decides the keys
   of a pack's `[run]`. `command` is a list of strings, so no element takes a `when`, and
   `output` is a string. Element 0 of `command` is exactly
   `${{ inputs.<name> }}`, for an input of the plugin with `type = "program"`. The
@@ -107,6 +112,24 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
 | An `[env]` entry that `[protect] env` names | `pass-secret-env`. |
 | `[protect] paths` | `deny`, with `~` for `${{ home }}`. |
 | Nothing | `protocol = "box.secret-source.v1"`. |
+
+`plugin::enrichment_translated` writes an enrichment plugin as one `[enrichment.<entry>]` table
+instead. Its `[run]` keys keep their names; `min_confidence`, in lowercase, is `min-confidence`,
+`max_body_bytes` is `max-body-bytes`, and `skip_hosts` is `skip-hosts`; each `[env]` entry is in
+`pass-env`; `[protect] paths` is `reads`; and `protocol = "box.enrichment.v1"`. An enrichment
+plugin holds no `[protect] env`.
+
+Box Core requires an `[enrichment] root` beside the tables, a folder that holds each helper's
+program and that no workload reaches. `compile::rooted` writes `root` as `helpers/` of the box
+home (`host::HELPERS`), resolved, whenever the profile lists an enrichment plugin; the operator
+has no way to name another. `compile::refuse_helper_root` then refuses at compile a `helpers/`
+that is a link, the program of an entry that lies outside that folder, naming `helpers/<entry>/`
+as the place to install it, and a grant of the agent, a tool, or a stdio MCP server that reaches
+into the folder where it resolves, or a `read`, `write`, `exec`, or `list` folder that holds it.
+An entry cannot be named `root`, the key that names the folder. So the profile fails at compile with its own words, before
+Box Core refuses the same box at startup. `plugin.toml` stays in `plugins/`, so a plugin is named
+and found as before; only the helper's program moves. A path in `[protect] paths` still becomes
+`reads`, for what a helper needs outside `helpers/`, such as a sign-in folder.
 
 Each pass list keeps the order of `[env]` in the file. The
 layer keeps no `run`, `env`, or `protect`, so
@@ -148,8 +171,11 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   program's own arguments after it, or a program that `env` does not find on `/usr/bin:/bin`,
   stops the load, and so does a chain of more than 8 `#!` lines. A `deny_write` of the writer does not exempt any of them,
   because the program runs outside every sandbox (`Error::SourceProgramUnderWrite`). Each of them
-  that lies in the workspace, the run's storage, or a box home, as written or real, stops the
-  compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
+  that lies in the workspace, the run's storage, or a box home outside its `helpers/`
+  (`host::in_helpers`), as written or real, stops the compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
+  A path written inside the run's `helpers/` that links out of it, such as a virtual environment's
+  interpreter, is judged by each link it follows outside that folder, the `helpers` entry itself
+  included, and the file it reaches (`host::judged_paths`), since no box writes inside the folder.
   An element under `~` is read under the home for this check too, and so is a path that a
   reference completes.
   `mcp::check_links` then refuses each of them that reaches its file through a

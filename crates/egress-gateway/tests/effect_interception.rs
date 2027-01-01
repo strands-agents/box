@@ -14,9 +14,9 @@ use credentials::{
     Backend, DestinationPattern, InjectMode, Locator, RouteSpec, Vault, VaultConfig,
 };
 use egress_gateway::{
-    AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, EgressDecision, Emitter, FailureCategory, McpFrame, MitmConfig,
-    MitmInterceptor, PROXY_ORIGIN_HEADER, StubEmitter,
+    AuditDecision, BodyContent, CapabilitySet, CredentialCapability, EffectAttempt,
+    EffectInterceptor, EffectOutcome, EffectPermit, EgressDecision, Emitter, FailureCategory,
+    McpFrame, MitmConfig, MitmInterceptor, PROXY_ORIGIN_HEADER, StubEmitter,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -47,6 +47,7 @@ enum AttemptSnapshot {
         method: String,
         path: String,
         body_bytes: usize,
+        body: BodySeen,
     },
     ResponseRelease {
         host: String,
@@ -55,6 +56,29 @@ enum AttemptSnapshot {
         path: String,
         status: u16,
     },
+}
+
+/// What an `http:request` attempt lent of its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodySeen {
+    Held(Vec<u8>),
+    Encoded,
+    Streamed,
+    Unread,
+    Partial,
+}
+
+impl BodySeen {
+    fn of(content: &BodyContent<'_>) -> Self {
+        match content {
+            BodyContent::Held(bytes) => Self::Held(bytes.to_vec()),
+            BodyContent::Encoded => Self::Encoded,
+            BodyContent::Streamed => Self::Streamed,
+            BodyContent::Unread => Self::Unread,
+            BodyContent::Partial => Self::Partial,
+            _ => panic!("unexpected future body content"),
+        }
+    }
 }
 
 impl AttemptSnapshot {
@@ -81,6 +105,7 @@ impl AttemptSnapshot {
                 method,
                 path,
                 body_bytes,
+                body,
                 intercepted: _,
                 websocket: _,
                 mcp: _,
@@ -91,6 +116,7 @@ impl AttemptSnapshot {
                 method: (*method).to_string(),
                 path: (*path).to_string(),
                 body_bytes: *body_bytes,
+                body: BodySeen::of(body),
             },
             EffectAttempt::ResponseRelease {
                 host,
@@ -124,6 +150,7 @@ enum Event {
     Attempt(AttemptSnapshot),
     Outcome(EffectKind, EffectOutcome),
     MarkedIndeterminate(EffectKind),
+    Labelled(BodySeen),
 }
 
 #[derive(Clone)]
@@ -131,6 +158,7 @@ struct RecordingInterceptor {
     events: Arc<Mutex<Vec<Event>>>,
     deny: Option<EffectKind>,
     fail_recording: Option<EffectKind>,
+    response_limit: Option<usize>,
 }
 
 impl RecordingInterceptor {
@@ -139,6 +167,7 @@ impl RecordingInterceptor {
             events,
             deny: None,
             fail_recording: None,
+            response_limit: None,
         }
     }
 
@@ -147,6 +176,7 @@ impl RecordingInterceptor {
             events,
             deny: Some(kind),
             fail_recording: None,
+            response_limit: None,
         }
     }
 
@@ -155,11 +185,26 @@ impl RecordingInterceptor {
             events,
             deny: None,
             fail_recording: Some(kind),
+            response_limit: None,
+        }
+    }
+
+    /// Allow everything and ask to label each whole response of at most `limit` bytes.
+    fn labelling(events: Arc<Mutex<Vec<Event>>>, limit: usize) -> Self {
+        Self {
+            events,
+            deny: None,
+            fail_recording: None,
+            response_limit: Some(limit),
         }
     }
 }
 
 impl EffectInterceptor for RecordingInterceptor {
+    fn labels_responses(&self, _host: &str) -> bool {
+        self.response_limit.is_some()
+    }
+
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         let snapshot = AttemptSnapshot::capture(attempt);
         let kind = snapshot.kind();
@@ -174,6 +219,9 @@ impl EffectInterceptor for RecordingInterceptor {
             events: self.events.clone(),
             kind,
             fail_recording: self.fail_recording == Some(kind),
+            response_limit: self
+                .response_limit
+                .filter(|_| kind == EffectKind::HttpRequest),
         }))
     }
 }
@@ -182,6 +230,7 @@ struct RecordingPermit {
     events: Arc<Mutex<Vec<Event>>>,
     kind: EffectKind,
     fail_recording: bool,
+    response_limit: Option<usize>,
 }
 
 impl EffectPermit for RecordingPermit {
@@ -202,6 +251,17 @@ impl EffectPermit for RecordingPermit {
             .lock()
             .unwrap()
             .push(Event::MarkedIndeterminate(self.kind));
+    }
+
+    fn response_limit(&self) -> Option<usize> {
+        self.response_limit
+    }
+
+    fn label_response(&mut self, content: BodyContent<'_>) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Labelled(BodySeen::of(&content)));
     }
 }
 
@@ -284,6 +344,7 @@ fn event_names(events: &[Event]) -> Vec<&'static str> {
                 EffectKind::HttpRequest => "indeterminate:request",
                 EffectKind::ResponseRelease => "indeterminate:response",
             },
+            Event::Labelled(_) => "labelled:response",
         })
         .collect()
 }
@@ -316,6 +377,266 @@ fn assert_gateway_failure(response: &str, category: FailureCategory, reason: &st
     let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
     assert_eq!(body, category.word(), "{response}");
     assert!(!response.contains(reason), "{response}");
+}
+
+#[test]
+fn a_labelled_response_is_held_until_labelled_and_its_request_outcome_follows() {
+    let host = "labels.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 1024)),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/page", &[], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.ends_with("ok"), "{response}");
+
+    let events = wait_for_event_count(&events, 8);
+    assert_eq!(
+        event_names(&events),
+        vec![
+            "attempt:resolve",
+            "attempt:connect",
+            "outcome:connect",
+            "attempt:request",
+            "labelled:response",
+            "outcome:request",
+            "attempt:response",
+            "outcome:response",
+        ],
+        "the labels are recorded with the request outcome before any byte is released"
+    );
+    assert_eq!(events[4], Event::Labelled(BodySeen::Held(b"ok".to_vec())));
+}
+
+/// Start an upstream that answers with `response`, and a gateway whose permits label each response
+/// of at most `limit` bytes into `events`.
+fn labelling_gateway(
+    host: &str,
+    response: &'static [u8],
+    limit: usize,
+) -> (
+    TlsUpstream,
+    egress_gateway::MitmHandle,
+    Arc<Mutex<Vec<Event>>>,
+) {
+    let upstream = TlsUpstream::start_with_response(host, response);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::labelling(events.clone(), limit)),
+    )
+    .unwrap();
+    (upstream, handle, events)
+}
+
+/// The one label a response received, once its request outcome recorded.
+fn label_of(events: &Arc<Mutex<Vec<Event>>>) -> BodySeen {
+    let events = wait_for_event_count(events, 6);
+    let labels: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Labelled(seen) => Some(seen.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "one label: {:?}", event_names(&events));
+    labels[0].clone()
+}
+
+const CHUNKED_REPLY: &[u8] =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+    5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+
+#[test]
+fn a_chunked_response_within_the_limit_is_held_whole_and_then_released() {
+    let host = "chunked-held.test";
+    let (upstream, handle, events) = labelling_gateway(host, CHUNKED_REPLY, 1024);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/page", &[("Accept-Encoding", "gzip, br")], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(
+        response.contains("hello") && response.contains(" world"),
+        "{response}"
+    );
+    assert_eq!(
+        label_of(&events),
+        BodySeen::Held(b"hello world".to_vec()),
+        "a response with no stated length is held as a whole when it ends within the limit"
+    );
+    assert_eq!(
+        upstream.last_request().header("accept-encoding").as_deref(),
+        Some("identity"),
+        "a response Box may label is asked for uncompressed, whatever the workload asked"
+    );
+}
+
+#[test]
+fn a_response_past_the_limit_is_released_whole_and_reads_unlabelled() {
+    let host = "chunked-large.test";
+    let (upstream, handle, events) = labelling_gateway(host, CHUNKED_REPLY, 8);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/page", &[], b"");
+    let response = client.read_response();
+    assert!(
+        response.contains("hello") && response.contains(" world"),
+        "the held part and the rest both reach the workload: {response}"
+    );
+    assert_eq!(label_of(&events), BodySeen::Unread);
+}
+
+#[test]
+fn an_event_stream_is_never_held() {
+    let host = "events.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
+          Content-Length: 12\r\nConnection: close\r\n\r\ndata: one\n\n\n",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/events", &[], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(label_of(&events), BodySeen::Streamed);
+}
+
+#[test]
+fn a_response_with_a_content_coding_is_released_unheld_and_reads_encoded() {
+    let host = "encoded-reply.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\
+          Connection: close\r\n\r\nzip",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/page", &[], b"");
+    let response = client.read_response();
+    assert!(response.ends_with("zip"), "{response}");
+    assert_eq!(
+        label_of(&events),
+        BodySeen::Encoded,
+        "bytes in a content coding are not the response's content, so no helper judges them"
+    );
+}
+
+/// A response whose stated length is past the limit reaches the workload while its upstream is
+/// still sending, since holding it could never end in a label.
+#[test]
+fn a_response_stating_a_length_past_the_limit_is_released_before_it_ends() {
+    let host = "long-reply.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 64)),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request("GET", "/page", &[], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst part".to_vec())
+        .unwrap();
+    let head = client.read_head();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&Event::Labelled(BodySeen::Unread)),
+        "the response read unlabelled before its upstream finished"
+    );
+    drop(sender);
+}
+
+/// An upstream that drops a held response mid-body is `dropped-mid-response`, as it is unheld.
+#[test]
+fn an_upstream_failure_while_a_response_is_held_reads_unread_and_releases_nothing() {
+    let host = "broken-reply.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 1024)),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request("GET", "/page", &[], b"");
+    sender
+        .send(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel".to_vec())
+        .unwrap();
+    drop(sender);
+    let response = client.read_response();
+    assert!(!response.contains("hel"), "{response}");
+    assert_gateway_failure(
+        &response,
+        FailureCategory::DroppedMidResponse,
+        "upstream body",
+    );
+    assert_eq!(label_of(&events), BodySeen::Unread);
+}
+
+/// A response the credential controls refuse is labelled unread, so its request's outcome still
+/// records the labels the history rules read.
+#[test]
+fn a_refused_response_reads_unread() {
+    const VALUE: &str = "fake-label-refusal-0003";
+    let host = "refused-reply.test";
+    let (upstream, sender) = TlsUpstream::start_controlled(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), VALUE);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 1024)),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(3));
+    client.send_request("GET", "/page", &[("Authorization", &authorization)], b"");
+    sender
+        .send(
+            format!("HTTP/1.1 200 OK\r\nx-{VALUE}-echo: 1\r\nContent-Length: 2\r\n\r\nok")
+                .into_bytes(),
+        )
+        .unwrap();
+    drop(sender);
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert_eq!(label_of(&events), BodySeen::Unread);
+}
+
+#[test]
+fn a_gateway_that_labels_no_response_leaves_the_workloads_encoding_alone() {
+    let host = "plain-encoding.test";
+    let upstream = TlsUpstream::start(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("GET", "/page", &[("Accept-Encoding", "gzip")], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(
+        upstream.last_request().header("accept-encoding").as_deref(),
+        Some("gzip")
+    );
 }
 
 #[test]
@@ -941,6 +1262,146 @@ fn an_upload_over_the_read_limit_streams_to_a_destination_without_a_credential()
         &events[3],
         Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes, .. }) if *body_bytes == len
     ));
+}
+
+/// The `http:request` attempt lends the body the workload sent when the gateway holds it whole,
+/// and says only that it is encoded, or unread, when its bytes are not its content or stream past
+/// the read limit.
+#[test]
+fn a_request_attempt_lends_the_body_the_workload_sent() {
+    let host = "lend.test";
+    let upstream = TlsUpstream::start(host);
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 32 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let sent = |headers: &[(&str, &str)], body: &[u8]| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.send_request("POST", "/items", headers, body);
+        let response = client.read_response();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    };
+    sent(&[], br#"{"name":"Jane"}"#);
+    sent(&[("Content-Encoding", "gzip")], b"\x1f\x8b compressed");
+    sent(&[("Content-Encoding", "identity")], b"plain");
+    sent(&[], &[b'a'; 33]);
+
+    // Each request finished before the next was sent, so its attempt is already recorded.
+    let bodies: Vec<BodySeen> = shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            BodySeen::Held(br#"{"name":"Jane"}"#.to_vec()),
+            BodySeen::Encoded,
+            BodySeen::Held(b"plain".to_vec()),
+            BodySeen::Unread,
+        ]
+    );
+}
+
+/// A body question reads the request's path and body from its `http:request` attempt, so both
+/// stay the workload's own wherever the credential capability splices the secret, in a header,
+/// the path, or the query: the real secret reaches the upstream, and the lent path and body keep
+/// the workload's placeholder and never hold the secret.
+#[test]
+fn a_lent_path_and_body_hold_no_credential_the_route_attaches() {
+    const SECRET: &str = "sk_live_never_in_a_lent_body";
+    let cases = [
+        (
+            "lendheader.test",
+            InjectMode::header("Bearer {}".to_string(), None).expect("a valid header placement"),
+        ),
+        (
+            "lendpath.test",
+            InjectMode::url_path("/v1/{}/models").expect("a valid url-path placement"),
+        ),
+        (
+            "lendquery.test",
+            InjectMode::query_param("key").expect("a valid query placement"),
+        ),
+    ];
+    for (host, mode) in cases {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(destination(host, port), env_locator(SECRET), mode),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(
+            destination(host, port),
+            Arc::new(opened.into_vault()),
+        )]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handle = MitmInterceptor::start(
+            config_for(host, &upstream),
+            controls,
+            Arc::new(RecordingInterceptor::allowing(events.clone())),
+        )
+        .unwrap();
+        let authorization = format!("Bearer {phantom}");
+        let (target, path, headers) = match host {
+            "lendheader.test" => (
+                "/items".to_string(),
+                "/items".to_string(),
+                vec![("Authorization", authorization.as_str())],
+            ),
+            "lendpath.test" => {
+                let path = format!("/v1/{phantom}/models");
+                (path.clone(), path, Vec::new())
+            }
+            _ => (
+                format!("/v1/models?key={phantom}"),
+                "/v1/models".to_string(),
+                Vec::new(),
+            ),
+        };
+        let body = format!(r#"{{"note":"{phantom}"}}"#);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("POST", &target, &headers, body.as_bytes());
+        assert_eq!(client.read_status(), 200, "{host}");
+        let seen = upstream.last_request().raw.clone();
+        assert!(
+            seen.contains(SECRET),
+            "{host}: the route attaches the real secret: {seen}"
+        );
+
+        let lent: Vec<(String, BodySeen)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Attempt(AttemptSnapshot::HttpRequest { path, body, .. }) => {
+                    Some((path.clone(), body.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lent,
+            vec![(path, BodySeen::Held(body.into_bytes()))],
+            "{host}: the lent path is the workload's, without its query, and the body its own"
+        );
+        assert!(
+            !format!("{lent:?}").contains(SECRET),
+            "{host}: no lent path or body holds the secret: {lent:?}"
+        );
+    }
 }
 
 /// A plain-HTTP upstream on loopback that reads one request, keeps its body after the first
@@ -3502,12 +3963,15 @@ fn attempts_carry_the_pre_mutation_path_for_a_path_spliced_credential() {
 
 #[test]
 fn attempt_schema_never_carries_body_or_header_content() {
+    const BODY: &[u8] = b"authorization: the secret body content";
     let attempt = EffectAttempt::HttpRequest {
         host: "api.example",
         port: 443,
         method: "POST",
         path: "/v1",
         body_bytes: 42,
+        // The lent body never reaches a rendering of the attempt.
+        body: BodyContent::Held(BODY),
         intercepted: true,
         websocket: false,
         mcp: None,
@@ -3518,6 +3982,13 @@ fn attempt_schema_never_carries_body_or_header_content() {
     assert!(!rendered.contains("authorization"));
     assert!(!rendered.contains("secret"));
     assert!(!rendered.contains("body content"));
+    // Nor as the numbers a derived rendering of the bytes would print.
+    let numbers = BODY[..4]
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!rendered.contains(&numbers), "{rendered}");
 
     // A frame's identity (`tool`) and its args are workload-controlled `params.*`, so a hostile
     // frame could put a forged header or a secret in either. The frame's Debug redacts both, so an
@@ -3529,6 +4000,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
             method: "POST",
             path: "/mcp",
             body_bytes: 64,
+            body: BodyContent::Held(b""),
             intercepted: false,
             websocket: false,
             mcp: Some(McpFrame::ToolCall {
@@ -3881,4 +4353,137 @@ fn a_reply_the_server_holds_open_finishes_once_its_answer_arrives() {
         "the observer finishes while the stream is still open"
     );
     drop(sender);
+}
+
+/// A ranged `GET` to a host whose responses are labelled leaves without its range fields, so the
+/// helper reads the whole body rather than a fragment the workload chose.
+#[test]
+fn a_ranged_read_of_a_labelled_response_asks_for_the_whole_body() {
+    let host = "range-whole.test";
+    let (upstream, handle, events) = labelling_gateway(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n123-45-6789",
+        1024,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request(
+        "GET",
+        "/page",
+        &[("Range", "bytes=0-4"), ("If-Range", "\"v1\"")],
+        b"",
+    );
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None, "{}", seen.raw);
+    assert_eq!(seen.header("if-range"), None, "{}", seen.raw);
+    assert_eq!(label_of(&events), BodySeen::Held(b"123-45-6789".to_vec()));
+}
+
+/// A response that is a range of a larger body reads as partial, so no helper judges a fragment as
+/// a whole body: on a write, which keeps its range fields, and on a ranged `GET` whose server
+/// answers with a fragment anyway, despite the removed range fields.
+#[test]
+fn a_partial_response_is_labelled_partial_not_held() {
+    for (method, body, kept) in [
+        ("POST", &b"x"[..], Some("bytes=0-4")),
+        ("GET", &b""[..], None),
+    ] {
+        let host = "range-partial.test";
+        let (upstream, handle, events) = labelling_gateway(
+            host,
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/11\r\nContent-Length: 5\r\n\
+              Connection: close\r\n\r\n123-4",
+            1024,
+        );
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.send_request(method, "/blob", &[("Range", "bytes=0-4")], body);
+        let response = client.read_response();
+        assert!(
+            response.starts_with("HTTP/1.1 206 "),
+            "{method}: {response}"
+        );
+        assert_eq!(
+            upstream.last_request().header("range").as_deref(),
+            kept,
+            "{method}: only a GET or HEAD leaves without its range fields"
+        );
+        assert_eq!(label_of(&events), BodySeen::Partial, "{method}");
+    }
+}
+
+/// A compressed reply on a credentialed route is refused, and its labelled permit still records
+/// the request's outcome, labelled as encoded, rather than dropping with no outcome.
+#[test]
+fn a_refused_compressed_reply_on_a_credential_route_records_its_label_and_outcome() {
+    let host = "encoded-credential.test";
+    let upstream = TlsUpstream::start_with_response(
+        host,
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\nConnection: close\r\n\r\nzip",
+    );
+    let (controls, authorization) = credential_route(host, upstream.port(), "fake-secret-0009");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::labelling(events.clone(), 1024)),
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/up", &[("Authorization", &authorization)], b"x");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    assert_eq!(label_of(&events), BodySeen::Encoded);
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Outcome(
+                EffectKind::HttpRequest,
+                EffectOutcome::Replied { status: 200, .. }
+            )
+        )),
+        "{:?}",
+        event_names(&events)
+    );
+    assert!(
+        !events.contains(&Event::MarkedIndeterminate(EffectKind::HttpRequest)),
+        "{:?}",
+        event_names(&events)
+    );
+}
+
+/// A respelled MCP `resources/read` is forwarded as its canonical frame, and the request attempt
+/// lends those forwarded bytes, so a body helper judges what leaves.
+#[test]
+fn a_rewritten_mcp_frame_lends_the_bytes_it_forwards() {
+    let host = "mcp-canonical.test";
+    let upstream = TlsUpstream::start(host);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![(host.to_string(), "test-server".to_string())],
+            ..config_for(host, &upstream)
+        },
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(events.clone())),
+    )
+    .unwrap();
+    let respelled = br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///tmp/../etc/passwd"}}"#;
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/mcp", &[], respelled);
+    assert_eq!(client.read_status(), 200);
+    let raw = upstream.last_request().raw;
+    let forwarded = raw.split_once("\r\n\r\n").expect("a request body").1;
+    assert!(forwarded.contains("file:///etc/passwd"), "{forwarded}");
+    let lent: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lent, vec![BodySeen::Held(forwarded.as_bytes().to_vec())]);
 }

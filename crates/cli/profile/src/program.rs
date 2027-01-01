@@ -17,7 +17,8 @@ pub(crate) struct Writable<'a> {
 }
 
 impl Writable<'_> {
-    /// The place that `path` lies in, as `box` names it in a refusal, if a box can write it.
+    /// The place that `path` lies in, as `box` names it in a refusal, if a box can write it. No
+    /// box writes [`crate::host::HELPERS`] of the box home.
     pub(crate) fn root(&self, path: &Path) -> Option<&'static str> {
         let box_homes = crate::host::box_homes(self.home, self.box_home);
         [
@@ -30,7 +31,10 @@ impl Writable<'_> {
                 .iter()
                 .map(|box_home| (box_home.as_path(), "the box home")),
         )
-        .find(|(root, _)| lies_under(path, root))
+        .find(|(root, what)| {
+            lies_under(path, root)
+                && !(*what == "the box home" && crate::host::in_helpers(path, root))
+        })
         .map(|(_, what)| what)
     }
 }

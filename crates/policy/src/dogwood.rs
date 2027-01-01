@@ -26,8 +26,8 @@ use crate::outcome::Delivery;
 use crate::request::{ActionRequest, Principal, Request, RequestId};
 use crate::schema::{
     AGENT_TYPE, ActionIdentity, ActionSchema, FIXED_ACTION_TYPE, GovernedBox, RESOURCE_TYPE,
-    SCHEMA_SRC, UNUSED_RESOURCE_ID, action, action_schema, attr, composed_action_schema,
-    mcp_tool_action,
+    SCHEMA_SRC, SchemaBase, UNUSED_RESOURCE_ID, action, action_schema, attr,
+    composed_action_schema, mcp_tool_action,
 };
 use crate::spelling::{Operator, PolicyWarning};
 use crate::{Decision, DenyReason, Outcome, PolicyAttribution, RuleId};
@@ -79,6 +79,9 @@ pub(crate) struct DogwoodEngine {
     request_schema: RequestSchema,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
+    /// What the installed rules decide about a `net:connect` or `http:request` before any
+    /// enrichment entry answers, kept only once [`Self::screen_requests`] asks for it.
+    screen: Option<crate::enrichment::AnswerScreen>,
     #[cfg(test)]
     fixed_clock: Option<Arc<AtomicI64>>,
 }
@@ -343,27 +346,33 @@ impl DogwoodEngine {
         history: &Path,
         operator: &Operator,
     ) -> Result<(Self, Vec<PolicyWarning>), PolicyError> {
-        Self::open_with_schemas(source, &[], mcp_schemas, history, operator)
+        Self::open_with_schemas(
+            source,
+            &SchemaBase::default(),
+            mcp_schemas,
+            history,
+            operator,
+        )
     }
 
-    /// Open durable history and install sources against canonical, tool grammar, and MCP schemas.
+    /// Open durable history and install sources against one box's base and MCP schemas.
     pub(crate) fn open_with_schemas(
         source: &str,
-        grammar_schemas: &[String],
+        base: &SchemaBase,
         mcp_schemas: &[String],
         history: &Path,
         operator: &Operator,
     ) -> Result<(Self, Vec<PolicyWarning>), PolicyError> {
-        let effective_schema = composed_action_schema(grammar_schemas, mcp_schemas)?;
+        let effective_schema = composed_action_schema(base, mcp_schemas)?;
         let (canonical_policies, effective_schema, warnings) =
             check_against(source, effective_schema, operator, true, &[])
                 .map_err(Refused::into_error)?;
-        let fragments: Vec<String> = grammar_schemas.iter().chain(mcp_schemas).cloned().collect();
         let mut engine = open_history(history, durable_config()).map_err(durable_history_error)?;
         reconcile_policy_set(
             &mut engine,
             &canonical_policies,
-            &fragments,
+            base,
+            mcp_schemas,
             &effective_schema.source,
         )?;
 
@@ -374,6 +383,7 @@ impl DogwoodEngine {
                 request_scope: Arc::new(()),
                 request_schema: effective_schema.into(),
                 pending_outcomes: Mutex::new(Vec::new()),
+                screen: None,
                 #[cfg(test)]
                 fixed_clock: None,
             },
@@ -430,6 +440,7 @@ impl DogwoodEngine {
             request_scope: Arc::new(()),
             request_schema,
             pending_outcomes: Mutex::new(Vec::new()),
+            screen: None,
             #[cfg(test)]
             fixed_clock: None,
         })
@@ -540,6 +551,14 @@ impl DogwoodEngine {
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
         self.rule_ids = rule_ids(&engine);
         drop(engine);
+        if self.screen.is_some() {
+            self.screen = Some(crate::enrichment::AnswerScreen::of(
+                canonical_policies,
+                installed_schema,
+                &request_schema.cedar,
+                diagnostics::stderr(),
+            ));
+        }
         self.request_schema = request_schema.into();
         Ok(())
     }
@@ -582,6 +601,7 @@ impl DogwoodEngine {
         reconcile_policy_set(
             &mut engine,
             &canonical_policies,
+            &SchemaBase::default(),
             &[],
             &effective_schema.source,
         )?;
@@ -592,6 +612,7 @@ impl DogwoodEngine {
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
+            screen: None,
             fixed_clock: None,
         })
     }
@@ -624,6 +645,7 @@ impl DogwoodEngine {
         reconcile_policy_set(
             &mut engine,
             &canonical_policies,
+            &SchemaBase::default(),
             mcp_schemas,
             &effective_schema.source,
         )?;
@@ -634,6 +656,7 @@ impl DogwoodEngine {
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
+            screen: None,
             fixed_clock: Some(now),
         })
     }
@@ -653,6 +676,128 @@ impl DogwoodEngine {
             let _guard = self.engine.lock().expect("scope is not yet poisoned");
             panic!("simulated Dogwood scope panic");
         }));
+    }
+
+    /// Keep, from the next install on, what the installed rules decide about a `net:connect` or
+    /// `http:request` before any enrichment entry answers, which a box whose rules read no entry
+    /// never needs.
+    pub(crate) fn screen_requests(&mut self) {
+        self.screen = Some(crate::enrichment::AnswerScreen::default());
+    }
+
+    /// Whether the installed rules decide the `net:connect` or `http:request` `request` alike
+    /// whatever any entry of the box's `names` that a rule names in `read` answers, decided with no
+    /// history event.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn alike_whatever_answered(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        names: &crate::EnrichmentNames,
+        read: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let (Some(screen), Some(subject)) = (&self.screen, request.enrichment_subject()) else {
+            return false;
+        };
+        let schema = &self.request_schema.cedar;
+        let unbound = |request: &Request<'_>| {
+            crate::schema::to_unbound_cedar_request(principal, request, schema).ok()
+        };
+        if unbound(request).is_some_and(|cedar| screen.refuses(&cedar, subject)) {
+            return true;
+        }
+        let Some(sets) = crate::enrichment::answer_sets(names, subject, read) else {
+            return false;
+        };
+        screen.alike(
+            sets.iter()
+                .map(|facts| unbound(&request.with_enrichment(facts)?)),
+        )
+    }
+
+    /// `decision`, made on `request` with an entry Box skipped, naming only the rules that decide
+    /// it whatever an entry answers: it drops each determining rule that reads an entry unless the
+    /// rules that read none hold through it, and names the default refusal when a refusal keeps no
+    /// rule. It returns `decision` as it was when the rules that read no entry decide otherwise or
+    /// cannot tell, or when an allow would keep no rule.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn attributed_unread(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        decision: Decision,
+    ) -> Decision {
+        let (Some(screen), Some(subject)) = (&self.screen, request.enrichment_subject()) else {
+            return decision;
+        };
+        let Some((permitted, held)) =
+            crate::schema::to_unbound_cedar_request(principal, request, &self.request_schema.cedar)
+                .ok()
+                .and_then(|cedar| screen.decided_unread(&cedar, subject))
+        else {
+            return decision;
+        };
+        let (allowed, reason) = match &decision {
+            Decision::Allow {
+                would_deny: None, ..
+            } => (true, None),
+            Decision::Deny {
+                reason: reason @ (DenyReason::Forbidden | DenyReason::NoMatch),
+                ..
+            } => (false, Some(reason.clone())),
+            _ => return decision,
+        };
+        if allowed != permitted {
+            return decision;
+        }
+        let Ok(engine) = self.engine.lock() else {
+            return decision;
+        };
+        let installed = engine.list();
+        let statement = |token: &str| {
+            installed
+                .iter()
+                .find(|entry| entry.token.0 == token)
+                .map(|entry| entry.statement.as_str())
+        };
+        let kept = decision
+            .attribution()
+            .iter()
+            .filter(|entry| {
+                statement(&entry.token).is_none_or(|rule| {
+                    held.contains(rule) || screen.reads(rule).is_none_or(|reads| !reads)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(engine);
+        if kept.len() == decision.attribution().len() || (allowed && kept.is_empty()) {
+            return decision;
+        }
+        let resource = decision.resource().to_string();
+        let rule = kept
+            .first()
+            .map(|entry| entry.rule.clone())
+            .unwrap_or_else(RuleId::default_deny);
+        if allowed {
+            return Decision::Allow {
+                rule,
+                attribution: kept,
+                resource,
+                would_deny: None,
+            };
+        }
+        let reason = if kept.is_empty() {
+            DenyReason::NoMatch
+        } else {
+            reason.unwrap_or(DenyReason::Forbidden)
+        };
+        Decision::Deny {
+            reason,
+            rule,
+            attribution: kept,
+            resource,
+        }
     }
 
     /// Decide one request at the current point in history.
@@ -796,9 +941,30 @@ impl DogwoodEngine {
         request_id: &RequestId,
         outcome: &Outcome<'_>,
     ) -> Result<(), PolicyError> {
+        self.observe_enriched_outcome(
+            governed,
+            principal,
+            request_id,
+            outcome,
+            &crate::EnrichmentFacts::NONE,
+            &crate::EnrichmentFacts::NONE,
+        )
+    }
+
+    /// Submit one completed effect as history, with the enrichment facts a `net:connect` or
+    /// `http:request` decision read, and the facts about an `http:request`'s response.
+    pub(crate) fn observe_enriched_outcome(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        enrichment: &crate::EnrichmentFacts,
+        response: &crate::EnrichmentFacts,
+    ) -> Result<(), PolicyError> {
         self.verify_request_id(request_id)?;
         self.record_outcome(with_request_id(
-            outcome_event(governed, principal, outcome),
+            outcome_event(governed, principal, outcome, enrichment, response),
             request_id,
         ))
     }
@@ -1104,11 +1270,14 @@ fn decides_only_tools(scope: &dogwood_language::PolicyScope) -> bool {
     }
 }
 
-/// Parse and macro-expand a source bundle, and run each check on a read of `context.input` that
-/// needs no MCP action schema.
-pub(crate) fn validate_staged_source(source: &str) -> Result<(), PolicyError> {
+/// Parse and macro-expand a source bundle, and run each check against `base` that needs no MCP
+/// action schema: the reads of `context.input`, and the reads of each enrichment entry.
+pub(crate) fn validate_staged_source(source: &str, base: &SchemaBase) -> Result<(), PolicyError> {
     let expanded = parse_policy_source(source)?;
-    refuse_input_reads_before_discovery(&expanded).map_err(Refused::into_error)
+    refuse_input_reads_before_discovery(&expanded, base).map_err(Refused::into_error)?;
+    crate::enrichment::read_entries(&expanded, base)
+        .map(drop)
+        .map_err(Refused::into_error)
 }
 
 /// The conditions of one macro-expanded rule, as the engine's own parsed tree rather than its
@@ -1149,8 +1318,13 @@ pub(crate) fn rule_conditions(expanded: &str) -> Vec<serde_json::Value> {
 /// for a tool schema, must not hide another rule's refusal. A rule whose own condition does not
 /// lower still has its action list judged, because the list needs only the head, and a rule whose
 /// head cannot be read is refused.
-pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result<(), Refused> {
-    let policy_schema = PolicySchema::from_cedarschema_str(SCHEMA_SRC)
+pub(crate) fn refuse_input_reads_before_discovery(
+    expanded: &[String],
+    base: &SchemaBase,
+) -> Result<(), Refused> {
+    // Box's actions with the entries' inputs, and no tool grammar, so a box without an entry is
+    // checked against the shipped vocabulary alone.
+    let policy_schema = PolicySchema::from_cedarschema_str(&base.actions()?)
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
     let service = service_schema()?;
     let lower_alone = |text: &str| {
@@ -1356,7 +1530,7 @@ fn rule_head(rendered: &str) -> Option<String> {
 }
 
 /// A rendered rule with each `temporal { … }` expression replaced by `true`.
-fn without_temporal(rendered: &str) -> String {
+pub(crate) fn without_temporal(rendered: &str) -> String {
     const KEYWORD: &str = "temporal";
     let bytes = rendered.as_bytes();
     let mut out = String::with_capacity(rendered.len());
@@ -1437,51 +1611,39 @@ fn block_end(bytes: &[u8], open: usize) -> Option<usize> {
 /// are the authored rules in order.
 pub(crate) fn validate_canonical_policy_set(
     canonical_policies: &[String],
-    grammar_schemas: &[String],
+    base: &SchemaBase,
     mcp_schemas: &[String],
     operator: &Operator,
     positions: &[usize],
 ) -> Result<(ActionSchema, Vec<PolicyWarning>), PolicyError> {
-    check_canonical_policy_set(
-        canonical_policies,
-        grammar_schemas,
-        mcp_schemas,
-        operator,
-        positions,
-    )
-    .map_err(Refused::into_error)
+    check_canonical_policy_set(canonical_policies, base, mcp_schemas, operator, positions)
+        .map_err(Refused::into_error)
 }
 
 /// Strict-validate canonical policy statements, keeping the findings of a refusal.
 pub(crate) fn check_canonical_policy_set(
     canonical_policies: &[String],
-    grammar_schemas: &[String],
+    base: &SchemaBase,
     mcp_schemas: &[String],
     operator: &Operator,
     positions: &[usize],
 ) -> Result<(ActionSchema, Vec<PolicyWarning>), Refused> {
     let source = canonical_policies.join("\n");
-    check_and_expand(
-        &source,
-        grammar_schemas,
-        mcp_schemas,
-        operator,
-        false,
-        positions,
-    )
-    .map(|(_, schema, warnings)| (schema, warnings))
+    check_and_expand(&source, base, mcp_schemas, operator, false, positions)
+        .map(|(_, schema, warnings)| (schema, warnings))
 }
 
-/// Strict-validate authored `source` against the canonical, tool grammar, and MCP schemas.
+/// Strict-validate authored `source` against one box's base and MCP schemas.
 pub(crate) fn validate_with_schemas(
     source: &str,
-    grammar_schemas: &[String],
+    base: &SchemaBase,
     mcp_schemas: &[String],
     operator: &Operator,
 ) -> Result<Vec<PolicyWarning>, PolicyError> {
-    check_and_expand(source, grammar_schemas, mcp_schemas, operator, true, &[])
-        .map(|(_, _, warnings)| warnings)
-        .map_err(Refused::into_error)
+    let (expanded, _, warnings) = check_and_expand(source, base, mcp_schemas, operator, true, &[])
+        .map_err(Refused::into_error)?;
+    crate::enrichment::read_entries(&expanded, base).map_err(Refused::into_error)?;
+    Ok(warnings)
 }
 
 /// Parse and validate a bundle before the durable engine installs it.
@@ -1490,13 +1652,21 @@ fn validate_and_expand(
     mcp_schemas: &[String],
     operator: &Operator,
 ) -> Result<(Vec<String>, crate::schema::ActionSchema, Vec<PolicyWarning>), PolicyError> {
-    check_and_expand(source, &[], mcp_schemas, operator, true, &[]).map_err(Refused::into_error)
+    check_and_expand(
+        source,
+        &SchemaBase::default(),
+        mcp_schemas,
+        operator,
+        true,
+        &[],
+    )
+    .map_err(Refused::into_error)
 }
 
 /// Parse and validate a bundle, keeping the findings of a refusal, located when `source` is authored.
 pub(crate) fn check_and_expand(
     source: &str,
-    grammar_schemas: &[String],
+    base: &SchemaBase,
     mcp_schemas: &[String],
     operator: &Operator,
     authored: bool,
@@ -1507,7 +1677,7 @@ pub(crate) fn check_and_expand(
     // filesystem call ~1.5ms of schema parsing. Startup is where blocking work
     // belongs; a parse fault also becomes a load error rather than a first-request
     // deny.
-    let effective_schema = composed_action_schema(grammar_schemas, mcp_schemas)?;
+    let effective_schema = composed_action_schema(base, mcp_schemas)?;
     check_against(source, effective_schema, operator, authored, positions)
 }
 
@@ -1867,7 +2037,7 @@ fn refuse_unrecorded_errors(
 }
 
 /// A parsed rule's name as `spelling::rule_name` spells it, read from its canonical source.
-fn parsed_rule_name(source: &str, id: Option<&str>) -> String {
+pub(crate) fn parsed_rule_name(source: &str, id: Option<&str>) -> String {
     if let Some(id) = id {
         return format!("rule @id(\"{id}\")");
     }
@@ -2053,8 +2223,61 @@ fn is_request_event(namespace: &[String], action: &str) -> bool {
             .contains(&action)
 }
 
+/// Each path from `context` that `condition` reads of the current request, as `["input", …]`:
+/// a temporal clause reads the decision's own context wherever a term names it.
+pub(crate) fn context_reads(
+    condition: &dogwood_language::temporal_ast::Condition,
+    out: &mut Vec<Vec<String>>,
+) {
+    use dogwood_language::temporal_ast::{AggExprKind, ConditionKind, Term};
+    fn term_reads(term: &Term, out: &mut Vec<Vec<String>>) {
+        match term {
+            Term::ContextField(path) => out.push(path.clone()),
+            Term::Agg(aggregate) => match &aggregate.kind {
+                AggExprKind::Sum { body, .. } | AggExprKind::Count { body, .. } => {
+                    context_reads(body, out);
+                }
+                AggExprKind::Call(_) => {}
+            },
+            Term::Array(items) => items.iter().for_each(|item| term_reads(item, out)),
+            Term::Arith { left, right, .. } => {
+                term_reads(left, out);
+                term_reads(right, out);
+            }
+            _ => {}
+        }
+    }
+    match &condition.kind {
+        ConditionKind::And { left, right }
+        | ConditionKind::Or { left, right }
+        | ConditionKind::Since { left, right, .. } => {
+            context_reads(left, out);
+            context_reads(right, out);
+        }
+        ConditionKind::Not { inner: body }
+        | ConditionKind::Formerly { body, .. }
+        | ConditionKind::Previous { body, .. }
+        | ConditionKind::Exists { body, .. } => context_reads(body, out),
+        ConditionKind::Refine { base, fields, .. } => {
+            context_reads(base, out);
+            fields
+                .iter()
+                .for_each(|field| term_reads(&field.value, out));
+        }
+        ConditionKind::Predicate(predicate) => predicate
+            .args
+            .iter()
+            .for_each(|argument| term_reads(&argument.value, out)),
+        ConditionKind::Comparison { left, right, .. } => {
+            term_reads(left, out);
+            term_reads(right, out);
+        }
+        ConditionKind::Tp { .. } | ConditionKind::Call(_) | ConditionKind::SigilRef { .. } => {}
+    }
+}
+
 /// Collect every predicate in a temporal condition.
-fn predicate_events<'a>(
+pub(crate) fn predicate_events<'a>(
     condition: &'a dogwood_language::temporal_ast::Condition,
     out: &mut Vec<&'a dogwood_language::temporal_ast::Predicate>,
 ) {
@@ -2416,13 +2639,15 @@ const EMPTY_POLICY_SOURCE: &str = "";
 fn reconcile_policy_set(
     engine: &mut DurableTemporalEngine,
     canonical_policies: &[String],
+    base: &SchemaBase,
     mcp_schemas: &[String],
     effective_schema: &str,
 ) -> Result<(), PolicyError> {
+    let actions = base.actions()?;
     let installed = !engine.has_policy();
     if installed {
         engine
-            .install(EMPTY_POLICY_SOURCE, SCHEMA_SRC, Some(EVENTS_DWSCHEMA), None)
+            .install(EMPTY_POLICY_SOURCE, &actions, Some(EVENTS_DWSCHEMA), None)
             .map_err(durable_history_error)?;
     }
 
@@ -2436,12 +2661,13 @@ fn reconcile_policy_set(
     if engine.action_schema().as_deref() != Some(effective_schema) {
         if !installed {
             changes.push(Verb::SetActionSchema {
-                action_schema: SCHEMA_SRC.to_string(),
+                action_schema: actions.into_owned(),
             });
         }
         changes.extend(
-            mcp_schemas
+            base.grammars
                 .iter()
+                .chain(mcp_schemas)
                 .cloned()
                 .map(|fragment| Verb::AppendActionSchema { fragment }),
         );
@@ -2611,11 +2837,28 @@ fn outcome_event(
     governed: &GovernedBox,
     principal: &Principal,
     outcome: &Outcome<'_>,
+    enrichment: &crate::EnrichmentFacts,
+    response: &crate::EnrichmentFacts,
 ) -> EventBuilder {
     let action = outcome_action_id(outcome);
     let builder = Event::builder_for(FIXED_ACTION_NAMESPACE, action, outcome_kind(outcome));
-    let builder = with_fields(builder, governed, principal, outcome_fields(outcome));
-    with_output_fields(builder, output_fields(outcome))
+    let builder = with_fields(
+        builder,
+        governed,
+        principal,
+        outcome_fields(outcome, enrichment),
+    );
+    let mut output = output_fields(outcome);
+    // A response entry is read from the output of a reply that arrived, never a WebSocket's.
+    if let Outcome::Http {
+        status: Some(_),
+        websocket: false,
+        ..
+    } = outcome
+    {
+        output.extend(enrichment_field(response));
+    }
+    with_output_fields(builder, output)
 }
 
 /// `response` when the effect happened or may have happened; `error` when it did
@@ -2720,7 +2963,12 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
                 (attr::OPERATION, fs_operation_value(*operation)),
             ]
         }
-        Request::Connect { host, ip, port } => {
+        Request::Connect {
+            host,
+            ip,
+            port,
+            enrichment,
+        } => {
             let mut fields = vec![
                 (attr::HOST, Value::String((*host).to_string())),
                 (attr::PORT, Value::Int(i64::from(*port))),
@@ -2728,6 +2976,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             if let Some(ip) = ip {
                 fields.extend(address_fields(*ip));
             }
+            fields.extend(enrichment_field(enrichment));
             fields
         }
         Request::Http {
@@ -2738,14 +2987,23 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
-        } => http_fields(
-            host,
-            *port,
-            method,
-            path,
-            (!websocket).then(|| clamp(*body_bytes)),
-            *intercepted,
-        ),
+            // The body reaches no decision input: only its entries' answers do.
+            body: _,
+            enrichment,
+        } => {
+            let mut fields = http_fields(
+                host,
+                *port,
+                method,
+                path,
+                (!websocket).then(|| clamp(*body_bytes)),
+                *intercepted,
+            );
+            if !websocket {
+                fields.extend(enrichment_field(enrichment));
+            }
+            fields
+        }
         Request::McpCall {
             server,
             method,
@@ -2805,6 +3063,30 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
     }
 }
 
+/// The `enrichment` record of a box that declares entries, mirroring [`crate::schema`]'s Cedar
+/// mapping.
+fn enrichment_field(facts: &crate::EnrichmentFacts) -> Option<(&'static str, Value)> {
+    (!facts.is_empty()).then(|| {
+        let entries = facts
+            .iter()
+            .map(|(name, answer)| {
+                let entry = std::iter::once((
+                    crate::enrichment::ANSWERED.to_string(),
+                    Value::Bool(answer.is_answered()),
+                ))
+                .chain(
+                    answer
+                        .flags()
+                        .map(|(label, given)| (label.to_string(), Value::Bool(given))),
+                )
+                .collect::<BTreeMap<_, _>>();
+                (name.to_string(), Value::Object(entry))
+            })
+            .collect();
+        (crate::enrichment::ENRICHMENT, Value::Object(entries))
+    })
+}
+
 /// The address fields of one pinned destination, mirroring [`crate::schema`]'s Cedar mapping.
 ///
 /// Both legs of a `net:connect` go through it, so a rule on `ip4` or `ip6` reads the same set on
@@ -2844,8 +3126,11 @@ fn credential_read_fields(paths: &[String]) -> Vec<(&'static str, Value)> {
     }
 }
 
-/// The `input` fields of a response or error event.
-fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
+/// The `input` fields of a response or error event, with the `enrichment` facts its decision read.
+fn outcome_fields(
+    outcome: &Outcome<'_>,
+    enrichment: &crate::EnrichmentFacts,
+) -> Vec<(&'static str, Value)> {
     match outcome {
         // Whether the socket opened is carried by `output.connected`.
         Outcome::Connect {
@@ -2859,13 +3144,18 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
                 (attr::PORT, Value::Int(i64::from(*port))),
             ];
             fields.extend(address_fields(address.ip()));
+            fields.extend(enrichment_field(enrichment));
             fields
         }
-        // No address resolved, as the host request carries none.
-        Outcome::Unresolved { host, port } => vec![
-            (attr::HOST, Value::String((*host).to_string())),
-            (attr::PORT, Value::Int(i64::from(*port))),
-        ],
+        // No address resolved, as the host request carries none; the facts its decision read.
+        Outcome::Unresolved { host, port } => {
+            let mut fields = vec![
+                (attr::HOST, Value::String((*host).to_string())),
+                (attr::PORT, Value::Int(i64::from(*port))),
+            ];
+            fields.extend(enrichment_field(enrichment));
+            fields
+        }
         Outcome::Http {
             host,
             port,
@@ -2875,16 +3165,22 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             intercepted,
             websocket,
             ..
-        } => http_fields(
-            host,
-            *port,
-            method,
-            path,
-            // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
-            // sums this, so it must be what left the box, not what was offered.
-            (!websocket).then(|| clamp(delivery.accepted_bytes())),
-            *intercepted,
-        ),
+        } => {
+            let mut fields = http_fields(
+                host,
+                *port,
+                method,
+                path,
+                // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
+                // sums this, so it must be what left the box, not what was offered.
+                (!websocket).then(|| clamp(delivery.accepted_bytes())),
+                *intercepted,
+            );
+            if !websocket {
+                fields.extend(enrichment_field(enrichment));
+            }
+            fields
+        }
         Outcome::ShellRun {
             command,
             program,
@@ -3072,7 +3368,7 @@ when temporal {
         let history = tempfile::tempdir().expect("history directory");
         let (engine, _) = DogwoodEngine::open_with_schemas(
             "permit (principal, action, resource);",
-            &[grammar.schema()],
+            &SchemaBase::of_grammars(vec![grammar.schema()]),
             &[],
             &history.path().join("dogwood.redb"),
             &Operator::unanchored(),
@@ -3183,7 +3479,7 @@ when temporal {
         let open = |fragment: &str, path: &Path| {
             DogwoodEngine::open_with_schemas(
                 source,
-                &[fragment.to_string()],
+                &SchemaBase::of_grammars(vec![fragment.to_string()]),
                 &[],
                 path,
                 &Operator::unanchored(),
@@ -4332,6 +4628,8 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            body: crate::BodyContent::Unread,
+            enrichment: crate::EnrichmentFacts::none(),
         }
     }
 
@@ -4732,11 +5030,13 @@ when temporal {{
 
         faults.arm(FaultPoint::CheckpointBeforePrune);
         let worker = std::thread::spawn(move || {
-            let result = reconcile_policy_set(&mut engine, &policies, &[], &schema.source)
+            let base = SchemaBase::default();
+            let result = reconcile_policy_set(&mut engine, &policies, &base, &[], &schema.source)
                 .and_then(|()| {
                     reconcile_policy_set(
                         &mut engine,
                         &changed_policies,
+                        &base,
                         &[],
                         &changed_schema.source,
                     )
@@ -4745,6 +5045,7 @@ when temporal {{
                     reconcile_policy_set(
                         &mut engine,
                         &changed_policies,
+                        &base,
                         &[],
                         &changed_schema.source,
                     )
@@ -4946,9 +5247,13 @@ mod authored_positions {
             r#"@id("x") permit (principal, action == Box::Action::"fs:write", resource);"#
                 .to_string(),
         ];
-        let Err(refused) =
-            check_canonical_policy_set(&subset, &[], &[], &Operator::unanchored(), &[3, 7])
-        else {
+        let Err(refused) = check_canonical_policy_set(
+            &subset,
+            &SchemaBase::default(),
+            &[],
+            &Operator::unanchored(),
+            &[3, 7],
+        ) else {
             panic!("one @id on two rules must refuse");
         };
         assert!(
@@ -4974,8 +5279,11 @@ mod rule_heads {
 
     #[test]
     fn a_rule_whose_head_cannot_be_read_is_refused_not_skipped() {
-        let error = refuse_input_reads_before_discovery(&["not a rule".to_string()])
-            .expect_err("a rule with no readable head must be refused");
+        let error = refuse_input_reads_before_discovery(
+            &["not a rule".to_string()],
+            &SchemaBase::default(),
+        )
+        .expect_err("a rule with no readable head must be refused");
         let message = error.into_error().to_string();
         assert!(
             message.contains("rule 1 cannot be inspected at load"),
@@ -4986,8 +5294,9 @@ mod rule_heads {
     #[test]
     fn a_rule_whose_condition_alone_does_not_lower_keeps_its_head() {
         let rule = r#"@id("r") forbid(principal, action in [Box::Action::"fs:read", svc::Action::"x"], resource) when { context.input.x.unsupported() };"#;
-        let error = refuse_input_reads_before_discovery(&[rule.to_string()])
-            .expect_err("the mixed list is refused from the head");
+        let error =
+            refuse_input_reads_before_discovery(&[rule.to_string()], &SchemaBase::default())
+                .expect_err("the mixed list is refused from the head");
         assert!(matches!(
             error.into_error(),
             PolicyError::MixedActionNamespaces(_)
@@ -5005,7 +5314,8 @@ mod shared_lowering {
 
     fn refusal(rules: &[&str]) -> Refused {
         let expanded: Vec<String> = rules.iter().map(|rule| (*rule).to_string()).collect();
-        refuse_input_reads_before_discovery(&expanded).expect_err("the bundle is refused")
+        refuse_input_reads_before_discovery(&expanded, &SchemaBase::default())
+            .expect_err("the bundle is refused")
     }
 
     fn position(refused: &Refused) -> usize {

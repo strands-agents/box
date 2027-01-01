@@ -189,6 +189,10 @@ impl BrokerHost {
                 hosted_mount_roots,
             )
             .map_err(|source| ShellError::Serve { source })?
+            .with_helper_root(
+                crate::record::config::enrichment::host_root(&record.enrichment, layout.root())?
+                    .as_deref(),
+            )
             .with_commands(commands)
             .with_installation(installation)
             .with_upstream_trust(crate::run::contain::boundary::upstream_trust())
@@ -2198,6 +2202,7 @@ done"#;
                 text: policy.to_string(),
             }],
             grammars,
+            &policy::EnrichmentNames::default(),
             file,
             database,
         )

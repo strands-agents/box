@@ -522,6 +522,7 @@ fn one_principal_and_the_action_separates_the_boundaries() {
             host: "example.test",
             ip: None,
             port: 443,
+            enrichment: policy::EnrichmentFacts::none(),
         },
         Request::Http {
             host: "example.test",
@@ -531,6 +532,8 @@ fn one_principal_and_the_action_separates_the_boundaries() {
             body_bytes: 0,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     ] {
         assert!(
@@ -554,6 +557,7 @@ fn one_principal_and_the_action_separates_the_boundaries() {
             host: "example.test",
             ip: None,
             port: 443,
+            enrichment: policy::EnrichmentFacts::none(),
         },
         Request::Http {
             host: "example.test",
@@ -563,6 +567,8 @@ fn one_principal_and_the_action_separates_the_boundaries() {
             body_bytes: 0,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     ] {
         assert!(

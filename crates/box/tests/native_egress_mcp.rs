@@ -315,3 +315,112 @@ fn only_a_native_egress_mcp_server_reads_the_hosts_resolv_conf() {
         "a gateway leaf must have no /etc/resolv.conf"
     );
 }
+
+/// The `[enrichment]` table of a helper in `root`, whose local service lives in `root/run`, which
+/// it lists in `reads`; the service's folder.
+fn helper_table(root: &std::path::Path) -> (String, std::path::PathBuf) {
+    let service = root.join("run");
+    std::fs::create_dir_all(&service).expect("create the helper's folder");
+    let program = root.join("true");
+    std::os::unix::fs::symlink("/usr/bin/true", &program).expect("the helper's program links");
+    let table = format!(
+        "[enrichment]\nroot = {:?}\n[enrichment.pii]\nprotocol = \"box.enrichment.v1\"\n\
+         command = [{:?}]\nsubject = \"body\"\nlabels = [\"secret\"]\nreads = [{:?}]\n",
+        root.display().to_string(),
+        program.display().to_string(),
+        service.display().to_string()
+    );
+    (table, service)
+}
+
+/// **Native egress reaches nothing under an enrichment helper's `reads`.** A helper's local
+/// service listens on a Unix socket in a folder its `[enrichment.<name>]` table lists in `reads`,
+/// beside a file it reads. No grant reaches that folder, so a `contain_egress = false` server's
+/// tool can neither connect to that socket, read that file, nor create a file there, while the
+/// test process itself reaches both. The sandbox's default deny keeps the folder out; the refusal
+/// of a grant that reaches it is pinned by
+/// `a_native_egress_grant_over_an_enrichment_helpers_reads_is_refused`.
+#[test]
+fn a_native_egress_mcp_server_cannot_reach_an_enrichment_helpers_reads() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    let mut box_ = RuntimeMcpBox::new("native-reads");
+    let (table, service) = helper_table(&box_.operator_home().join(".local/share/helper"));
+    let socket = service.join("model.sock");
+    let listener = UnixListener::bind(&socket).expect("bind the helper's socket");
+    listener
+        .set_nonblocking(true)
+        .expect("the helper's socket does not block");
+    let file = service.join("model.json");
+    std::fs::write(&file, "{}").expect("write the helper's file");
+    let planted = service.join("planted");
+    drop(UnixStream::connect(&socket).expect("the uncontained control reaches the socket"));
+    listener
+        .accept()
+        .expect("the helper's socket accepts the control");
+    std::fs::read(&file).expect("the uncontained control reads the file");
+
+    let server = Server::new("fetch", "fetch-mcp", "reach", DiscoveryBehavior::Ready)
+        .native_egress()
+        .with_env("FIXTURE_CONNECT_UNIX", &socket.display().to_string())
+        .with_env("FIXTURE_READ_FILES", &file.display().to_string())
+        .with_env("FIXTURE_CREATE_FILE", &planted.display().to_string());
+    box_.declare_tool("enrichment", &table);
+    box_.install_server(&server);
+    box_.write_workspace(
+        &mcp_call_policy("fetch", "reach"),
+        &[server],
+        BLOCKING_WORKLOAD,
+    );
+    let text = call_fetch_tool(&box_);
+
+    assert_eq!(
+        boundary_refusals(&text),
+        3,
+        "a native-egress leaf must not connect, read or create under `reads`: got {text:?}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the helper's socket must accept no connection from the leaf"
+    );
+    assert!(
+        !planted.exists(),
+        "the leaf must create no file under `reads`"
+    );
+}
+
+/// **A native-egress server's grant over an enrichment helper's `reads` stops the box.** With
+/// the helper's folder inside the directory the server reads and writes, Box refuses to start and
+/// names the helper whose folder the grant reaches.
+#[test]
+fn a_native_egress_grant_over_an_enrichment_helpers_reads_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    let mut box_ = RuntimeMcpBox::new("native-reads-grant");
+    let root = box_.control_directory().join("helper");
+    std::fs::create_dir_all(&root).expect("create the helper's root");
+    let root = root.canonicalize().expect("the helper's root resolves");
+    let (table, service) = helper_table(&root);
+    let server =
+        Server::new("fetch", "fetch-mcp", "reach", DiscoveryBehavior::Ready).native_egress();
+    box_.declare_tool("enrichment", &table);
+    box_.install_server(&server);
+    // A workload that ends at once, so a box that starts fails the test rather than waiting.
+    box_.write_workspace(&mcp_call_policy("fetch", "reach"), &[server], "exit 0\n");
+
+    let output = box_.command_for_run().output().expect("run strands-box");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the box must not start: {stderr}");
+    assert!(
+        stderr.contains("error[B0102]: `[mcp.fetch]` filesystem entry")
+            && stderr.contains(&format!(
+                "this grant reaches {}, which the enrichment helper `pii` keeps from each workload",
+                service.display()
+            )),
+        "the refusal must name the grant and the helper: {stderr}"
+    );
+}

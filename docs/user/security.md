@@ -53,12 +53,13 @@ Three things pass with no decision from either tier:
 
 ## What Box always enforces
 
-One rule holds whatever a policy permits. No request reaches the box directory. No request reads
+One rule holds whatever a policy permits. No request reaches the box directory, or the folder that
+[`[enrichment] root`](config.md#enrichmentname) names in a box that declares an enrichment helper. No request reads
 or changes the `box.toml` and `policy.dw` this run loaded, or changes the directory that holds them.
 A `permit` on these paths has no effect. When this rule refuses a request, the shell command or the
 Python call fails with the path and a reason, and the decision log entry carries
 `strands.box.policy.cause` set to `enforcement` and `strands.box.policy.rule` set to
-`enforcement:reach-floor`. For the box directory and the files this run loaded, the reasons are:
+`enforcement:reach-floor`. For the box directory, `[enrichment] root`, and the files this run loaded, the reasons are:
 
 ```text
 resolves into trusted Box state, which no policy may open

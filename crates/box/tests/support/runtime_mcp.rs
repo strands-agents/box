@@ -452,24 +452,48 @@ while True:
         mark("call.received")
         fetch_target = os.environ.get("FIXTURE_FETCH_TARGET")
         connect_targets = os.environ.get("FIXTURE_CONNECT_UNIX")
+        read_targets = os.environ.get("FIXTURE_READ_FILES")
+        create_targets = os.environ.get("FIXTURE_CREATE_FILE")
         resolve_target = os.environ.get("FIXTURE_RESOLVE")
         read_target = os.environ.get("FIXTURE_READ_FILE")
-        if connect_targets:
-            # One `connect()` per `|`-separated pathname socket, each reported on its own line.
+        if connect_targets or read_targets or create_targets:
+            # One `connect()` per `|`-separated pathname socket, one read per `|`-separated file,
+            # and one exclusive create per path, each reported on its own line.
             import errno
             import socket
             lines = []
-            for target in connect_targets.split("|"):
+
+            def attempt(verb, target, effect):
                 try:
-                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    try:
-                        probe.connect(target)
-                    finally:
-                        probe.close()
-                    lines.append("connected:" + target)
+                    effect(target)
+                    lines.append(verb + ":" + target)
                 except OSError as error:
                     name = errno.errorcode.get(error.errno, str(error.errno))
                     lines.append("refused:" + target + ":" + name)
+
+            def connect(target):
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.connect(target)
+                finally:
+                    probe.close()
+
+            def read(target):
+                with open(target, "rb") as handle:
+                    handle.read()
+
+            def create(target):
+                with open(target, "x"):
+                    pass
+
+            for verb, targets, effect in [
+                ("connected", connect_targets, connect),
+                ("read", read_targets, read),
+                ("created", create_targets, create),
+            ]:
+                for target in (targets or "").split("|"):
+                    if target:
+                        attempt(verb, target, effect)
             text = "\n".join(lines)
         elif resolve_target:
             import socket
@@ -1036,6 +1060,11 @@ while True:
 
     pub fn operator_home(&self) -> &Path {
         self.home.path()
+    }
+
+    /// The directory each declared server reads and writes its lifecycle markers in.
+    pub fn control_directory(&self) -> &Path {
+        &self.control
     }
 
     pub fn trusted_path(&self) -> std::ffi::OsString {

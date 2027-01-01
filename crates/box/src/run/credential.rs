@@ -876,6 +876,7 @@ mod tests {
             mcp: Vec::new(),
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
+            enrichment: Default::default(),
             secret_source: entries(&program.table("op", std::path::Path::new("/bin/sh"))),
         };
         let checked = SecretSources::check(&record, &Default::default(), &[], std::io::sink())

@@ -64,6 +64,7 @@ fn minimal_example() -> Result<(), PolicyError> {
             host: "api.github.com",
             ip: None,
             port: 443,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     );
     assert!(matches!(decision, Decision::Allow { .. }));
@@ -111,6 +112,8 @@ fn history_example() -> Result<(), PolicyError> {
             body_bytes: 512,
             intercepted: true,
             websocket: false,
+            body: policy::BodyContent::Unread,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     );
     assert!(decision.is_allow());

@@ -585,6 +585,15 @@ pub(crate) fn require_judged_identities(
     Ok(())
 }
 
+/// The words that name a secret source's second list of protected paths, which an enrichment
+/// helper does not have.
+fn deny_list(owner: crate::record::config::secret_source::ProtectionOwner) -> &'static str {
+    match owner {
+        crate::record::config::secret_source::ProtectionOwner::SecretSource => " and `deny`",
+        crate::record::config::secret_source::ProtectionOwner::EnrichmentHelper => "",
+    }
+}
+
 /// One path that a secret source protects, with what it names.
 type SourcePath<'a> = (&'a ProtectedPath, Spelled);
 
@@ -625,13 +634,17 @@ fn require_outside_source_paths(
                 context,
                 &authored,
                 &format!(
-                    "this grant reaches {}, which the secret source `{}` keeps from each \
-                     workload (its `{}` entry {:?}). Keep each grant outside the paths that a \
-                     secret source names in `reads` and `deny`",
+                    "this grant reaches {}, which the {} `{}` keeps from each \
+                     workload (its `{}` entry {:?}). Keep each grant outside the paths that {} \
+                     {} names in `reads`{}",
                     path.display(),
+                    source.owner,
                     source.scheme,
                     source.list,
-                    source.entry
+                    source.entry,
+                    source.owner.article(),
+                    source.owner,
+                    deny_list(source.owner),
                 ),
             ));
         }
@@ -650,14 +663,18 @@ fn require_outside_source_paths(
                 &authored,
                 &format!(
                     "this write grant can change {}, a symbolic link on the way to {}, which the \
-                     secret source `{}` keeps from each workload (its `{}` entry {:?}). Keep each \
+                     {} `{}` keeps from each workload (its `{}` entry {:?}). Keep each \
                      write grant outside the folders that hold a link on the way to a path that \
-                     a secret source names in `reads` and `deny`",
+                     {} {} names in `reads`{}",
                     link.display(),
                     spellings.last().unwrap_or(link).display(),
+                    source.owner,
                     source.scheme,
                     source.list,
-                    source.entry
+                    source.entry,
+                    source.owner.article(),
+                    source.owner,
+                    deny_list(source.owner),
                 ),
             ));
         }
@@ -1881,6 +1898,7 @@ mod tests {
     fn protected(scheme: &str, list: &'static str, entry: &str) -> ProtectedPath {
         ProtectedPath {
             scheme: scheme.to_string(),
+            owner: crate::record::config::secret_source::ProtectionOwner::SecretSource,
             list,
             entry: entry.to_string(),
         }
@@ -2269,6 +2287,28 @@ mod tests {
                 source_refusal("~/keys", &home.join(target), "op", "reads", entry)
             );
         }
+
+        // An enrichment helper's `reads` is refused in its own words.
+        let paths = [ProtectedPath {
+            owner: crate::record::config::secret_source::ProtectionOwner::EnrichmentHelper,
+            ..protected("threat", "reads", "~/chain")
+        }];
+        let context = FilesystemContext {
+            source_paths: &paths,
+            ..fixture.context()
+        };
+        assert_eq!(
+            fixture.refusal(&context, "read = ['~/dotfiles']\nwrite = ['~/dotfiles']"),
+            format!(
+                "`[agent]` filesystem entry \"~/dotfiles\" is refused: this write grant can \
+                 change {}, a symbolic link on the way to {}, which the enrichment helper \
+                 `threat` keeps from each workload (its `reads` entry \"~/chain\"). Keep each \
+                 write grant outside the folders that hold a link on the way to a path that an \
+                 enrichment helper names in `reads`",
+                home.join("dotfiles/hop").display(),
+                home.join("keys/store").display()
+            )
+        );
 
         // An entry whose links do not end names no place, so the box does not start.
         std::os::unix::fs::symlink(home.join("loop-b"), home.join("loop-a")).expect("a link");

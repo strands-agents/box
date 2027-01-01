@@ -3119,3 +3119,281 @@ fn a_profile_argument_is_a_path_when_it_holds_a_slash_or_ends_in_toml() {
         assert!(!crate::is_profile_path(name), "{name}");
     }
 }
+
+/// Writes an operator plugin of kind "enrichment" named `blocklist`, whose helper is the program
+/// `blocklist` on the host's search path, and returns that program.
+fn blocklist_plugin(host: &FakeHost) -> PathBuf {
+    let program = host.home().join(".strands/box/helpers/dns/blocklist");
+    crate::fixtures::binary(&program);
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/plugins/blocklist/plugin.toml"),
+        "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         search = [\"${{ home }}/.strands/box/helpers/dns\"]\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    program
+}
+
+/// `--with` names a starter and a collection's plugin, so the plugin reaches `plugins` through
+/// the starter's answer, which lists full names.
+#[test]
+fn with_names_a_starter_and_a_collection_plugin() {
+    let host = FakeHost::new();
+    let program = host.brew().join("bin/blocklist");
+    crate::fixtures::binary(&program);
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/external/team/plugins/blocklist/plugin.toml"),
+        "[plugin]\nname = \"@team/blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+         entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n\
+         [inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+         [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n",
+    );
+    crate::test_support::write(
+        &host.home().join(".strands/box/config.toml"),
+        "[starters]\nadd = [\"acme\"]\n",
+    );
+    operator_starter(
+        &host,
+        "acme",
+        "[starter]\nlabel = \"Acme\"\npacks = [\"@box/claude\", \"@box/bedrock\"]\n",
+    );
+    let created = host
+        .profile()
+        .name("work")
+        .with("acme")
+        .with("@team/blocklist")
+        .policy("open")
+        .answer(None)
+        .and_then(|profile| profile.create())
+        .expect("a profile from a starter and a plugin");
+    assert!(
+        created.text().contains("plugins = [\"@team/blocklist\"]\n"),
+        "{}",
+        created.text()
+    );
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/external/team/collection.toml"),
+        "[starters]\nremove = [\"@box/claude\"]\n",
+    );
+    let shipped = host
+        .profile()
+        .name("shipped")
+        .with("@box/claude")
+        .with("@box/bedrock")
+        .with("@team/blocklist")
+        .policy("open")
+        .answer(None)
+        .and_then(|profile| profile.create())
+        .expect("a profile from a shipped starter and a plugin");
+    assert!(
+        shipped.text().contains("plugins = [\"@team/blocklist\"]\n"),
+        "{}",
+        shipped.text()
+    );
+    assert!(
+        !created
+            .profile()
+            .packs()
+            .iter()
+            .any(|pack| pack.contains("blocklist")),
+        "the plugin is not a pack: {:?}",
+        created.profile().packs()
+    );
+}
+
+/// `--with` names a plugin beside the packs, so `box profile create` lists it in `plugins`, and
+/// `box run` gives Box Core the enrichment table it declares.
+#[test]
+fn with_names_an_enrichment_plugin_and_the_run_reads_its_table() {
+    let host = FakeHost::new();
+    let program = blocklist_plugin(&host);
+    let created = host
+        .profile()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .tools(Vec::<String>::new())
+        .create()
+        .expect("a profile");
+    assert!(
+        created.text().contains("plugins = [\"blocklist\"]\n"),
+        "{}",
+        created.text()
+    );
+    assert!(
+        !created
+            .profile()
+            .packs()
+            .iter()
+            .any(|pack| pack.contains("blocklist")),
+        "the plugin is not a pack: {:?}",
+        created.profile().packs()
+    );
+    let summary = created.summary(false);
+    assert!(
+        summary.contains("Enrichment\n")
+            && summary.contains("the helper of blocklist")
+            && summary.contains("`context.input.enrichment.dns`")
+            && summary.contains("outside every sandbox"),
+        "{summary}"
+    );
+
+    let generated = host
+        .trial()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let dns = &file["enrichment"]["dns"];
+    assert_eq!(
+        dns["command"][0].as_str(),
+        Some(program.display().to_string().as_str()),
+        "{dns}"
+    );
+    assert_eq!(dns["subject"].as_str(), Some("host"), "{dns}");
+    assert_eq!(
+        generated.helpers(),
+        [(
+            "dns".to_string(),
+            program.display().to_string(),
+            "blocklist".to_string()
+        )],
+        "the overview names the helper that the run asks"
+    );
+}
+
+/// A collection's agent pack that grants its own folder runs beside an enrichment plugin whose
+/// helper is in `helpers/`, because only that folder is beneath the floor; the run names it as the
+/// enrichment root.
+#[test]
+fn a_collection_pack_that_grants_its_folder_runs_beside_an_enrichment_helper() {
+    let host = FakeHost::new();
+    let program = blocklist_plugin(&host);
+    let pack = host.home().join(".strands/box/external/team/packs/agent");
+    crate::test_support::write(
+        &pack.join("pack.toml"),
+        "[pack]\nname = \"@team/agent\"\nversion = 1\nkind = \"agent\"\n\
+         extend = [\"@box/claude\"]\n\n[filesystem]\nread = [\"${{ pack }}\"]\n",
+    );
+    let generated = host
+        .trial()
+        .with("@team/agent")
+        .with("bedrock")
+        .with("blocklist")
+        .generate()
+        .expect("a pack that grants its folder runs beside a helper in helpers/");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let helpers = host.home().join(".strands/box/helpers");
+    assert_eq!(
+        file["enrichment"]["root"].as_str(),
+        helpers.to_str(),
+        "{}",
+        generated.box_toml()
+    );
+    assert_eq!(
+        file["enrichment"]["dns"]["command"][0].as_str(),
+        program.to_str()
+    );
+    let reads = file["agent"]["filesystem"]["read"]
+        .as_array()
+        .expect("the agent's read grants");
+    assert!(
+        reads.iter().any(|grant| grant.as_str() == pack.to_str()),
+        "the pack's folder is granted: {reads:?}"
+    );
+}
+
+/// Box Core judges what an enrichment plugin's header may hold, as it judges its own
+/// `[enrichment.<entry>]` table, and its refusal names the plugin that declares the entry.
+#[test]
+fn box_core_refuses_an_enrichment_plugins_values_and_the_refusal_names_the_plugin() {
+    let host = FakeHost::new();
+    blocklist_plugin(&host);
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .with("blocklist")
+        .tools(Vec::<String>::new())
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let header = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+                  entry = \"dns\"\n";
+    let body = "[inputs.blocklist.path]\ntype = \"program\"\nprogram = \"blocklist\"\n\
+                search = [\"${{ home }}/.strands/box/helpers/dns\"]\n\
+                [run]\ncommand = [\"${{ inputs.blocklist.path }}\"]\n";
+    let preview = |values: &str| {
+        crate::test_support::write(
+            &host
+                .home()
+                .join(".strands/box/plugins/blocklist/plugin.toml"),
+            &format!("{header}{values}{body}"),
+        );
+        host.launcher().preview("claude", &host.project())
+    };
+    preview("subject = \"host\"\nlabels = [\"malware\"]\n")
+        .expect("a plugin that Box Core accepts");
+    match preview("subject = \"host\"\nlabels = [\"Malware\"]\n") {
+        Err(error @ Error::PolicyCheck { .. }) => {
+            let error = error.to_string();
+            assert!(
+                error.contains("`[enrichment.dns]` (the plugin blocklist) ")
+                    && error
+                        .contains("has a label \"Malware\" a rule cannot read as enrichment.dns."),
+                "Box Core names the entry of a label it refuses, and the plugin that declares it: \
+                 {error}"
+            );
+        }
+        other => panic!("a label that Box Core refuses, not {other:?}"),
+    }
+    let renamed = "[plugin]\nname = \"blocklist\"\nversion = 1\nkind = \"enrichment\"\n\
+                   entry = \"Dns\"\nsubject = \"host\"\n\
+                   labels = [\"malware\"]\n";
+    crate::test_support::write(
+        &host
+            .home()
+            .join(".strands/box/plugins/blocklist/plugin.toml"),
+        &format!("{renamed}{body}"),
+    );
+    match host.launcher().preview("claude", &host.project()) {
+        Err(error @ Error::PolicyCheck { .. }) => {
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "`[enrichment.Dns]` (the plugin blocklist) is not a name a rule can read"
+                ),
+                "{error}"
+            );
+        }
+        other => panic!("an entry that Box Core refuses, not {other:?}"),
+    }
+}
+
+/// A `--with` entry that names neither a pack nor a plugin is refused as a missing pack.
+#[test]
+fn with_refuses_a_name_that_is_neither_a_pack_nor_a_plugin() {
+    let host = FakeHost::new();
+    let error = host
+        .profile()
+        .with("claude")
+        .with("no-such-thing")
+        .create()
+        .expect_err("refused");
+    assert!(
+        error
+            .to_string()
+            .contains("\"no-such-thing\" does not exist"),
+        "{error}"
+    );
+}

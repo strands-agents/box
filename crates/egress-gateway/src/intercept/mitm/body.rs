@@ -40,6 +40,39 @@ impl ResponseBody {
         Self::Streaming(body)
     }
 
+    /// Hold this body until it ends or passes `limit` bytes, and return it with what it held still
+    /// to come, and its bytes when it ended within `limit`. The held bytes live in one buffer that
+    /// both the helper and the workload read, so a hold costs at most `limit` bytes and one frame.
+    pub(crate) async fn held(self, limit: usize) -> io::Result<(Self, Option<Bytes>)> {
+        let mut source = match self {
+            Self::Captured(body) => body.map_err(|never| match never {}).boxed_unsync(),
+            Self::Streaming(body) => body,
+        };
+        let mut bytes = Vec::new();
+        let mut after = std::collections::VecDeque::new();
+        let mut within = true;
+        while let Some(frame) = source.frame().await {
+            let frame = frame?;
+            match frame.data_ref() {
+                Some(data) if bytes.len() + data.len() > limit => {
+                    within = false;
+                    after.push_back(frame);
+                    break;
+                }
+                Some(data) => bytes.extend_from_slice(data),
+                None => after.push_back(frame),
+            }
+        }
+        let bytes = Bytes::from(bytes);
+        let mut frames: std::collections::VecDeque<_> = (!bytes.is_empty())
+            .then(|| Frame::data(bytes.clone()))
+            .into_iter()
+            .collect();
+        frames.append(&mut after);
+        let replayed = Self::Streaming(Replayed { frames, source }.boxed_unsync());
+        Ok((replayed, within.then_some(bytes)))
+    }
+
     /// Hand a copy of every byte that reaches the workload, up to `limit` and within `budget`, to
     /// `observer`.
     pub(crate) fn observed(
@@ -62,6 +95,47 @@ impl ResponseBody {
             }
             .boxed_unsync(),
         )
+    }
+}
+
+/// The frames a held body read, then the rest of its source.
+struct Replayed {
+    frames: std::collections::VecDeque<Frame<Bytes>>,
+    source: Stream,
+}
+
+impl Body for Replayed {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        match self.frames.pop_front() {
+            Some(frame) => Poll::Ready(Some(Ok(frame))),
+            None => Pin::new(&mut self.source).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.frames.is_empty() && self.source.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let held: u64 = self
+            .frames
+            .iter()
+            .filter_map(Frame::data_ref)
+            .map(|data| data.len() as u64)
+            .sum();
+        let rest = self.source.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(rest.lower().saturating_add(held));
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper.saturating_add(held));
+        }
+        hint
     }
 }
 

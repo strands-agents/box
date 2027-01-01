@@ -1919,6 +1919,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "packs",
         "plugins",
         "sources",
+        "helpers",
         "policies",
         "storage",
         "project",
@@ -2001,7 +2002,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         ])
     );
     for empty in [
-        "plugins", "sources", "skipped", "dropped", "links", "warnings",
+        "plugins", "sources", "helpers", "skipped", "dropped", "links", "warnings",
     ] {
         assert_eq!(document[empty], serde_json::json!([]), "{empty}");
     }

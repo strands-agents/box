@@ -497,9 +497,12 @@ impl Boundary {
         )?;
         // Prepared, because the guard compares canonical identities and the grant side is canonical.
         let box_directory = ContainmentConfig::prepare_filesystem_path(layout.root())?;
+        let helper_root =
+            crate::record::config::enrichment::host_root(&stored.enrichment, layout.root())?;
         let guard = GuardedBoxState {
             private: private.resolved_path(),
             box_directory: box_directory.resolved_path(),
+            helper_root: helper_root.as_deref(),
         };
         // Core's own grants pass the private-state guard alone. Everything the spec states, the
         // command included, is additionally judged against the whole box directory.
@@ -854,8 +857,12 @@ impl Boundary {
         for refusal in &reach.refusals {
             containment = containment.refuse(&refusal.path, refusal.scope)?;
         }
-        // The box's private tree is refused beneath every grant.
+        // The box's private tree, and the folder of the enrichment helpers, are refused beneath
+        // every grant.
         containment = containment.refuse(guard.private, Scope::Root)?;
+        if let Some(root) = guard.helper_root {
+            containment = containment.refuse(root, Scope::Root)?;
+        }
         for grant in &reach.grants {
             if grant.operation == Operation::Exec
                 && grant.scope == Scope::File
@@ -1615,6 +1622,8 @@ pub(crate) struct GuardedBoxState<'a> {
     pub(crate) private: &'a Path,
     /// The box's own directory, canonical.
     pub(crate) box_directory: &'a Path,
+    /// The `[enrichment] root` folder, resolved, when the box declares a helper.
+    pub(crate) helper_root: Option<&'a Path>,
 }
 
 impl GuardedBoxState<'_> {
@@ -1626,8 +1635,32 @@ impl GuardedBoxState<'_> {
         scope: Scope,
     ) -> Result<(), containment::ContainmentError> {
         require_private_state_absent(path, operation, scope, self.private)?;
-        require_box_directory_absent(path, operation, scope, self.box_directory)
+        require_box_directory_absent(path, operation, scope, self.box_directory)?;
+        match self.helper_root {
+            Some(root) => require_helper_root_absent(path, operation, scope, root),
+            None => Ok(()),
+        }
     }
+}
+
+/// Refuse an operator-derived grant that reaches into or encloses the `[enrichment] root` folder,
+/// which holds the program of each helper and what it runs on.
+pub(crate) fn require_helper_root_absent(
+    path: &Path,
+    operation: Operation,
+    scope: Scope,
+    root: &Path,
+) -> Result<(), containment::ContainmentError> {
+    if lies_within(path, root)
+        || operation != Operation::Metadata && scope == Scope::Root && lies_within(root, path)
+    {
+        return Err(containment::ContainmentError::GrantTooBroad {
+            path: path.to_path_buf(),
+            reason: "the grant would expose `[enrichment] root`, the folder of the enrichment \
+                     helpers",
+        });
+    }
+    Ok(())
 }
 
 /// Refuse an operator-derived grant that reaches into or encloses the box's own directory.
@@ -2311,6 +2344,7 @@ mod tests {
                 mcp,
                 contained_mcp: Default::default(),
                 telemetry: Default::default(),
+                enrichment: Default::default(),
                 secret_source: Default::default(),
             };
             let attachment = Attachment {
@@ -5063,6 +5097,84 @@ mod tests {
             box_directory,
         )
         .expect_err("a read root above the box directory is refused");
+    }
+
+    /// **A grant into `[enrichment] root`, or a root grant around it, is refused** for every
+    /// operation, while metadata above it and a grant beside it pass.
+    #[test]
+    fn a_grant_over_the_helper_root_is_refused() {
+        let root = Path::new("/opt/helpers");
+        for operation in [
+            Operation::Read,
+            Operation::Write,
+            Operation::Exec,
+            Operation::Metadata,
+        ] {
+            for path in [root, &root.join("model.bin")] {
+                require_helper_root_absent(path, operation, Scope::File, root)
+                    .expect_err("a grant into the root is refused");
+            }
+        }
+        for operation in [Operation::Read, Operation::Write] {
+            require_helper_root_absent(Path::new("/opt"), operation, Scope::Root, root)
+                .expect_err("a root grant around the root is refused");
+        }
+        require_helper_root_absent(Path::new("/opt"), Operation::Metadata, Scope::Root, root)
+            .expect("metadata above the root exposes nothing in it");
+        require_helper_root_absent(Path::new("/opt/other"), Operation::Write, Scope::Root, root)
+            .expect("a grant beside the root passes");
+        require_helper_root_absent(
+            Path::new("/opt/helpers-old"),
+            Operation::Read,
+            Scope::Root,
+            root,
+        )
+        .expect("a folder whose name starts with the root's is beside it");
+    }
+
+    /// **Each boundary refuses `[enrichment] root` beneath every grant, and a grant over it stops
+    /// the translation**: the agent and a tool carry a denial of the root, and a tool that reads
+    /// the folder around it is refused.
+    #[test]
+    fn each_boundary_refuses_the_helper_root_and_a_grant_over_it() {
+        let mut fixture = Fixture::new();
+        let helpers = fixture.path("opt/helpers");
+        std::fs::create_dir_all(helpers.join("threat")).expect("the root");
+        fixture.record.enrichment = toml::from_str(&format!(
+            "root = {:?}
+[threat]
+protocol = \"box.enrichment.v1\"
+\
+             command = [{:?}]
+subject = \"host\"
+labels = [\"malware\"]
+",
+            helpers.display().to_string(),
+            helpers.join("threat/run").display().to_string()
+        ))
+        .expect("the enrichment table loads");
+        let mut spec = fixture.spec();
+        for (table, reach) in [
+            ("[agent]", RuntimeReach::Agent),
+            ("[tool.build]", RuntimeReach::Leaf),
+        ] {
+            let boundary = fixture.translate_with_reach(&spec, table, reach);
+            assert!(
+                cells(&boundary).contains(&(helpers.clone(), Operation::Deny, Scope::Root)),
+                "{table} denies the root: {:?}",
+                cells(&boundary)
+            );
+        }
+        spec.filesystem.read.push(fixture.path("opt"));
+        let refusal = fixture
+            .try_translate(&spec, "[tool.build]", &[])
+            .err()
+            .expect("the tool reads the folder that holds the root")
+            .to_string();
+        assert!(
+            refusal.contains("the grant would expose `[enrichment] root`"),
+            "the refusal names the root: {refusal}"
+        );
     }
 
     /// **The macOS data-volume spelling of the box directory meets both guards**, as the ordinary

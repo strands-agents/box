@@ -1,6 +1,7 @@
 //! The configured programs that no workload may change during one run: of each tool, of each secret
-//! source, of each stdio MCP server, and of each AWS `credential_process` helper, and the scripts that
-//! the program of a secret source runs.
+//! source, of each stdio MCP server, of each AWS `credential_process` helper, and of each
+//! enrichment helper, and the scripts that the program of a secret source or an enrichment
+//! helper runs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -12,6 +13,7 @@ use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::Record;
+use crate::record::config::enrichment::EnrichmentEntry;
 use crate::record::config::filesystem::{DirectReach, kept_trees};
 use crate::record::config::grammar::called_name;
 use crate::record::config::process::ProcessSpec;
@@ -34,8 +36,10 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
+    /// The program of each `[enrichment.<name>]` table, which no workload may change.
+    helpers: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each stdio `[mcp.<name>]` table, the files of each AWS helper, and the files that
-    /// the program of a secret source runs.
+    /// the program of a secret source or an enrichment helper runs.
     on_demand: Vec<OnDemand>,
     aws_helpers: AwsHelpers,
     /// Each file of an AWS helper that has more than one name.
@@ -187,13 +191,16 @@ impl ConfiguredCommands {
             .filter(|(_, server)| !grammar_refuses_a_late_program(record, &server.spec))
             .map(|(name, server)| OnDemand::server(format!("[mcp.{name}]"), &server.spec))
             .chain(OnDemand::secret_sources(&record.secret_source))
+            .chain(OnDemand::enrichment_helpers(&record.enrichment))
             .collect();
+        let helpers = Self::helper_programs(&record.enrichment)?;
         Ok(Self {
             tools,
             sources,
             on_demand,
             aws_helpers: AwsHelpers::default(),
             linked_helper_files: Vec::new(),
+            helpers,
         })
     }
 
@@ -225,6 +232,57 @@ impl ConfiguredCommands {
         &self.aws_helpers
     }
 
+    /// The program of each `[enrichment.<name>]` table alone, opened and checked.
+    pub(crate) fn of_enrichment_helpers(
+        entries: &BTreeMap<String, EnrichmentEntry>,
+    ) -> Result<Self, BoxError> {
+        Ok(Self {
+            helpers: Self::helper_programs(entries)?,
+            on_demand: OnDemand::enrichment_helpers(entries),
+            ..Self::default()
+        })
+    }
+
+    fn helper_programs(
+        entries: &BTreeMap<String, EnrichmentEntry>,
+    ) -> Result<BTreeMap<String, Arc<ConfiguredCommand>>, BoxError> {
+        entries
+            .iter()
+            .map(|(name, entry)| {
+                let refuse = |reason: String| ConfigError::Enrichment {
+                    name: name.clone(),
+                    reason,
+                };
+                let program = entry
+                    .command
+                    .first()
+                    .ok_or_else(|| refuse("has an empty command".to_string()))?;
+                let command =
+                    Self::outside_program(format!("[enrichment.{name}]"), program, &refuse)?;
+                Ok((name.clone(), Arc::new(command)))
+            })
+            .collect()
+    }
+
+    /// The checked program at the absolute path `program`, which runs outside every sandbox, with
+    /// each symbolic link on the way to it protected.
+    fn outside_program(
+        table: String,
+        program: &str,
+        refuse: &dyn Fn(String) -> ConfigError,
+    ) -> Result<ConfiguredCommand, BoxError> {
+        // The program is an absolute path, so no search path finds it.
+        let nowhere = std::ffi::OsStr::new("");
+        super::contain::executable::resolve(program, nowhere)
+            .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
+        let mut command = ConfiguredCommand::load(table, program, nowhere)?;
+        // A workload that can change one link of the chain chooses the file that the next run
+        // starts.
+        command.links = links_on_the_way(Path::new(program))
+            .map_err(|error| refuse(format!("its program path cannot be inspected: {error}")))?;
+        Ok(command)
+    }
+
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
     pub(crate) fn of_secret_sources(
         entries: &BTreeMap<String, SecretSourceEntry>,
@@ -250,17 +308,8 @@ impl ConfiguredCommands {
                     .command
                     .first()
                     .ok_or_else(|| refuse("has an empty command".to_string()))?;
-                // The program is an absolute path, so no search path finds it.
-                let nowhere = std::ffi::OsStr::new("");
-                super::contain::executable::resolve(program, nowhere)
-                    .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
-                let mut command =
-                    ConfiguredCommand::load(format!("[secret-source.{scheme}]"), program, nowhere)?;
-                // A workload that can change one link of the chain chooses the file that the
-                // next run starts.
-                command.links = links_on_the_way(Path::new(program)).map_err(|error| {
-                    refuse(format!("its program path cannot be inspected: {error}"))
-                })?;
+                let command =
+                    Self::outside_program(format!("[secret-source.{scheme}]"), program, &refuse)?;
                 Ok((scheme.clone(), Arc::new(command)))
             })
             .collect()
@@ -276,9 +325,18 @@ impl ConfiguredCommands {
         !self.sources.is_empty() || self.aws_helpers.iter().next().is_some()
     }
 
-    /// Each program that no write grant may hold: of a tool, and of a secret source.
+    /// The checked program of the `[enrichment.<name>]` table for `name`.
+    pub(crate) fn helper(&self, name: &str) -> Option<&Arc<ConfiguredCommand>> {
+        self.helpers.get(name)
+    }
+
+    /// Each program that no write grant may hold: of a tool, of a secret source, and of an
+    /// enrichment helper.
     fn protected(&self) -> impl Iterator<Item = &Arc<ConfiguredCommand>> {
-        self.tools.values().chain(self.sources.values())
+        self.tools
+            .values()
+            .chain(self.sources.values())
+            .chain(self.helpers.values())
     }
 
     pub(crate) fn get(&self, label: &str) -> Option<&Arc<ConfiguredCommand>> {
@@ -376,7 +434,8 @@ impl ConfiguredCommands {
         }
     }
 
-    /// Each place that decides which file a stdio server's `command` or an AWS helper starts.
+    /// Each place that decides which file a stdio server's `command`, an AWS helper, a secret
+    /// source, or an enrichment helper starts.
     pub(crate) fn on_demand_places(&self) -> Vec<PathBuf> {
         let places = self.on_demand.iter().flat_map(|started| &started.places);
         places.cloned().collect()
@@ -428,6 +487,8 @@ impl ConfiguredCommands {
                             command.path.display(),
                             if command.table.starts_with("[secret-source.") {
                                 "the program of each secret source"
+                            } else if command.table.starts_with("[enrichment.") {
+                                "the program of each enrichment helper"
                             } else {
                                 "configured tools"
                             }
@@ -515,30 +576,43 @@ impl OnDemand {
         Self::of(Starter::Server { table, program }, &files)
     }
 
-    /// The files that the program of each secret source runs: each path that a later element of
-    /// `command` or a `#!` line names, there or not.
+    /// The files that the program of each secret source runs.
     fn secret_sources(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<Self> {
         let started = entries.iter().map(|(scheme, entry)| {
-            let mut elements = entry.command.iter();
-            let program = elements.next().map(PathBuf::from);
-            let paths = elements.flat_map(|element| {
-                // the name of a file can hold a `=` too, and the program can read a path after it
-                let is_path = element.contains('/') && !element.contains('=');
-                match is_path && !is_stream(element) && from_root(element).exists() {
-                    true => vec![element.clone()],
-                    false => paths_in(element),
-                }
-            });
-            let files = program
-                .into_iter()
-                .chain(paths.map(|path| from_root(&path)));
-            let files = with_interpreters(files.collect(), "/usr/bin:/bin".as_ref());
-            // the program itself has its own check
-            let files: Vec<_> = files.into_iter().skip(1).collect();
-            let program = format!("the `command` of [secret-source.{scheme}]");
-            Self::of(Starter::Unsandboxed { program }, &files)
+            Self::outside(&format!("[secret-source.{scheme}]"), &entry.command)
         });
         started.collect()
+    }
+
+    /// The files that the program of each enrichment helper runs.
+    fn enrichment_helpers(entries: &BTreeMap<String, EnrichmentEntry>) -> Vec<Self> {
+        let started = entries
+            .iter()
+            .map(|(name, entry)| Self::outside(&format!("[enrichment.{name}]"), &entry.command));
+        started.collect()
+    }
+
+    /// The files that `command` of `table` runs outside every sandbox, from `/` with a fixed
+    /// `PATH`: each path that a later element of `command` or a `#!` line names, there or not.
+    fn outside(table: &str, command: &[String]) -> Self {
+        let mut elements = command.iter();
+        let program = elements.next().map(PathBuf::from);
+        let paths = elements.flat_map(|element| {
+            // the name of a file can hold a `=` too, and the program can read a path after it
+            let is_path = element.contains('/') && !element.contains('=');
+            match is_path && !is_stream(element) && from_root(element).exists() {
+                true => vec![element.clone()],
+                false => paths_in(element),
+            }
+        });
+        let files = program
+            .into_iter()
+            .chain(paths.map(|path| from_root(&path)));
+        let files = with_interpreters(files.collect(), "/usr/bin:/bin".as_ref());
+        // the program itself has its own check
+        let files: Vec<_> = files.into_iter().skip(1).collect();
+        let program = format!("the `command` of {table}");
+        Self::of(Starter::Unsandboxed { program }, &files)
     }
 
     fn aws_helper(helper: &AwsHelper) -> Self {
@@ -1057,6 +1131,7 @@ mod tests {
             mcp: Default::default(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }
@@ -1425,6 +1500,42 @@ mod tests {
             }
         }
         assert!(ran >= 25, "{ran} lines ran a program");
+    }
+
+    /// A script that an enrichment helper names is a place that no interpreter changes, there or
+    /// missing, in the run's commands and in the startup check's.
+    #[test]
+    fn a_script_of_an_enrichment_helper_is_kept_from_the_interpreters() {
+        let directory = tempfile::tempdir().expect("directory");
+        let script = directory.path().join("helper.sh");
+        std::fs::write(&script, "").expect("a script");
+        let script = script.canonicalize().expect("a real path");
+        let missing = script.with_file_name("missing.sh");
+        let mut record = record(Path::new("/bin/sh"));
+        record.tool.clear();
+        let mut entry = crate::test_support::enrichment_entry(
+            &["malware"],
+            crate::record::config::enrichment::Confidence::High,
+        );
+        entry.command = vec!["/bin/sh".to_string()];
+        for file in [&script, &missing] {
+            entry.command.push(file.display().to_string());
+        }
+        entry.command.push("--key=~/absent/key".into());
+        record.enrichment.insert("threat".to_string(), entry);
+        let home = directory.path().canonicalize().expect("a real path");
+        let (loaded, checked) = crate::test_support::with_operator_home(&home, || {
+            (
+                ConfiguredCommands::load(&record).expect("the program loads"),
+                ConfiguredCommands::of_enrichment_helpers(&record.enrichment)
+                    .expect("the helper loads"),
+            )
+        });
+        for commands in [loaded, checked] {
+            for file in [&script, &missing, &home.join("absent/key")] {
+                assert!(commands.on_demand_places().contains(file), "{file:?}");
+            }
+        }
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.
@@ -2645,6 +2756,7 @@ mod left_out_tests {
             mcp: Default::default(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }

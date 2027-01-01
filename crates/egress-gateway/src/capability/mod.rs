@@ -33,6 +33,23 @@ use crate::error::{ProxyError, Result};
 #[cfg(feature = "tls-intercept")]
 use crate::intercept::mitm::BackendDial;
 
+/// Remove every range field from a `GET` or `HEAD` whose response is read as one body, so the
+/// server returns the whole body; a request with another method keeps its fields.
+#[cfg(feature = "tls-intercept")]
+pub(crate) fn ask_for_whole_response(method: &str, headers: &mut HeaderMap) {
+    if credential::reads(method) {
+        for name in credential::RANGE_FIELDS {
+            headers.remove(name);
+        }
+    }
+}
+
+/// Whether a response with `status` and `headers` is a range of bytes of a larger body.
+#[cfg(feature = "tls-intercept")]
+pub(crate) fn is_partial_response(status: u16, headers: &HeaderMap) -> bool {
+    credential::partial_response(status, headers).is_some()
+}
+
 /// What one capability produced for a request or a response: the edits to apply (empty when it
 /// does not apply), or the non-secret reason it cannot perform its edit safely, so nothing may
 /// egress.

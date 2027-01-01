@@ -48,9 +48,13 @@ stops a box by ending the `run` process and deletes one by removing the director
 `policy generate-schema` reads the MCP servers that `--config` declares and requests each one's tool
 descriptions. It writes `actions.cedarschema`, with the Box action schema, the actions of each tool
 grammar the configuration installs, and each generated server schema, and `events.dwschema`, with the event kinds available to temporal policy, into
-`--output-dir`. A configuration with zero declared servers receives both canonical files. It starts
-each `stdio` server in that server's own sandbox, as `run` does, but with no network and from a
-temporary box that it removes. Runtime policy staging uses live server discovery.
+`--output-dir`. When the configuration declares `[enrichment.<name>]` tables, the Box action schema
+in `actions.cedarschema` gives `net:connect` the `enrichment` record that a run's policy reads, with
+`answered` and one Bool for each declared label for each host table, and `http:request` the same
+record for each body table, in its input, and for each response table, in its output. A
+configuration with zero declared servers receives both canonical files. It starts each `stdio`
+server in that server's own sandbox, as `run` does, but with no network and from a temporary box
+that it removes. Runtime policy staging uses live server discovery.
 
 Authority reaches a box through the exact configuration and policy sources that `run` loads. A
 relative policy path resolves beside the selected configuration. The policy governs **that box
@@ -76,9 +80,10 @@ the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/
 every harness's stored credentials, through an interpreter that runs outside containment. The
 refusal tells the operator to make a directory for the workspace and to work there.
 
-The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
+The config file's complete key set is **fifteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
-`[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`, `[gateway]`, and `monty`.
+`[telemetry.<kind>]`, `[enrichment.<name>]`, `[experimental-features]`, `file-attributes`,
+`[limits]`, `[gateway]`, and `monty`.
 `name` and `box_dir` are required. The file rejects an unknown key rather than ignoring it, so a typo is a load error, and
 every removed spelling is refused by its own name with its replacement.
 `four_inputs.rs::the_config_record_carries_only_the_four_inputs` pins the set, and
@@ -109,6 +114,26 @@ the egress gateway decides and sends as `https://` on port 443. Policy still dec
 request, on port 443, so the key grants no reach a permit does not. An entry with a scheme, a port, a
 path, a wildcard, or an IP address is a load error. See
 [upgrade plain HTTP to HTTPS](../../docs/user/egress.md#upgrade-plain-http-to-https).
+
+`[enrichment.<name>]` declares an enrichment helper: a host program that Box starts once per run,
+outside every sandbox, and asks about each DNS name the workload connects to, before policy decides
+its `net:connect`, with `"body"` in `subject` about each HTTP request body, before policy decides its
+`http:request`, or with `"response"` about each HTTP response body, before the workload receives it,
+over JSON lines on its stdin and stdout. The answer reaches the rule as
+`context.input.enrichment.<name>`, or for a response the `http:request` outcome's
+`output.enrichment.<name>`, with `answered` and one Bool for each declared label, and the rule
+decides; the table grants nothing. `protocol`, `command`, `subject`, and `labels` are required;
+`min-confidence`, `timeout`, `start-timeout`, `max-age`, `pass-env`, `reads`, and, for a body or
+response table, `max-body-bytes` and `skip-hosts` are optional. `[enrichment] root`, required
+beside a table and refused without one, names the absolute folder that holds each helper's program
+and what it runs on. Each program must lie beneath it. Box keeps the whole folder from every
+workload, as it keeps the box directory, and refuses a grant that reaches into it or a folder grant
+that holds it. Box checks the helper's program as it checks a secret source's, before it stores the
+record. A table stores the
+record at version 47. Box asks a helper only when a rule reads its entry and the answer can change
+the decision, and prints one `B0217` line for each table at startup. See
+[ask an enrichment helper about each host](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-host)
+and [about each request body](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-request-body).
 
 **`[agent]` and each `[tool.<label>]` hold the same four fields.** `[agent]` is the process the
 operator starts. A `[tool.<label>]` is a process the Shell runs for a request the policy already
@@ -741,6 +766,8 @@ Use `ReloadRefused::is_not_running()` to distinguish that case from a rejected p
 A rule for an MCP tool can reload only after Box loads that server's tool definitions.
 Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
 waiting will not help. The current policy stays in place.
+A reload that changes which `[enrichment.<name>]` entries the rules read is refused too, as
+[rules on an enrichment answer](../../docs/user/policy.md#rules-on-an-enrichment-answer) states.
 
 To check the workload caps a tool will write into `[limits]`, before it writes them:
 
@@ -793,7 +820,9 @@ strands_box::run(config, workload, strands_box::RunOptions {
 
 A `PolicyDecision` holds the values that the decision's record states in its
 `strands.box.policy.*` attributes: the time, the verdict, the action and its category, the
-resource, the rule, the cause, and the reason. The channel reserves room for `capacity` decisions
+resource, the rule, the cause, and the reason. It carries no `strands.box.enrichment.*` value, so
+a caller that needs what an enrichment helper answered about a `net:connect` reads the decision's
+record. The channel reserves room for `capacity` decisions
 when it is made. The box never waits for the reader. When the channel
 holds `capacity` unread decisions, the box drops the next one from the channel, and
 `PolicyDecisionReceiver::dropped` counts it. The records file and the telemetry targets still

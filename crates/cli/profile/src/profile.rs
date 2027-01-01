@@ -65,6 +65,9 @@ pub struct Resolved {
         skip_serializing_if = "toml::Table::is_empty"
     )]
     pub secret_source: toml::Table,
+    /// Each `[enrichment.<entry>]` that a plugin declares, by entry.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub enrichment: toml::Table,
     /// The profile's `file-attributes`, or `None` when the profile leaves it to the user ID.
     #[serde(
         default,
@@ -89,6 +92,9 @@ pub struct Resolved {
     /// The plugin, or `the profile`, that declares each secret source, by scheme.
     #[serde(skip)]
     pub(crate) source_owners: BTreeMap<String, String>,
+    /// The plugin that declares each enrichment entry, by entry.
+    #[serde(skip)]
+    pub(crate) enrichment_owners: BTreeMap<String, String>,
     #[serde(skip)]
     pub servers: crate::mcp::Servers,
     #[serde(skip)]

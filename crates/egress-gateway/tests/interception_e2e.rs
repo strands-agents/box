@@ -56,6 +56,7 @@ use harness::{SeenRequest, TlsUpstream, WorkloadClient};
 struct FixedPolicy {
     allowed_hosts: Vec<String>,
     reads_path: bool,
+    labels: bool,
 }
 
 impl FixedPolicy {
@@ -63,6 +64,16 @@ impl FixedPolicy {
         Arc::new(Self {
             allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             reads_path: false,
+            labels: false,
+        })
+    }
+
+    /// Permit `host`, and label each of its responses.
+    fn labelling(host: &str) -> Arc<Self> {
+        Arc::new(Self {
+            allowed_hosts: vec![host.to_string()],
+            reads_path: false,
+            labels: true,
         })
     }
 
@@ -71,6 +82,7 @@ impl FixedPolicy {
         Arc::new(Self {
             allowed_hosts: vec![host.to_string()],
             reads_path: true,
+            labels: false,
         })
     }
 
@@ -79,11 +91,16 @@ impl FixedPolicy {
         Arc::new(Self {
             allowed_hosts: Vec::new(),
             reads_path: false,
+            labels: false,
         })
     }
 }
 
 impl EffectInterceptor for FixedPolicy {
+    fn labels_responses(&self, _host: &str) -> bool {
+        self.labels
+    }
+
     fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
         if self.reads_path {
             return Err(io::Error::new(
@@ -1688,6 +1705,70 @@ fn a_header_credential_beside_a_signer_drops_range_before_signing() {
             "fake-signing-key-0001",
             credential,
             signed_headers,
+            b""
+        )
+    );
+}
+
+/// On a signed route whose responses are labelled, the gateway asks for the whole, uncompressed
+/// response before it signs, so the signature covers the fields the upstream receives.
+#[test]
+fn a_labelled_ranged_read_on_a_signed_route_is_signed_as_sent() {
+    let _env = harness::AwsEnvGuard::set("FAKEACCESSKEYID0001", "fake-signing-key-0001", None);
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), signer)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::labelling(host));
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/prod/orders",
+        &[("Range", "bytes=0-9"), ("Accept-Encoding", "gzip")],
+        b"",
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("range"), None, "{}", seen.raw);
+    assert_eq!(seen.header("accept-encoding").as_deref(), Some("identity"));
+    let authz = seen.header("authorization").expect("a signed request");
+    let field = |key: &str| {
+        authz
+            .split(key)
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .unwrap_or_else(|| panic!("the Authorization names {key}: {authz}"))
+            .trim()
+            .to_string()
+    };
+    let signed_headers = field("SignedHeaders=");
+    assert!(
+        signed_headers
+            .split(';')
+            .any(|name| name == "accept-encoding"),
+        "{signed_headers}"
+    );
+    assert_eq!(
+        authz.rsplit("Signature=").next().unwrap(),
+        recompute_sigv4(
+            &seen,
+            "fake-signing-key-0001",
+            &field("Credential="),
+            &signed_headers,
             b""
         )
     );

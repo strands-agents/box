@@ -21,6 +21,7 @@ settings, or rules across profiles or with a team. A team can keep its own in a
 | [A custom starter](#custom-packs-starters-and-policies) | `~/.strands/box/starters/<name>/` | A ready-made choice in `box profile create`, such as a team's standard setup. |
 | [A custom policy](#custom-packs-starters-and-policies) | `~/.strands/box/policies/<name>/` | The rules that a new profile starts from. |
 | [A collection](#collections) | `~/.strands/box/external/<name>/` | A team's packs, plugins, starters, and policies, kept together in one repository. |
+| [An enrichment helper](#enrichment-helpers) | `~/.strands/box/helpers/<entry>/` | The program that an enrichment plugin runs, and everything it runs on. |
 | [The menus and the banner](config.md) | `~/.strands/box/config.toml` | Which starters and policies `box profile create` offers, and whether runs show the activity banner. |
 
 `box profile create` writes a user profile for you. You write everything else by hand, and `box`
@@ -76,6 +77,24 @@ A change to a pack reaches every profile that lists it, on its next run. A start
 different: a new profile gets a copy of their answers and rules, and nothing ties it to them
 afterwards. So a later change to a starter or a policy reaches only the profiles made after it
 ([Build a team starter](starters.md#build-a-team-starter)).
+
+## Enrichment helpers
+
+An [enrichment plugin](plugins.md#label-each-host-with-a-plugin) runs a helper program on your
+machine, outside the box. Install that program in `~/.strands/box/helpers/<entry>/`, named for the
+entry its rules read, such as `helpers/threat/`, with everything it runs on: its environment, model,
+data, and settings. Then point the plugin's program input there. `box` stops the run when the
+program is anywhere else. The program's `#!` interpreter, and a file its command names, can be a
+link in `helpers/` that leads out of it, as the interpreter of a Python virtual environment leads to
+the Python it was made from; `box` then checks where the link leads, and each link on the way, as
+it checks a file outside `~/.strands/box`. The plugin's `plugin.toml` stays in `plugins/` or in a
+collection.
+
+While a profile lists an enrichment plugin, no box reaches `helpers/`, and `box` refuses a grant
+into it or a `read`, `write`, `exec`, or `list` folder that holds it, such as all of `~/.strands/box`. The
+box keeps only `helpers/` and the plugin's [`[protect] paths`](plugins-reference.md#an-enrichment-plugin)
+from the agent. It can't protect anything else a helper relies on, so keep that out of every grant
+of the agent, its tools, and its MCP servers. That part is your configuration.
 
 ## Collections
 
@@ -185,7 +204,7 @@ The [commands](#commands-for-box-files) below remove runs and profiles for you, 
 To move to another computer, copy these from `~/.strands/box` to the same place on the new one:
 
 - `profiles/`
-- `packs/`, `plugins/`, `starters/`, and `policies/`, if they exist
+- `packs/`, `plugins/`, `helpers/`, `starters/`, and `policies/`, if they exist
 - `config.toml`, if it exists
 - `external/`, if it exists, or clone each collection into `~/.strands/box/external/` again
 
@@ -230,6 +249,8 @@ The whole of `~/.strands/box`, with one of each item:
 |-- plugins/
 |   `-- my-vault/                   a plugin you wrote
 |       `-- plugin.toml
+|-- helpers/
+|   `-- threat/                     the program of an enrichment plugin, and what it runs on
 |-- starters/
 |   `-- acme-claude/                a custom starter
 |       `-- starter.toml

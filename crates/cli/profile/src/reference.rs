@@ -319,6 +319,7 @@ fn resolve_tools(
         mcp_packs: _,
         mcp_grant_sources: _,
         sources: owners,
+        entries,
     } = merged;
     refuse_hidden_dependencies(&table, &hidden_tools).map_err(invalid)?;
     let writable = Writable {
@@ -404,6 +405,7 @@ fn resolve_tools(
     resolved.inputs = expanded.inputs;
     resolved.policy = policy;
     resolved.source_owners = owners;
+    resolved.enrichment_owners = entries;
     tools.dropped.extend(expanded.dropped);
     tool::installation_reads(&mut resolved, &mut tools, inputs, &*sources).map_err(invalid)?;
     let run = inputs.box_dir.parent().unwrap_or(inputs.box_dir);

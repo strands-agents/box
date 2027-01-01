@@ -13,6 +13,7 @@
 //! | [`decisions`] | the channel that gives a library caller each policy decision as it is made |
 //! | [`events`] | the channel that tells a library caller what happened to its run |
 //! | [`contain`] | the ordered path from an argv to a contained process |
+//! | [`enrichment`] | the helper programs asked about each DNS name before it connects |
 //! | [`schema_box`] | the temporary box in which `policy generate-schema` lists the tools of a stdio server |
 //! | `descriptor_limit` | the box's raised open-file limit, and the limit each child starts with |
 //! | [`telemetry`] | this box's own collector and effective decision recorder |
@@ -29,6 +30,7 @@ pub(crate) mod credential;
 pub(crate) mod decisions;
 pub(crate) mod descriptor_limit;
 pub(crate) mod diagnostics;
+pub(crate) mod enrichment;
 pub(crate) mod events;
 pub(crate) mod hardening;
 pub(crate) mod hosted;

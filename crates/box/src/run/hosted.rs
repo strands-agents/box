@@ -755,6 +755,7 @@ impl HostedBox {
         operator: &policy::Operator,
         sources: Vec<policy::Policy>,
         grammars: policy::ToolGrammars,
+        enrichment: &policy::EnrichmentNames,
         enforcement: crate::record::config::Enforcement,
     ) -> Result<PolicyEngine, BoxError> {
         let database_path = root.dogwood_database();
@@ -763,6 +764,7 @@ impl HostedBox {
             operator,
             sources,
             grammars,
+            enrichment,
             database,
             database_path,
         )?
@@ -837,6 +839,7 @@ impl HostedBox {
         record: &Record,
         policy: Arc<PolicyEngine>,
         commands: Arc<ConfiguredCommands>,
+        enricher: Arc<crate::run::enrichment::Enricher>,
         collector: Arc<telemetry::Collector>,
         policy_decisions: Option<crate::PolicyDecisionSender>,
         secrets: RouteSecrets,
@@ -956,6 +959,7 @@ impl HostedBox {
                 let coordinator = Arc::clone(&coordinator);
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
+            enricher,
         );
         // Drawn before the limit is raised, so a failed draw leaves the process as it was.
         let caller = CallerToken::draw()?;
@@ -1194,6 +1198,7 @@ impl HostedBox {
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            &policy::EnrichmentNames::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -1465,6 +1470,7 @@ mod tests {
             mcp,
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }
@@ -1520,6 +1526,7 @@ mod tests {
                 text: text.to_string(),
             }],
             grammars,
+            &policy::EnrichmentNames::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .expect("the policy opens");
@@ -2250,6 +2257,7 @@ permit (principal, action == alpha::Action::"read", resource);"#
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            &policy::EnrichmentNames::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -2263,7 +2271,16 @@ permit (principal, action == alpha::Action::"read", resource);"#
             root,
             record,
             Arc::clone(&policy),
-            commands,
+            Arc::clone(&commands),
+            Arc::new(
+                crate::run::enrichment::Enricher::open(
+                    &record.enrichment,
+                    policy.read_enrichment(),
+                    policy.response_enrichment(),
+                    &commands,
+                )
+                .expect("the enricher opens"),
+            ),
             Arc::clone(&collector),
             None,
             RouteSecrets::none(),
@@ -2683,6 +2700,7 @@ when temporal {
             &policy::Operator::unanchored(),
             Vec::new(),
             policy::ToolGrammars::default(),
+            &policy::EnrichmentNames::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -2695,8 +2713,17 @@ when temporal {
             HostedBox::open(
                 &root,
                 &record,
-                policy,
+                Arc::clone(&policy),
                 Arc::new(ConfiguredCommands::load(&record).expect("the commands load")),
+                Arc::new(
+                    crate::run::enrichment::Enricher::open(
+                        &record.enrichment,
+                        policy.read_enrichment(),
+                        policy.response_enrichment(),
+                        &ConfiguredCommands::default(),
+                    )
+                    .expect("the enricher opens"),
+                ),
                 collector,
                 None,
                 RouteSecrets::none(),
@@ -3787,6 +3814,7 @@ while :; do :; done"#
             mcp: Vec::new(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: Default::default(),
             secret_source: Default::default(),
         }
     }

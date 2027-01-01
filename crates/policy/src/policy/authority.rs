@@ -15,14 +15,18 @@ use crate::dogwood::{
     DogwoodEngine, RequestSchema, check_canonical_policy_set, expand_policy_source,
     refuse_input_reads_before_discovery, rule_conditions, validate_canonical_policy_set,
 };
+use crate::enrichment::{history_entries, read_entries, refuse_changed_reads};
 use crate::request::ActionRequest;
 use crate::schema::{
-    ActionIdentity, GovernedBox, composed_action_schema, mcp_action_namespace, mcp_tool_action,
+    ActionIdentity, GovernedBox, SchemaBase, composed_action_schema, mcp_action_namespace,
+    mcp_tool_action,
 };
 use crate::spelling::{Operator, PolicyWarning};
+#[cfg(feature = "egress-adapter")]
+use crate::{BodyRequest, EnrichmentFacts, EnrichmentHow, EnrichmentSubject, RequestEnricher};
 use crate::{
-    Decision, Outcome, PendingToolResponse, PolicyError, PolicyStagingError, Principal, Request,
-    RequestId,
+    Decision, EnrichmentNames, Outcome, PendingToolResponse, PolicyError, PolicyStagingError,
+    Principal, Request, RequestId,
 };
 
 #[derive(Debug, Clone)]
@@ -46,7 +50,7 @@ struct SourceRequestSchema {
 struct ProposalState {
     operator: Operator,
     candidates: Vec<CandidatePolicy>,
-    grammar_schemas: Vec<String>,
+    base: SchemaBase,
     schemas: BTreeMap<String, String>,
     ready: BTreeSet<usize>,
     pending: BTreeMap<usize, String>,
@@ -95,6 +99,17 @@ pub(super) struct Authority {
     warnings: Vec<PolicyWarning>,
     /// Whether a policy denial is recorded and let through instead of enforced.
     log_only: bool,
+    /// The declared enrichment entries that some authored rule reads.
+    read_enrichment: BTreeSet<String>,
+    /// Whether a temporal predicate reads an entry from history, so that Box asks about every
+    /// host and body: a skipped question would leave its answer out of the history a later
+    /// decision reads.
+    reads_enrichment_history: bool,
+    /// The entries a temporal predicate reads from the output of an earlier response, which Box
+    /// asks about each response.
+    response_enrichment: BTreeSet<String>,
+    /// The declared enrichment entries, whose labels each decided and recorded answer carries.
+    enrichment: EnrichmentNames,
 }
 
 impl Authority {
@@ -116,7 +131,7 @@ impl Authority {
     ) -> Result<Self, PolicyError> {
         let (engine, warnings) = DogwoodEngine::open_with_schemas(
             &authored(&sources),
-            grammar_schemas,
+            &SchemaBase::of_grammars(grammar_schemas.to_vec()),
             mcp_schemas,
             history,
             &Operator::unanchored(),
@@ -132,6 +147,10 @@ impl Authority {
             }),
             warnings,
             log_only: false,
+            read_enrichment: BTreeSet::new(),
+            reads_enrichment_history: false,
+            response_enrichment: BTreeSet::new(),
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -144,23 +163,23 @@ impl Authority {
         Self::open_staged_with_engine(
             operator,
             sources,
-            Vec::new(),
+            SchemaBase::default(),
             DogwoodEngine::open_for_staging(history)?,
         )
     }
 
-    /// Opens a staging authority. Each schema set holds `grammar_schemas` below the MCP schemas.
+    /// Opens a staging authority. Each schema set holds `base` below the MCP schemas.
     pub(super) fn open_staged_file(
         operator: &Operator,
         sources: Vec<Policy>,
-        grammar_schemas: Vec<String>,
+        base: SchemaBase,
         history: File,
         label: std::path::PathBuf,
     ) -> Result<Self, PolicyStagingError> {
         Self::open_staged_with_engine(
             operator,
             sources,
-            grammar_schemas,
+            base,
             DogwoodEngine::open_for_staging_file(history, label)?,
         )
     }
@@ -168,14 +187,14 @@ impl Authority {
     fn open_staged_with_engine(
         operator: &Operator,
         sources: Vec<Policy>,
-        grammar_schemas: Vec<String>,
+        base: SchemaBase,
         mut engine: DogwoodEngine,
     ) -> Result<Self, PolicyStagingError> {
         let candidates = candidates(&authored(&sources)).map_err(Refused::into_error)?;
         let mut proposal = ProposalState {
             operator: operator.clone(),
             candidates,
-            grammar_schemas,
+            base,
             schemas: BTreeMap::new(),
             ready: BTreeSet::new(),
             pending: BTreeMap::new(),
@@ -184,55 +203,62 @@ impl Authority {
             request_schemas: Vec::new(),
         };
         let complete = proposal.complete_policy_set();
-        refuse_input_reads_before_discovery(&complete).map_err(Refused::into_error)?;
-        let (readiness, pending_tools, warnings) = match validate_canonical_policy_set(
-            &complete,
-            &proposal.grammar_schemas,
-            &[],
-            operator,
-            &[],
-        ) {
-            Ok((effective_schema, warnings)) => {
-                engine
-                    .commit_staged(&complete, effective_schema)
-                    .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-                proposal.mark_all_ready();
-                (Readiness::Ready, BTreeSet::new(), warnings)
-            }
-            Err(inert) if is_inert(&inert) => {
-                return Err(inert.into());
-            }
-            Err(_) => {
-                proposal.classify(&[])?;
-                // Serve the schema-independent subset while typed schemas stage
-                // (`Discovering`), instead of denying every request. A per-tool rule that has
-                // not validated is not refused here; `finish_mcp_discovery` degrades the
-                // servers it waits for instead.
-                let subset = proposal.ready_policy_set();
-                let (effective_schema, warnings) = validate_canonical_policy_set(
-                    &subset,
-                    &proposal.grammar_schemas,
-                    &[],
-                    operator,
-                    &proposal.ready_positions(),
-                )?;
-                // The base is this build's Box actions and tool grammars, so an upgrade never
-                // lends this run a stale built-in declaration.
-                proposal.previous_schemas = composed_action_schema(&proposal.grammar_schemas, &[])
-                    .map(|base| engine.stored_mcp_schemas(&base.source))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                let retaining = proposal.retaining_install(&engine.stored_statements(), &[]);
-                commit_discovering(&mut engine, retaining, &subset, effective_schema)
-                    .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-                (
-                    Readiness::Discovering,
-                    pending_typed_tools(&proposal),
-                    warnings,
-                )
-            }
-        };
+        refuse_input_reads_before_discovery(&complete, &proposal.base)
+            .map_err(Refused::into_error)?;
+        let read_enrichment =
+            read_entries(&complete, &proposal.base).map_err(Refused::into_error)?;
+        // A response entry is read only from history, so only a temporal read of a request's entry
+        // turns the request screen off.
+        let history = history_entries(&complete, &proposal.base)?;
+        let reads_enrichment_history = history.request;
+        let response_enrichment = history.response;
+        if !read_enrichment.is_empty() && !reads_enrichment_history {
+            engine.screen_requests();
+        }
+        let enrichment = proposal.base.enrichment.clone();
+        let (readiness, pending_tools, warnings) =
+            match validate_canonical_policy_set(&complete, &proposal.base, &[], operator, &[]) {
+                Ok((effective_schema, warnings)) => {
+                    engine
+                        .commit_staged(&complete, effective_schema)
+                        .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
+                    proposal.mark_all_ready();
+                    (Readiness::Ready, BTreeSet::new(), warnings)
+                }
+                Err(inert) if is_inert(&inert) => {
+                    return Err(inert.into());
+                }
+                Err(_) => {
+                    proposal.classify(&[])?;
+                    // Serve the schema-independent subset while typed schemas stage
+                    // (`Discovering`), instead of denying every request. A per-tool rule that has
+                    // not validated is not refused here; `finish_mcp_discovery` degrades the
+                    // servers it waits for instead.
+                    let subset = proposal.ready_policy_set();
+                    let (effective_schema, warnings) = validate_canonical_policy_set(
+                        &subset,
+                        &proposal.base,
+                        &[],
+                        operator,
+                        &proposal.ready_positions(),
+                    )?;
+                    // The base is this build's Box actions and tool grammars, so an upgrade never
+                    // lends this run a stale built-in declaration.
+                    proposal.previous_schemas = composed_action_schema(&proposal.base, &[])
+                        .map(|base| engine.stored_mcp_schemas(&base.source))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    let retaining = proposal.retaining_install(&engine.stored_statements(), &[]);
+                    commit_discovering(&mut engine, retaining, &subset, effective_schema)
+                        .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
+                    (
+                        Readiness::Discovering,
+                        pending_typed_tools(&proposal),
+                        warnings,
+                    )
+                }
+            };
 
         Ok(Self {
             proposal: Mutex::new(Some(proposal)),
@@ -245,11 +271,88 @@ impl Authority {
             }),
             warnings,
             log_only: false,
+            read_enrichment,
+            reads_enrichment_history,
+            response_enrichment,
+            enrichment,
         })
     }
 
     pub(super) fn warnings(&self) -> &[PolicyWarning] {
         &self.warnings
+    }
+
+    pub(super) fn read_enrichment(&self) -> &BTreeSet<String> {
+        &self.read_enrichment
+    }
+
+    pub(super) fn response_enrichment(&self) -> &BTreeSet<String> {
+        &self.response_enrichment
+    }
+
+    /// Decides the `net:connect` or `http:request` `request` with what the box's entries answer
+    /// about its subject, and returns the facts the decision read. It reads `known` when the caller
+    /// holds an answer about this subject, and otherwise skips the question when the installed
+    /// rules decide the request alike whatever an entry answers, else asks `enricher` without the
+    /// decision lock. Under that lock it checks an answer the screen skipped again, so a reload
+    /// between the skip and the decision makes it ask and decide again.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn decide_enriched(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        enricher: &dyn RequestEnricher,
+        known: Option<EnrichmentFacts>,
+    ) -> (Decision, Option<RequestId>, EnrichmentFacts) {
+        let subject = request.enrichment_subject();
+        let Some(subject) = subject.filter(|_| !self.enrichment.is_empty()) else {
+            let (decision, request_id) =
+                self.decide(governed, principal, ActionRequest::Request(request));
+            return (decision, request_id, EnrichmentFacts::NONE);
+        };
+        // Only facts the screen could have skipped are checked again: an answer the enricher gave,
+        // such as a body to a host its table skips, is already the answer to decide on.
+        let (facts, screened) = match known {
+            Some(known) => (known, true),
+            None => match self.skips(principal, request, subject) {
+                Some(skipped) => (enricher.skipped(skipped), true),
+                None => (asked(enricher, request), false),
+            },
+        };
+        let facts = facts.declared(&self.enrichment);
+        if let Some(enriched) = request.with_enrichment(&facts)
+            && let Some((decision, request_id)) =
+                self.decide_screened(governed, principal, &enriched, screened)
+        {
+            return (decision, request_id, facts);
+        }
+        let facts = asked(enricher, request).declared(&self.enrichment);
+        let enriched = request.with_enrichment(&facts);
+        let (decision, request_id) = self.decide(
+            governed,
+            principal,
+            ActionRequest::Request(enriched.as_ref().unwrap_or(request)),
+        );
+        (decision, request_id, facts)
+    }
+
+    /// Every declared entry of `subject` unanswered when the installed rules decide `request` alike
+    /// whatever a read entry answers, and `None` when an answer can change the decision.
+    #[cfg(feature = "egress-adapter")]
+    fn skips(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        subject: EnrichmentSubject,
+    ) -> Option<EnrichmentFacts> {
+        if self.read_enrichment.is_empty() || self.reads_enrichment_history {
+            return None;
+        }
+        let live = self.live.lock().ok()?;
+        live.engine
+            .alike_whatever_answered(principal, request, &self.enrichment, &self.read_enrichment)
+            .then(|| EnrichmentFacts::unanswered(&self.enrichment, subject, EnrichmentHow::Skipped))
     }
 
     /// Re-install an authored policy set over the live engine, keeping this box's decision
@@ -281,9 +384,23 @@ impl Authority {
 
         let schemas = proposed.schema_sources();
         let complete = proposed.complete_policy_set();
+        let read = read_entries(&complete, &proposed.base).map_err(Refused::into_error)?;
+        refuse_changed_reads(&self.read_enrichment, &read)?;
+        let history = history_entries(&complete, &proposed.base)?;
+        if history.request != self.reads_enrichment_history
+            || history.response != self.response_enrichment
+        {
+            return Err(PolicyError::Schema(
+                "a reload cannot change which [enrichment.<name>] answers a temporal rule reads \
+                 from history, because that decides which hosts, bodies, and responses Box asks \
+                 about; restart the box to apply it"
+                    .to_string(),
+            )
+            .into());
+        }
         let (effective_schema, _) = validate_canonical_policy_set(
             &complete,
-            &proposed.grammar_schemas,
+            &proposed.base,
             &schemas,
             &proposed.operator,
             &[],
@@ -351,7 +468,7 @@ impl Authority {
 
         match validate_canonical_policy_set(
             &complete,
-            &proposed.grammar_schemas,
+            &proposed.base,
             &schemas,
             &proposed.operator,
             &[],
@@ -401,7 +518,7 @@ impl Authority {
                 let subset = proposed.ready_policy_set();
                 let (subset_schema, _) = validate_canonical_policy_set(
                     &subset,
-                    &proposed.grammar_schemas,
+                    &proposed.base,
                     &schemas,
                     &proposed.operator,
                     &proposed.ready_positions(),
@@ -463,7 +580,7 @@ impl Authority {
             let ready = proposal.ready_policy_set();
             let (ready_schema, _) = validate_canonical_policy_set(
                 &ready,
-                &proposal.grammar_schemas,
+                &proposal.base,
                 &proposal.schema_sources(),
                 &proposal.operator,
                 &proposal.ready_positions(),
@@ -541,81 +658,157 @@ impl Authority {
         principal: &Principal,
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>) {
-        let identity = &request.identity();
         match self.live.lock() {
-            Ok(live) => {
-                // Fail-closed for a degraded tool: a rule that decides it has not validated, so
-                // its argument constraint is not enforceable. Deny outright — in any state — rather
-                // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
-                if let ActionIdentity::McpTool { namespace, tool } = identity
-                    && live
-                        .degraded_tools
-                        .contains(&(namespace.clone(), tool.clone()))
-                {
-                    return (Decision::no_match(), None);
-                }
-                match live.readiness {
-                    Readiness::Discovering => {
-                        // Guard: hold a `tools/call` whose per-tool typed action has not staged
-                        // yet — its arg constraint is not enforceable, so deny transiently rather than
-                        // let it ride the coarse permit unconstrained. Everything else (the model, other
-                        // tools, `tools/list`) is decided against the committed schema-independent subset.
-                        if let ActionIdentity::McpTool { namespace, tool } = identity
-                            && live
-                                .pending_tools
-                                .contains(&(namespace.clone(), tool.clone()))
-                        {
-                            return (Decision::policy_pending(), None);
-                        }
-                    }
-                    Readiness::Ready => {}
-                }
-                // A reload may have replaced the policy since the pre-credential check. Repeat only
-                // the read-only path check under this same lock as the single durable authorization.
-                let ambiguous = if let ActionRequest::Request(Request::Http {
-                    host,
-                    port,
-                    method,
-                    path,
-                    body_bytes,
-                    intercepted,
-                    websocket,
-                }) = request
-                    && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
-                {
-                    live.engine
-                        .request_schema()
-                        .http_paths
-                        .check(
-                            principal,
-                            egress_gateway::HttpPathContext {
-                                host,
-                                port: *port,
-                                method,
-                                body_bytes: *body_bytes,
-                                intercepted: *intercepted,
-                                websocket: *websocket,
-                            },
-                        )
-                        .is_err()
-                } else {
-                    false
-                };
-                let log_only = self.lets_denials_through(&live);
-                if ambiguous && !log_only {
-                    return (Decision::no_match(), None);
-                }
-                let (mut decision, request_id) = live.engine.decide(governed, principal, request);
-                if ambiguous && decision.is_allow() {
-                    decision = Decision::no_match();
-                }
-                (
-                    decision.unenforced_when(log_only, request_id.is_some()),
-                    request_id,
-                )
-            }
+            Ok(live) => self.decide_in(&live, governed, principal, request, false),
             Err(_) => (Decision::internal_fault(), None),
         }
+    }
+
+    /// Decides the `net:connect` or `http:request` `request` under one hold of the live lock, or
+    /// returns `None`, recording nothing, when its `screened` facts carry an answer the screen
+    /// skipped that the installed rules no longer decide alike whatever an entry answers, so a
+    /// reload between the screen and the decision cannot lend the old rules' skip to the new rules.
+    #[cfg(feature = "egress-adapter")]
+    fn decide_screened(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        screened: bool,
+    ) -> Option<(Decision, Option<RequestId>)> {
+        let Ok(live) = self.live.lock() else {
+            return Some((Decision::internal_fault(), None));
+        };
+        let skipped = screened
+            && request.enrichment().is_some_and(|facts| {
+                facts
+                    .iter()
+                    .any(|(_, answer)| answer.how() == EnrichmentHow::Skipped)
+            });
+        if skipped
+            && (self.reads_enrichment_history
+                || !live.engine.alike_whatever_answered(
+                    principal,
+                    request,
+                    &self.enrichment,
+                    &self.read_enrichment,
+                ))
+        {
+            return None;
+        }
+        Some(self.decide_in(
+            &live,
+            governed,
+            principal,
+            ActionRequest::Request(request),
+            skipped,
+        ))
+    }
+
+    /// Decides through the ready live authority `live` and denies every other state, naming only
+    /// the rules that decide it whatever an entry answers when `skipped`, because it carries an
+    /// answer the screen skipped.
+    fn decide_in(
+        &self,
+        live: &LiveAuthority,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+        skipped: bool,
+    ) -> (Decision, Option<RequestId>) {
+        // Each entry's answer carries one `Bool` per label it declares, whoever built the facts.
+        let declared = match &request {
+            ActionRequest::Request(inner) => inner
+                .enrichment()
+                .filter(|facts| !facts.is_empty())
+                .map(|facts| facts.clone().declared(&self.enrichment)),
+            _ => None,
+        };
+        let rebuilt = match (&request, &declared) {
+            (ActionRequest::Request(inner), Some(facts)) => inner.with_enrichment(facts),
+            _ => None,
+        };
+        let request = match &rebuilt {
+            Some(rebuilt) => ActionRequest::Request(rebuilt),
+            None => request,
+        };
+        let identity = &request.identity();
+        // Fail-closed for a degraded tool: a rule that decides it has not validated, so
+        // its argument constraint is not enforceable. Deny outright — in any state — rather
+        // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
+        if let ActionIdentity::McpTool { namespace, tool } = identity
+            && live
+                .degraded_tools
+                .contains(&(namespace.clone(), tool.clone()))
+        {
+            return (Decision::no_match(), None);
+        }
+        match live.readiness {
+            Readiness::Discovering => {
+                // Guard: hold a `tools/call` whose per-tool typed action has not staged
+                // yet — its arg constraint is not enforceable, so deny transiently rather than
+                // let it ride the coarse permit unconstrained. Everything else (the model, other
+                // tools, `tools/list`) is decided against the committed schema-independent subset.
+                if let ActionIdentity::McpTool { namespace, tool } = identity
+                    && live
+                        .pending_tools
+                        .contains(&(namespace.clone(), tool.clone()))
+                {
+                    return (Decision::policy_pending(), None);
+                }
+            }
+            Readiness::Ready => {}
+        }
+        // A reload may have replaced the policy since the pre-credential check. Repeat only
+        // the read-only path check under this same lock as the single durable authorization.
+        let ambiguous = if let ActionRequest::Request(Request::Http {
+            host,
+            port,
+            method,
+            path,
+            body_bytes,
+            intercepted,
+            websocket,
+            ..
+        }) = request
+            && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
+        {
+            live.engine
+                .request_schema()
+                .http_paths
+                .check(
+                    principal,
+                    egress_gateway::HttpPathContext {
+                        host,
+                        port: *port,
+                        method,
+                        body_bytes: *body_bytes,
+                        intercepted: *intercepted,
+                        websocket: *websocket,
+                    },
+                )
+                .is_err()
+        } else {
+            false
+        };
+        let log_only = self.lets_denials_through(live);
+        if ambiguous && !log_only {
+            return (Decision::no_match(), None);
+        }
+        let (mut decision, request_id) = live.engine.decide(governed, principal, request);
+        #[cfg(feature = "egress-adapter")]
+        if skipped && let ActionRequest::Request(inner) = request {
+            decision = live.engine.attributed_unread(principal, inner, decision);
+        }
+        #[cfg(not(feature = "egress-adapter"))]
+        let _ = skipped;
+        if ambiguous && decision.is_allow() {
+            decision = Decision::no_match();
+        }
+        (
+            decision.unenforced_when(log_only, request_id.is_some()),
+            request_id,
+        )
     }
 
     pub(super) fn set_periodic_history(
@@ -661,6 +854,32 @@ impl Authority {
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
         live.engine
             .observe_outcome(governed, principal, request_id, outcome)
+    }
+
+    /// Records one outcome with the enrichment facts a `net:connect` or `http:request` decision
+    /// read.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn record_enriched(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        enrichment: &EnrichmentFacts,
+        response: &EnrichmentFacts,
+    ) -> Result<(), PolicyError> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
+        live.engine.observe_enriched_outcome(
+            governed,
+            principal,
+            request_id,
+            outcome,
+            &enrichment.clone().declared(&self.enrichment),
+            &response.clone().declared(&self.enrichment),
+        )
     }
 
     /// Records the `::response` of one completed action whose `input` is a JSON record.
@@ -836,6 +1055,10 @@ impl Authority {
             }),
             warnings: Vec::new(),
             log_only: false,
+            read_enrichment: BTreeSet::new(),
+            reads_enrichment_history: false,
+            response_enrichment: BTreeSet::new(),
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -865,6 +1088,10 @@ impl Authority {
             }),
             warnings: Vec::new(),
             log_only: false,
+            read_enrichment: BTreeSet::new(),
+            reads_enrichment_history: false,
+            response_enrichment: BTreeSet::new(),
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -951,14 +1178,13 @@ impl ProposalState {
             .collect();
         validate_canonical_policy_set(
             &self.ready_policy_set(),
-            &self.grammar_schemas,
+            &self.base,
             &schemas,
             &self.operator,
             &self.ready_positions(),
         )?;
         // Requests need only this source's gate; other fragments participate in policy validation above.
-        composed_action_schema(&self.grammar_schemas, &[fragment.to_string()])
-            .map(RequestSchema::from)
+        composed_action_schema(&self.base, &[fragment.to_string()]).map(RequestSchema::from)
     }
 
     fn complete_policy_set(&self) -> Vec<String> {
@@ -1004,7 +1230,7 @@ impl ProposalState {
     fn validate_ready(&self, schemas: &[String]) -> Result<(), PolicyError> {
         validate_canonical_policy_set(
             &self.ready_policy_set(),
-            &self.grammar_schemas,
+            &self.base,
             schemas,
             &self.operator,
             &self.ready_positions(),
@@ -1028,7 +1254,7 @@ impl ProposalState {
                 let candidate = self.candidate_policy_set(ordinal);
                 match check_canonical_policy_set(
                     &candidate,
-                    &self.grammar_schemas,
+                    &self.base,
                     schemas,
                     &self.operator,
                     &self.candidate_positions(ordinal),
@@ -1082,7 +1308,7 @@ impl ProposalState {
         if named.is_empty() {
             return false;
         }
-        let Ok(schema) = composed_action_schema(&self.grammar_schemas, &[]) else {
+        let Ok(schema) = composed_action_schema(&self.base, &[]) else {
             return true;
         };
         named
@@ -1165,7 +1391,7 @@ impl ProposalState {
         let positions: Vec<usize> = self.ready.union(&self.retained).copied().collect();
         check_canonical_policy_set(
             &self.installed_policy_set(),
-            &self.grammar_schemas,
+            &self.base,
             schemas,
             &self.operator,
             &positions,
@@ -1504,13 +1730,13 @@ fn decoded_tool_action(namespace: &str, literal: &str) -> Option<(String, String
 pub(super) fn check_staged(
     operator: &Operator,
     sources: &[Policy],
-    grammar_schemas: Vec<String>,
+    base: SchemaBase,
 ) -> Result<(Vec<PolicyWarning>, Vec<RuleRef>), Vec<Finding>> {
     let candidates = candidates(&authored(sources)).map_err(|refused| refused.findings)?;
     let mut proposal = ProposalState {
         operator: operator.clone(),
         candidates,
-        grammar_schemas,
+        base,
         schemas: BTreeMap::new(),
         ready: BTreeSet::new(),
         pending: BTreeMap::new(),
@@ -1521,11 +1747,13 @@ pub(super) fn check_staged(
     let unlocated = |findings: Vec<Finding>| -> Vec<Finding> {
         findings.into_iter().map(Finding::without_span).collect()
     };
-    refuse_input_reads_before_discovery(&proposal.complete_policy_set())
+    refuse_input_reads_before_discovery(&proposal.complete_policy_set(), &proposal.base)
+        .map_err(|refused| unlocated(refused.findings))?;
+    read_entries(&proposal.complete_policy_set(), &proposal.base)
         .map_err(|refused| unlocated(refused.findings))?;
     match check_canonical_policy_set(
         &proposal.complete_policy_set(),
-        &proposal.grammar_schemas,
+        &proposal.base,
         &[],
         operator,
         &[],
@@ -1548,7 +1776,7 @@ pub(super) fn check_staged(
     }
     let (_, warnings) = check_canonical_policy_set(
         &proposal.ready_policy_set(),
-        &proposal.grammar_schemas,
+        &proposal.base,
         &[],
         operator,
         &proposal.ready_positions(),
@@ -1574,6 +1802,28 @@ fn is_inert(error: &PolicyError) -> bool {
             | PolicyError::InertTemporalPermit(_)
             | PolicyError::UnsupportedClause(_)
     )
+}
+
+/// What `enricher` says about the subject of the `net:connect` or `http:request` `request`.
+#[cfg(feature = "egress-adapter")]
+fn asked(enricher: &dyn RequestEnricher, request: &Request<'_>) -> EnrichmentFacts {
+    match *request {
+        Request::Connect { host, .. } => enricher.enrich(host),
+        Request::Http {
+            host,
+            method,
+            path,
+            body,
+            websocket: false,
+            ..
+        } => enricher.enrich_body(&BodyRequest {
+            host,
+            method,
+            path,
+            content: body,
+        }),
+        _ => EnrichmentFacts::NONE,
+    }
 }
 
 #[cfg(test)]
@@ -1664,6 +1914,8 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    body: crate::BodyContent::Unread,
+                    enrichment: &crate::EnrichmentFacts::NONE,
                 }),
             )
             .1

@@ -1129,8 +1129,20 @@ fn starter_entry(menu: &Menu, request: &Request<'_>, entry: &str) -> Result<Opti
     if let Some(starter) = menu.named(request.lookup, entry) {
         return Ok(Some(starter.to_string()));
     }
-    full(request, entry)?;
+    // An entry that names neither a starter, a pack, nor a plugin stops here.
+    let _ = plugin_or_full(request, entry)?;
     Ok(None)
+}
+
+/// The full name of the `--with` entry `entry`: a pack's, else a plugin's.
+fn plugin_or_full(request: &Request<'_>, entry: &str) -> Result<Result<String, String>, Error> {
+    match full(request, entry) {
+        Ok(pack) => Ok(Ok(pack)),
+        Err(not_a_pack) => match crate::create::plugin_named(request.lookup, entry) {
+            Some(plugin) => Ok(Err(plugin)),
+            None => Err(not_a_pack),
+        },
+    }
 }
 
 fn full(request: &Request<'_>, entry: &str) -> Result<String, Error> {
@@ -1172,11 +1184,21 @@ pub(crate) fn answer(
         }
     }
     let mut extras: Vec<String> = Vec::new();
+    let mut plugins: Vec<String> = Vec::new();
     for entry in request.with {
         if saved.is_none() && resolve(request.lookup, entry).as_ref() == Some(&starter.name) {
             continue;
         }
-        let pack = full(request, entry)?;
+        let pack = match plugin_or_full(request, entry)? {
+            Ok(pack) => pack,
+            // A plugin answers no question; the draft lists it in `plugins`.
+            Err(plugin) => {
+                if !plugins.contains(&plugin) {
+                    plugins.push(plugin);
+                }
+                continue;
+            }
+        };
         if !extras.contains(&pack) {
             extras.push(pack);
         }
@@ -1627,6 +1649,7 @@ pub(crate) fn answer(
         }
     }
     lines.sort_by_key(|(index, _)| *index);
+    packs.extend(plugins);
     Ok(Answered {
         packs,
         options,
@@ -1832,11 +1855,14 @@ pub(crate) fn answer_warnings(
     request: &Request<'_>,
     mut terminal: Option<&mut Terminal<'_>>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let packs = packs
-        .iter()
-        .map(|entry| full(request, entry))
-        .collect::<Result<Vec<_>, _>>()?;
-    let declarations = merged(&packs, request, None)?.declarations;
+    // A plugin's inputs ask nothing, so only the packs are merged, each by its full name.
+    let mut only_packs = Vec::new();
+    for entry in packs {
+        if let Ok(pack) = plugin_or_full(request, entry)? {
+            only_packs.push(pack);
+        }
+    }
+    let declarations = merged(&only_packs, request, None)?.declarations;
     let mut options = Vec::new();
     for (name, declaration) in &declarations {
         if declaration.warnings().is_empty()

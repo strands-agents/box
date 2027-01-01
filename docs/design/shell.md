@@ -20,8 +20,9 @@ An alias is a small client program in the agent's sandbox, named `zsh`, `bash`, 
 forwards a command to the box's trusted process over a local socket. The broker is the part of that
 process that accepts the alias's connection and hands the command to the Shell. The reachable paths
 check is deny-only and runs after policy. It refuses host filesystem access outside the
-[hosted filesystem roots](../user/config.md#hosted-filesystem-roots), inside the box directory, and
-to the `box.toml` and policy this run loaded, whatever a `permit` says. See the
+[hosted filesystem roots](../user/config.md#hosted-filesystem-roots), inside the box directory or
+the folder that `[enrichment] root` names, and to the `box.toml` and policy this run loaded,
+whatever a `permit` says. See the
 [operation sequence](architecture.md#one-command-from-the-agent-to-the-file) for how the resolver,
 policy, and protected-path checks work together.
 

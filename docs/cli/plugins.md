@@ -1,6 +1,6 @@
 # Box plugins
 
-A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows.
+A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows. A plugin of kind `"enrichment"` instead labels each host the agent connects to, or each request or response body, for your policy to read ([Label hosts and bodies with a plugin](#label-each-host-with-a-plugin)).
 
 This page explains what a plugin is, how to use one, and how to write one. Every key a plugin can hold, and every rule a plugin follows, is in the [plugin reference](plugins-reference.md).
 
@@ -34,6 +34,36 @@ To read a pack's key from your vault, set it on the pack's route in your profile
 ref = "op://Private/Anthropic/credential"
 env = "ANTHROPIC_API_KEY"
 ```
+
+<a id="label-each-host-with-a-plugin"></a>
+## Label hosts and bodies with a plugin
+
+A plugin of kind `"enrichment"` names a helper program that labels what its `subject` names: each host the agent connects to, such as a program that checks a blocklist, each request body the agent sends, or each response body it receives. List it with `--with` when you create the profile:
+
+```sh
+box profile create claude --with claude,bedrock,blocklist
+```
+
+Install the helper in `~/.strands/box/helpers/<entry>/`, named for the entry its rules read, such as `~/.strands/box/helpers/threat/`, and keep everything it runs on there too: its environment, model, data, and settings. Then point the plugin's program input at it in your profile:
+
+```toml
+[options]
+blocklist.path = "/Users/you/.strands/box/helpers/threat/blocklist-helper"
+```
+
+`box` stops the run when the helper's program is anywhere else, and while your profile lists the plugin, no box reaches `helpers/`. The plugin's own `plugin.toml` stays where plugins live. Box can't protect what the helper relies on outside `helpers/` and the plugin's `[protect] paths`, so keep that out of every grant of the agent, its tools, and its MCP servers. That part is your configuration. [Enrichment helpers](files.md#enrichment-helpers) has the rest.
+
+Box asks the helper about each host before your policy decides the connection, and your rules read the answer. This pair refuses a host the helper labels `malware`, and a host it gave no answer about:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.malware };
+
+forbid (principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
+```
+
+Keep the second rule: [the first alone lets through a host the helper did not answer about](../user/policy.md#rules-on-an-enrichment-answer). A body plugin's answer reaches `http:request` the same way, and a response plugin's answer reaches only a `when temporal` rule; [Ask an enrichment helper about each request body](../user/egress.md#ask-an-enrichment-helper-about-each-request-body) and [about each response body](../user/egress.md#ask-an-enrichment-helper-about-each-response-body) show their rules. Box asks only when a rule reads the entry. [An enrichment plugin](plugins-reference.md#an-enrichment-plugin) lists its keys.
 
 ## What is in a plugin
 

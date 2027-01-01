@@ -111,6 +111,12 @@ name = "box-egress-probe"
 path = "tests/support/egress_probe.rs"
 required-features = ["test-support"]
 
+# A stand-in `[enrichment.<name>]` helper that answers from a blocklist file.
+[[bin]]
+name = "box-enrichment-blocklist"
+path = "tests/support/enrichment_blocklist.rs"
+required-features = ["test-support"]
+
 [[bin]]
 name = "box-exit-probe"
 path = "tests/support/exit_probe.rs"
@@ -204,6 +210,12 @@ required-features = ["test-support"]
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 # The `next` that reads systemd's job signals from zbus's stream; zbus already depends on it.
 futures-lite = { version = "2", default-features = false, features = ["std"] }
+
+# Runs `box-enrichment-blocklist` as the helper and `box-egress-probe` as the workload.
+[[test]]
+name = "egress_enrichment"
+path = "tests/egress_enrichment.rs"
+required-features = ["test-support"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -254,6 +254,12 @@ impl Request {
         request
     }
 
+    /// Set the config body that [`Self::with_config`] takes, once the operator home is known.
+    pub fn config_body(mut self, config_body: &str) -> Self {
+        self.config_body = Some(self.resolve_host_tokens(config_body));
+        self
+    }
+
     /// Substitute the fixture tokens in a **config** body with host paths, which is what a
     /// `filesystem` entry or a telemetry destination names.
     fn resolve_host_tokens(&self, text: &str) -> String {

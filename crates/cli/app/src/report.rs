@@ -190,6 +190,42 @@ fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>
         .collect()
 }
 
+/// One note for each enrichment entry: which plugin's helper Box asks, about what, where rules
+/// read its answer, and that it runs outside every sandbox.
+fn enrichment_notes(entries: &[(String, String, Vec<String>)]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|(entry, plugin, subjects)| {
+            let asks = |subject: &str| subjects.iter().any(|named| named == subject);
+            let read = format!("`context.input.enrichment.{entry}`");
+            let host = format!(
+                "Before policy decides each connection, Box asks the helper of {plugin} about the \
+                 host, and rules read its answer as {read}."
+            );
+            let body = format!(
+                "Before policy decides each HTTP request, Box asks the helper of {plugin} about \
+                 the request body, and rules read its answer as {read}."
+            );
+            let response = format!(
+                "Before the agent receives each HTTP response, Box asks the helper of {plugin} \
+                 about the response body, and temporal rules read its answer as \
+                 `output.enrichment.{entry}` of `http:request::response`."
+            );
+            [
+                (asks("host"), host),
+                (asks("body"), body),
+                (asks("response"), response),
+            ]
+            .into_iter()
+            .filter(|(asked, _)| *asked)
+            .map(|(_, sentence)| sentence)
+            .chain(["The helper runs outside every sandbox.".to_string()])
+            .collect::<Vec<_>>()
+            .join(" ")
+        })
+        .collect()
+}
+
 /// What discovery found on the host, as the report lists it.
 struct Found<'a> {
     home: &'a Path,
@@ -363,6 +399,7 @@ impl CreatedProfile {
             ));
         }
         notes.extend(credential_steps(&self.routes, &self.sources));
+        notes.extend(enrichment_notes(&self.enrichment));
         if !notes.is_empty() {
             let _ = writeln!(out, "\n{}", paint.section("Before running"));
             for note in notes {
@@ -456,6 +493,14 @@ impl CreatedProfile {
                 policy.name,
                 shown(&self.home, &copy)
             );
+        }
+        let enrichment = enrichment_notes(&self.enrichment);
+        if !enrichment.is_empty() {
+            let _ = writeln!(out, "{}", paint.section("Enrichment"));
+            for note in enrichment {
+                let _ = writeln!(out, "  • {}", paint.wrap(&note, 4));
+            }
+            out.push('\n');
         }
         let _ = writeln!(out, "{}", paint.section("Files"));
         let _ = writeln!(
@@ -694,5 +739,36 @@ impl CreatedProfile {
     /// The agent's name as a person reads it.
     pub(crate) fn label(&self) -> String {
         self.agent_label.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enrichment_notes;
+
+    /// The note of an entry says what Box asks its helper about, by each subject the entry names,
+    /// and where rules read the answer.
+    #[test]
+    fn an_enrichment_note_names_what_box_asks_the_helper_about() {
+        let note = |subjects: &[&str]| {
+            let subjects = subjects.iter().map(|subject| subject.to_string()).collect();
+            enrichment_notes(&[("dns".to_string(), "blocklist".to_string(), subjects)]).join("\n")
+        };
+        let host = "Before policy decides each connection, Box asks the helper of blocklist about \
+                    the host, and rules read its answer as `context.input.enrichment.dns`.";
+        let body = "Before policy decides each HTTP request, Box asks the helper of blocklist \
+                    about the request body, and rules read its answer as \
+                    `context.input.enrichment.dns`.";
+        let response = "Before the agent receives each HTTP response, Box asks the helper of \
+                        blocklist about the response body, and temporal rules read its answer as \
+                        `output.enrichment.dns` of `http:request::response`.";
+        let outside = "The helper runs outside every sandbox.";
+        assert_eq!(note(&["host"]), format!("{host} {outside}"));
+        assert_eq!(note(&["body"]), format!("{body} {outside}"));
+        assert_eq!(note(&["response"]), format!("{response} {outside}"));
+        assert_eq!(
+            note(&["body", "response"]),
+            format!("{body} {response} {outside}")
+        );
     }
 }

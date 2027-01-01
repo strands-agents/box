@@ -271,6 +271,7 @@ fn streamed_http_and_mcp_history_waits_for_upstream_termination() {
                 method: "GET",
                 path,
                 body_bytes: 0,
+                body: egress_gateway::BodyContent::Held(b""),
                 intercepted: true,
                 mcp_source: None,
                 websocket: false,

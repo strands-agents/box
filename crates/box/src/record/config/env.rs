@@ -85,7 +85,7 @@ pub(crate) fn reserved_workload_environment(name: &str) -> bool {
 }
 
 /// Whether `name` makes a runtime load code before the workload's first line.
-fn loader_hook(name: &str) -> bool {
+pub(super) fn loader_hook(name: &str) -> bool {
     LOADER_HOOK_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))

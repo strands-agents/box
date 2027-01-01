@@ -15,8 +15,12 @@ use super::{BackendDial, SharedState, http1};
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
+use crate::capability::{ask_for_whole_response, is_partial_response};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
-use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
+use crate::effect::{
+    BodyContent, ClaimedEffectPermit, EffectAttempt, EffectOutcome, McpFrame, McpListReply,
+    McpSource,
+};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, ambiguous_split, canonicalize_mcp_frame, compared_path,
@@ -114,6 +118,32 @@ fn backend_host_header(dial: &BackendDial) -> String {
     }
 }
 
+/// Whether `headers` name a `Content-Encoding` other than `identity`, so the body's bytes are not
+/// its content.
+fn declares_content_coding(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|coding| {
+            let coding = coding.trim();
+            !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+        })
+}
+
+/// Whether `headers` name an event stream, which the gateway never holds for a label.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .any(|(_, value)| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
 #[allow(clippy::too_many_arguments)]
@@ -167,6 +197,8 @@ async fn run_l7_legs(
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
     let workload_path = compared_path(&req.target.path);
+    // Whether the workload's body declares a content coding.
+    let encoded = declares_content_coding(&req.headers);
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -277,6 +309,22 @@ async fn run_l7_legs(
         _ => None,
     };
     let forwarded_bytes = canonical_body.as_ref().map_or(req.body.len(), Vec::len);
+    // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
+    // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
+    // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
+    // compressed one.
+    if mcp_target.is_some() {
+        req.headers.set("Accept-Encoding", "identity");
+    }
+    // These edits come before the credential pass, so a SigV4 signature covers the range fields
+    // that no longer leave.
+    // A response that policy may label is read whole by the helper, so ask for all of it,
+    // uncompressed; otherwise the workload could leave its reply unlabelled by asking for a
+    // compressed one, or have it labelled in fragments by asking for byte ranges.
+    if !websocket && state.effect_interceptor.labels_responses(&connect.host) {
+        req.headers.set("Accept-Encoding", "identity");
+        ask_for_whole_response(&method, &mut req.headers);
+    }
     let mut response_checks = match state.controls.prepare_http_request(
         &mut req,
         body_bytes(forwarded_bytes),
@@ -327,13 +375,6 @@ async fn run_l7_legs(
     // (docs/design/decisions.md#a-re-routed-request-presents-the-backend-as-its-origin).
     if let Some(dial) = backend {
         req.headers.set("Host", backend_host_header(dial));
-    }
-    // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
-    // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
-    // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
-    // compressed one.
-    if mcp_target.is_some() {
-        req.headers.set("Accept-Encoding", "identity");
     }
 
     let list_request = if mcp_target
@@ -419,6 +460,13 @@ async fn run_l7_legs(
         method: &method,
         path: &workload_path,
         body_bytes: body_bytes(forwarded_body.len()),
+        // The bytes that leave, so a helper judges what is forwarded: the canonical frame of a
+        // rewritten MCP message. No credential edit changes a body.
+        body: match (&streamed, encoded) {
+            (Some(_), _) => BodyContent::Unread,
+            (None, true) => BodyContent::Encoded,
+            (None, false) => BodyContent::Held(&forwarded_body),
+        },
         intercepted,
         websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {
@@ -495,8 +543,25 @@ async fn run_l7_legs(
     let relay = response.relay;
     let mut head = response.head;
     let mut body = response.body;
-    body.track_request(request_permit, outcome)
-        .map_err(|error| ProxyError::Io(error.to_string()))?;
+    // A permit that labels the response records its outcome only once the response is labelled,
+    // which is before the workload receives any of it.
+    let upstream = body.clone();
+    let mut labelling = match request_permit.response_limit().filter(|_| relay.is_none()) {
+        Some(limit) => Some((limit, request_permit, outcome)),
+        None => {
+            body.track_request(request_permit, outcome)
+                .map_err(|error| ProxyError::Io(error.to_string()))?;
+            None
+        }
+    };
+    let settle = |mut upstream: crate::client::http::UpstreamBody,
+                  (_, mut permit, outcome): (usize, ClaimedEffectPermit, EffectOutcome),
+                  content: BodyContent<'_>| {
+        permit.label_response(content);
+        upstream
+            .track_request(permit, outcome)
+            .map_err(|error| ProxyError::Io(error.to_string()))
+    };
     // Only the gateway claims a refusal, so a relayed response never carries the marker. An origin
     // that set it would otherwise make a permitted answer read as a denial, with its own first body
     // line as the reason.
@@ -505,9 +570,19 @@ async fn run_l7_legs(
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         // The request has been sent; the workload gets the rule that refused the response.
-        Err(refusal) => return Ok(WorkloadResponse::refusal(403, refusal.body())),
+        Err(refusal) => {
+            if let Some(labelling) = labelling {
+                settle(upstream, labelling, BodyContent::Unread)?;
+            }
+            return Ok(WorkloadResponse::refusal(403, refusal.body()));
+        }
     };
     if controls.requires_empty_body {
+        // The body declares a content coding the scrubber cannot read, so it is labelled as such
+        // before either refusal below; otherwise the permit drops with no outcome.
+        if let Some(labelling) = labelling.take() {
+            settle(upstream.clone(), labelling, BodyContent::Encoded)?;
+        }
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| {
                 let kind = crate::transport::socket::error_kind(&error);
@@ -524,6 +599,42 @@ async fn run_l7_legs(
     }
     let mut progress = Some(body.progress());
     let mut body = ResponseBody::streaming(body, controls.redactors);
+    // The helper reads what the workload would receive, after redaction. Box holds up to the limit
+    // whatever the framing; past it, the held part and the rest stream on, unlabelled. An event
+    // stream is never held, since it can stay open long after each event the workload awaits.
+    if let Some(labelling) = labelling {
+        let limit = labelling.0;
+        let early = if is_partial_response(head.status, &head.headers) {
+            Some(BodyContent::Partial)
+        } else if declares_content_coding(&head.headers) {
+            Some(BodyContent::Encoded)
+        } else if is_event_stream(&head.headers) {
+            Some(BodyContent::Streamed)
+        } else if hyper::body::Body::size_hint(&upstream).lower() > limit as u64 {
+            Some(BodyContent::Unread)
+        } else {
+            None
+        };
+        match early {
+            Some(content) => settle(upstream, labelling, content)?,
+            None => match body.held(limit).await {
+                Ok((replayed, Some(captured))) => {
+                    settle(upstream, labelling, BodyContent::Held(&captured))?;
+                    body = replayed;
+                }
+                Ok((replayed, None)) => {
+                    settle(upstream, labelling, BodyContent::Unread)?;
+                    body = replayed;
+                }
+                Err(error) => {
+                    settle(upstream, labelling, BodyContent::Unread)?;
+                    let kind = crate::transport::socket::error_kind(&error);
+                    return Err(ProxyError::Io(format!("upstream body: {error}"))
+                        .classified(crate::FailureCategory::of_kind(kind).mid_body()));
+                }
+            },
+        }
+    }
     if let Some(observer) = reply_observer {
         body = body.observed(
             observer,
