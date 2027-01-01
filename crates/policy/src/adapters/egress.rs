@@ -108,7 +108,7 @@ impl EgressPolicyInterceptor {
         &self,
         mcp: &Option<McpFrame<'_>>,
         source: Option<McpSource<'_>>,
-    ) -> Result<McpGrant, String> {
+    ) -> Result<McpGrant, GateRefusal> {
         let Some(frame) = mcp else {
             return Ok((None, None));
         };
@@ -134,7 +134,8 @@ impl EgressPolicyInterceptor {
                     "mcp:call gate (server {:?} method {:?}): {reason}",
                     diagnostic_context(frame.server()),
                     diagnostic_context(frame.method())
-                ));
+                )
+                .into());
             }
         };
         // Gate two: the namespaced per-tool action, a refinement of the `mcp:call` allow. A tracked
@@ -153,10 +154,10 @@ impl EgressPolicyInterceptor {
             // failure is fail-closed.
             let arguments: serde_json::Value =
                 serde_json::from_str(arguments).map_err(|error| {
-                    format!(
+                    GateRefusal::from(format!(
                         "per-tool gate ({}): invalid arguments JSON: {error}",
                         diagnostic_context(&action)
-                    )
+                    ))
                 })?;
             let (decision, tool_response) = match source {
                 Some(source) => match self.catalogs.refine_remote_tool_call(
@@ -185,14 +186,18 @@ impl EgressPolicyInterceptor {
                             "mcp-catalog (server {:?} tool {:?}): {refusal}{hint}",
                             diagnostic_context(server),
                             diagnostic_context(tool),
-                        ));
+                        )
+                        .into());
                     }
                 },
                 None => {
                     if self.catalogs.state(server).is_some() {
-                        return Err("mcp-catalog: the remote catalog source is missing".to_string());
+                        return Err("mcp-catalog: the remote catalog source is missing"
+                            .to_string()
+                            .into());
                     }
-                    self.require_accepted_tool(server, tool)?;
+                    self.require_accepted_tool(server, tool)
+                        .map_err(GateRefusal::from)?;
                     self.policy.refine_tool_call(
                         &self.governed,
                         &self.principal,
@@ -202,11 +207,14 @@ impl EgressPolicyInterceptor {
                     )
                 }
             };
-            if let Decision::Deny { .. } = decision {
-                return Err(format!(
-                    "per-tool gate ({}): {decision}",
-                    diagnostic_context(&action)
-                ));
+            if let Decision::Deny { .. } = &decision {
+                return Err(GateRefusal {
+                    message: format!(
+                        "per-tool gate ({}): {decision}",
+                        diagnostic_context(&action)
+                    ),
+                    data: decision.argument_validation().map(policy_validation_json),
+                });
             }
             return Ok((Some(request_id), tool_response));
         }
@@ -244,7 +252,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     reason: DenyReason::PolicyPending,
                     ..
                 }) if self.mcp_hosts.contains(*host) => Ok((None, (None, None))),
-                Err(decision) => Err(decision.to_string()),
+                Err(decision) => Err(GateRefusal::from(decision.to_string())),
             },
             EgressEffectAttempt::Connect {
                 host,
@@ -261,7 +269,8 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     port: *port,
                 },
             )
-            .map(|request_id| (Some(request_id), (None, None))),
+            .map(|request_id| (Some(request_id), (None, None)))
+            .map_err(GateRefusal::from),
             EgressEffectAttempt::HttpRequest {
                 host,
                 port,
@@ -290,7 +299,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 )
                 .map_err(|reason| {
                     let action = crate::schema::http_action_id(*websocket);
-                    format!("{action} gate: {reason}")
+                    GateRefusal::from(format!("{action} gate: {reason}"))
                 })
                 .and_then(|request_id| {
                     self.mcp_gates(mcp, *mcp_source)
@@ -299,7 +308,9 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
             }
             // Response release records nothing: the HTTP permit already records the reply.
             EgressEffectAttempt::ResponseRelease { .. } => Ok((None, (None, None))),
-            _ => Err("policy does not support this egress effect".to_string()),
+            _ => Err(GateRefusal::from(
+                "policy does not support this egress effect".to_string(),
+            )),
         };
 
         decision
@@ -315,7 +326,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     tool_leg: None,
                 }) as Box<dyn EgressEffectPermit>
             })
-            .map_err(permission_denied)
+            .map_err(|refusal| egress_gateway::mcp_permission_denied(refusal.message, refusal.data))
     }
 
     fn stage_mcp_catalog(&self, server: &str, reply: McpListReply<'_>) -> io::Result<()> {
@@ -1049,8 +1060,23 @@ fn diagnostic_context(value: &str) -> String {
     text
 }
 
-fn permission_denied(reason: String) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+/// One egress refusal, with optional MCP argument-schema data.
+struct GateRefusal {
+    message: String,
+    data: Option<serde_json::Value>,
+}
+
+impl From<String> for GateRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            data: None,
+        }
+    }
+}
+
+fn policy_validation_json(detail: &crate::ArgumentValidation) -> serde_json::Value {
+    detail.to_json()
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! |---|---|
 //! | [`McpTarget`] | the decided method and the item it names, or `None` for a frame that asks nothing |
 //! | [`mcp_denial_response`] | the JSON-RPC error a refused request receives |
+//! | [`mcp_permission_denied`] | a denial `io::Error` that can carry structured MCP error data |
 //! | [`canonicalize_mcp_frame`] | the `resources/read` frame the server receives, with its canonical URI |
 //! | [`canonicalize_resource_uri`] | the canonical URI itself, which a policy literal must spell to match |
 //! | [`refuse_duplicate_mcp_keys`] | the refusal of a frame that repeats a key inside one object |
@@ -187,6 +188,15 @@ impl McpTarget {
 
 /// The JSON-RPC error for a refused request, or `None` when the frame has no id to answer.
 pub fn mcp_denial_response(frame: &[u8], message: &str) -> Option<String> {
+    mcp_denial_response_with_data(frame, message, None)
+}
+
+/// The JSON-RPC error for a refused request, with optional structured `error.data`.
+pub fn mcp_denial_response_with_data(
+    frame: &[u8],
+    message: &str,
+    data: Option<&Value>,
+) -> Option<String> {
     let request: Value = serde_json::from_slice(frame).ok()?;
     let object = request.as_object()?;
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -195,14 +205,52 @@ pub fn mcp_denial_response(frame: &[u8], message: &str) -> Option<String> {
     let id = object
         .get("id")
         .filter(|id| id.is_string() || id.is_number())?;
+    let mut error = serde_json::json!({"code": -32001, "message": message});
+    if let Some(data) = data {
+        error["data"] = data.clone();
+    }
     Some(
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": {"code": -32001, "message": message}
+            "error": error
         })
         .to_string(),
     )
+}
+
+/// A permission denial that can carry structured MCP error data.
+#[derive(Debug)]
+struct McpDenial {
+    message: String,
+    data: Option<Value>,
+}
+
+impl std::fmt::Display for McpDenial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpDenial {}
+
+/// A `PermissionDenied` error whose display is `message` and whose MCP data is `data`.
+pub fn mcp_permission_denied(message: impl Into<String>, data: Option<Value>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        McpDenial {
+            message: message.into(),
+            data,
+        },
+    )
+}
+
+/// Structured MCP error data attached by [`mcp_permission_denied`], when present.
+pub fn mcp_denial_data(error: &io::Error) -> Option<Value> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<McpDenial>())
+        .and_then(|denial| denial.data.clone())
 }
 
 /// Refuse a frame in which one object repeats a key, at any depth.

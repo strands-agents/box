@@ -2689,7 +2689,16 @@ namespace Box {
         let decided = |arguments: serde_json::Value| {
             let conformed = schema
                 .tool_inputs
-                .conform(&action, &arguments)?
+                .conform(&action, &arguments)
+                .map_err(|error| match error {
+                    crate::mcp_input::ConformFailure::Fault(error) => error,
+                    crate::mcp_input::ConformFailure::Invalid(detail) => {
+                        crate::PolicyError::Schema(format!(
+                            "invalid MCP tool arguments: {}",
+                            detail.category()
+                        ))
+                    }
+                })?
                 .expect("the tool declares its input");
             let request = crate::Request::McpCall {
                 server: "wiki",
@@ -2791,11 +2800,14 @@ namespace Box {
             serde_json::json!({"repoName": "a/b", "filter": {"labels": [{"title": "bug"}]}}),
         ] {
             let refusal = decided(arguments.clone()).expect_err("a non-member is refused");
+            let text = refusal.to_string();
             assert!(
-                refusal
-                    .to_string()
-                    .contains("no member of the declared union"),
+                text.contains("invalid MCP tool arguments"),
                 "{arguments}: {refusal}"
+            );
+            assert!(
+                !text.contains("not a date") && !text.contains("10.0.0.1"),
+                "a refusal must not echo argument values: {arguments}: {refusal}"
             );
         }
     }

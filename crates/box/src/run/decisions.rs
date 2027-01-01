@@ -99,7 +99,7 @@ pub struct PolicyDecision {
     /// The rule that decided: an authored policy's identifier, `<default-deny>`, or an enforcement gate.
     pub rule: String,
     /// The class of result: `permitted`, `forbidden`, `no_match`, `policy_pending`,
-    /// `internal_fault`, or `enforcement`.
+    /// `invalid_arguments`, `internal_fault`, or `enforcement`.
     pub cause: String,
     /// The reason for a refusal.
     pub reason: Option<String>,

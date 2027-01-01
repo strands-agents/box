@@ -7,7 +7,29 @@ use cedar_policy::EntityUid;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 
+use crate::decision::ArgumentValidation;
 use crate::error::PolicyError;
+
+/// Why conforming one tool's arguments failed.
+#[derive(Debug)]
+pub(crate) enum ConformFailure {
+    /// The composed schema could not be read.
+    Fault(PolicyError),
+    /// The call's arguments failed the generated schema.
+    Invalid(ArgumentValidation),
+}
+
+impl From<PolicyError> for ConformFailure {
+    fn from(error: PolicyError) -> Self {
+        Self::Fault(error)
+    }
+}
+
+impl From<ArgumentValidation> for ConformFailure {
+    fn from(detail: ArgumentValidation) -> Self {
+        Self::Invalid(detail)
+    }
+}
 
 const UNION_MEMBER_PREFIX: &str = "typeChoice";
 
@@ -40,7 +62,7 @@ impl ToolInputs {
         &self,
         action: &EntityUid,
         arguments: &Value,
-    ) -> Result<Option<Value>, PolicyError> {
+    ) -> Result<Option<Value>, ConformFailure> {
         let Some(resolved) = self.resolved()? else {
             return Ok(None);
         };
@@ -126,11 +148,17 @@ impl ResolvedInputs {
         Ok(resolved)
     }
 
-    fn conform(&self, action: &EntityUid, arguments: &Value) -> Result<Option<Value>, PolicyError> {
+    fn conform(
+        &self,
+        action: &EntityUid,
+        arguments: &Value,
+    ) -> Result<Option<Value>, ConformFailure> {
         let Some(input) = self.inputs.get(action) else {
             return Ok(None);
         };
-        self.conform_value(arguments, input).map(Some)
+        self.conform_value(arguments, input, "")
+            .map(Some)
+            .map_err(ConformFailure::Invalid)
     }
 
     fn resolve<'a>(&'a self, ty: &'a Value) -> &'a Value {
@@ -148,52 +176,126 @@ impl ResolvedInputs {
         ty
     }
 
-    fn conform_value(&self, value: &Value, ty: &Value) -> Result<Value, PolicyError> {
+    fn conform_value(
+        &self,
+        value: &Value,
+        ty: &Value,
+        path: &str,
+    ) -> Result<Value, ArgumentValidation> {
         let ty = self.resolve(ty);
         if let Some(members) = union_members(ty) {
             return self.union_value(value, members).ok_or_else(|| {
-                PolicyError::Schema(format!(
-                    "invalid MCP tool arguments: {} matches no member of the declared union",
-                    shown(value)
-                ))
+                ArgumentValidation::new(
+                    path,
+                    "union_mismatch",
+                    Some("union"),
+                    Some(json_type(value)),
+                )
             });
         }
-        match (ty.get("type").and_then(Value::as_str), value) {
-            (Some("Record"), Value::Object(fields)) => {
-                let attributes = ty.get("attributes").and_then(Value::as_object);
-                fields
-                    .iter()
-                    .filter(|(name, _)| {
-                        !is_open_record(ty)
-                            || attributes.is_some_and(|attributes| attributes.contains_key(*name))
-                    })
-                    .map(|(name, field)| {
-                        let field = match attributes.and_then(|attributes| attributes.get(name)) {
-                            Some(attribute) => self.conform_value(field, attribute)?,
-                            None => field.clone(),
-                        };
-                        Ok((name.clone(), field))
-                    })
-                    .collect::<Result<Map<_, _>, _>>()
-                    .map(Value::Object)
-            }
-            (Some("Set"), Value::Array(items)) => match ty.get("element") {
-                Some(element) => items
-                    .iter()
-                    .map(|item| self.conform_value(item, element))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(Value::Array),
-                None => Ok(value.clone()),
-            },
-            (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
-                extension_value(name, text).ok_or_else(|| {
-                    PolicyError::Schema(format!(
-                        "invalid MCP tool arguments: {} is not a {name}",
-                        shown(value)
-                    ))
-                })
-            }
+        if let Some(name) = extension_name(ty) {
+            return match value {
+                Value::String(text) => extension_value(name, text).ok_or_else(|| {
+                    ArgumentValidation::new(
+                        path,
+                        "invalid_format",
+                        Some(extension_json_type(name)),
+                        Some("string"),
+                    )
+                }),
+                other => Err(ArgumentValidation::new(
+                    path,
+                    "type_mismatch",
+                    Some(extension_json_type(name)),
+                    Some(json_type(other)),
+                )),
+            };
+        }
+        match ty.get("type").and_then(Value::as_str) {
+            Some("Record") => self.conform_record(value, ty, path),
+            Some("Set") => self.conform_set(value, ty, path),
+            Some("String") => typed(value, path, "string", Value::is_string),
+            Some("Long") => typed(value, path, "integer", is_integer),
+            Some("Bool" | "Boolean") => typed(value, path, "boolean", Value::is_boolean),
             _ => Ok(value.clone()),
+        }
+    }
+
+    fn conform_record(
+        &self,
+        value: &Value,
+        ty: &Value,
+        path: &str,
+    ) -> Result<Value, ArgumentValidation> {
+        let Value::Object(fields) = value else {
+            return Err(ArgumentValidation::new(
+                path,
+                "type_mismatch",
+                Some("object"),
+                Some(json_type(value)),
+            ));
+        };
+        let empty = Map::new();
+        let attributes = ty
+            .get("attributes")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        for (name, attribute) in attributes {
+            if required(attribute) && !fields.contains_key(name) {
+                return Err(ArgumentValidation::new(
+                    child_path(path, name),
+                    "missing_required",
+                    Some(expected_type(self.resolve(attribute))),
+                    None,
+                ));
+            }
+        }
+        if !is_open_record(ty) && fields.keys().any(|name| !attributes.contains_key(name)) {
+            return Err(ArgumentValidation::new(
+                path,
+                "unexpected_field",
+                Some("object"),
+                Some("object"),
+            ));
+        }
+        fields
+            .iter()
+            .filter(|(name, _)| !is_open_record(ty) || attributes.contains_key(*name))
+            .map(|(name, field)| {
+                let field = match attributes.get(name) {
+                    Some(attribute) => {
+                        self.conform_value(field, attribute, &child_path(path, name))?
+                    }
+                    None => field.clone(),
+                };
+                Ok((name.clone(), field))
+            })
+            .collect::<Result<Map<_, _>, _>>()
+            .map(Value::Object)
+    }
+
+    fn conform_set(
+        &self,
+        value: &Value,
+        ty: &Value,
+        path: &str,
+    ) -> Result<Value, ArgumentValidation> {
+        let Value::Array(items) = value else {
+            return Err(ArgumentValidation::new(
+                path,
+                "type_mismatch",
+                Some("array"),
+                Some(json_type(value)),
+            ));
+        };
+        match ty.get("element") {
+            Some(element) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| self.conform_value(item, element, &index_path(path, index)))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            None => Ok(value.clone()),
         }
     }
 
@@ -365,13 +467,81 @@ fn union_member_index(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn shown(value: &Value) -> String {
-    const LIMIT: usize = 80;
-    let text = value.to_string();
-    match text.char_indices().nth(LIMIT) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
+fn typed(
+    value: &Value,
+    path: &str,
+    expected: &'static str,
+    matches: impl Fn(&Value) -> bool,
+) -> Result<Value, ArgumentValidation> {
+    if matches(value) {
+        Ok(value.clone())
+    } else {
+        Err(ArgumentValidation::new(
+            path,
+            "type_mismatch",
+            Some(expected),
+            Some(json_type(value)),
+        ))
     }
+}
+
+fn is_integer(value: &Value) -> bool {
+    value.as_i64().is_some()
+}
+
+fn required(attribute: &Value) -> bool {
+    attribute.get("required").and_then(Value::as_bool) != Some(false)
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn expected_type(ty: &Value) -> &'static str {
+    if union_members(ty).is_some() {
+        return "union";
+    }
+    if let Some(name) = extension_name(ty) {
+        return extension_json_type(name);
+    }
+    match ty.get("type").and_then(Value::as_str) {
+        Some("String") => "string",
+        Some("Long") => "integer",
+        Some("Bool" | "Boolean") => "boolean",
+        Some("Set") => "array",
+        Some("Record") => "object",
+        _ => "value",
+    }
+}
+
+fn extension_json_type(name: &str) -> &'static str {
+    match name {
+        "datetime" => "datetime",
+        "duration" => "duration",
+        "ipaddr" => "ipaddr",
+        "decimal" => "decimal",
+        _ => "string",
+    }
+}
+
+fn child_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}.{name}")
+    }
+}
+
+fn index_path(parent: &str, index: usize) -> String {
+    format!("{parent}[{index}]")
 }
 
 /// The Cedar extension type that `ty` names, in either of the forms a resolved schema writes it.

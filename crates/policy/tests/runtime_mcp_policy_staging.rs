@@ -1947,7 +1947,7 @@ permit(principal, action == deepwiki::Action::"ask_wiki_question", resource);
             matches!(
                 decide(outside.clone()),
                 Decision::Deny {
-                    reason: DenyReason::InternalFault,
+                    reason: DenyReason::InvalidArguments,
                     ..
                 }
             ),
@@ -4265,7 +4265,7 @@ fn a_rule_comparing_a_datetime_or_duration_argument_decides_each_valid_spelling(
         matches!(
             decision,
             Decision::Deny {
-                reason: DenyReason::InternalFault,
+                reason: DenyReason::InvalidArguments,
                 ..
             }
         )

@@ -52,6 +52,10 @@ fn describe(decision: &Decision, message: &mut String) -> Option<()> {
         DenyReason::InternalFault => {
             append(message, " because the request could not be evaluated.")
         }
+        DenyReason::InvalidArguments => append(
+            message,
+            " because the arguments did not match the tool schema.",
+        ),
         DenyReason::PolicyPending => append(
             message,
             " [policy-pending]: The complete policy bundle is not installed.",

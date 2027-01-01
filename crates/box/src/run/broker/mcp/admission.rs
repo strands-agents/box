@@ -286,9 +286,13 @@ pub(super) enum McpRequestAdmission {
     },
 }
 
-/// Make the JSON-RPC response for a policy-denied request.
-pub(crate) fn policy_denial_response(frame: &str, message: &str) -> Option<String> {
-    egress_gateway::mcp_denial_response(frame.as_bytes(), message)
+/// Make the JSON-RPC response for a policy-denied request, with optional structured data.
+pub(crate) fn policy_denial_response_with_data(
+    frame: &str,
+    message: &str,
+    data: Option<&serde_json::Value>,
+) -> Option<String> {
+    egress_gateway::mcp_denial_response_with_data(frame.as_bytes(), message, data)
         .map(|response| format!("{response}\n"))
 }
 
@@ -1068,7 +1072,8 @@ mod tests {
         assert!(message.contains("xxx...' [policy: "), "{message}");
         assert!(message.ends_with(" (tools/call)"), "{message}");
         let response: Value = serde_json::from_str(
-            &policy_denial_response(&frame, &refusal.to_string()).expect("the request has an ID"),
+            &policy_denial_response_with_data(&frame, &refusal.to_string(), None)
+                .expect("the request has an ID"),
         )
         .expect("the response is JSON");
         assert_eq!(response["id"], 19);
@@ -1089,7 +1094,7 @@ mod tests {
             .to_string();
             let refusal = call(&policy, &frame).expect_err("the coarse forbid denies");
             let response: Value = serde_json::from_str(
-                &policy_denial_response(&frame, &refusal.to_string())
+                &policy_denial_response_with_data(&frame, &refusal.to_string(), None)
                     .expect("the request has an ID"),
             )
             .expect("the response is JSON");
@@ -1254,7 +1259,8 @@ mod tests {
         };
         assert_eq!(attribution.annotation_id.as_deref(), Some("refusal"));
         let response: Value = serde_json::from_str(
-            &policy_denial_response(SEARCH, &refusal.to_string()).expect("the request has an ID"),
+            &policy_denial_response_with_data(SEARCH, &refusal.to_string(), None)
+                .expect("the request has an ID"),
         )
         .expect("the refusal response is JSON");
         assert_eq!(response["id"], 1);
@@ -1282,7 +1288,7 @@ mod tests {
             ),
         ] {
             let response: Value = serde_json::from_str(
-                &policy_denial_response(frame, message)
+                &policy_denial_response_with_data(frame, message, None)
                     .expect("an id-bearing request has a response"),
             )
             .expect("the response is JSON");
@@ -1304,7 +1310,8 @@ mod tests {
             "not json",
         ] {
             assert!(
-                policy_denial_response(frame, "policy denied this operation.").is_none(),
+                policy_denial_response_with_data(frame, "policy denied this operation.", None)
+                    .is_none(),
                 "{frame} has no valid JSON-RPC response target"
             );
         }
@@ -1326,6 +1333,24 @@ mod tests {
         assert!(
             call(&policy, wrong).is_err(),
             "a request that fails the generated Cedar input type must not be forwarded"
+        );
+        let data = json!({
+            "kind": "mcp_argument_validation",
+            "path": "query",
+            "category": "type_mismatch",
+            "expected": "string",
+            "actual": "integer"
+        });
+        let response: Value = serde_json::from_str(
+            &policy_denial_response_with_data(wrong, "refused", Some(&data))
+                .expect("the request has an ID"),
+        )
+        .expect("the response is JSON");
+        assert_eq!(response["error"]["data"], data);
+        assert!(
+            !response.to_string().contains("\"query\":7")
+                && !response["error"]["data"].to_string().contains('7'),
+            "the structured detail must not echo the argument value: {response}"
         );
     }
 
