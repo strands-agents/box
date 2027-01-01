@@ -493,6 +493,9 @@ names servers that are missing, have different settings, or exist only in the sa
 `box` leaves the saved file alone. If the settings match, it prints no import notice, but that
 does not mean the agent loaded each server.
 
+A line that says `is at localhost, which in a box is the box itself` names a server on your machine, which needs
+[another address](#the-agent-cant-reach-an-mcp-server-on-your-machine).
+
 There is no reimport command. To refresh the section manually:
 
 1. Stop all runs of this profile, in every project.
@@ -516,6 +519,36 @@ The saved section keeps the keys it was saved with, even ones that `box` now lea
 after you make a profile table match a server's entry. So to take a key out of the agent's reach,
 follow these steps, and then replace the key with a new one from its provider, because the agent
 could read the old one. Delete the backup once you no longer need it, since it holds the old key.
+
+### The agent can't reach an MCP server on your machine
+
+```text
+box: MCP server tickets declared from ~/.claude.json is at localhost, which in a box is the box itself, so the agent can't reach it. ...
+```
+
+In a box, `localhost` and `127.0.0.1` are the box itself, and `host.box.internal` is your machine. So for a
+server at `http://localhost:3000/mcp`:
+
+1. In your project's own MCP settings, such as `.mcp.json` for Claude Code, add the server at
+   `http://host.box.internal:3000/mcp`, under a new name. An entry with the old name can keep the old
+   address. Your policy then decides each connection and request to the server, and not each tool call.
+2. The `@box/open` policy closes the services on your machine. To open this one port, change the end of the
+   rule `open_loopback` in the profile's `policy.dw` from `};` to:
+
+   ```text
+   }
+   unless { context.input.host == "host.box.internal" && context.input.port == 3000 };
+   ```
+
+   With the `scoped` or `locked` policy, add
+   [the two permits](../user/policy.md#reach-a-service-on-your-machine) instead, with your port in both.
+3. Start the box again.
+
+Keep `host.box.internal` in the project's settings, and out of your own: with the import on, `box` would count
+every request to your machine as one to that server. The line stays until you remove the old entry.
+
+If the server answers `403` or `421`, it accepts only `localhost`. Add `host.box.internal` to its allowed hosts,
+with the port for a `421`. A server that listens only on `::1` is out of reach.
 
 ### A long command stops with an execution timeout
 
