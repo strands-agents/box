@@ -742,15 +742,30 @@ impl RunInAShell {
         use std::io::Write as _;
 
         self.input.write_all(keys.as_bytes()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let screen = self.screen.screen();
+        self.receive(needle, |run| {
+            let screen = run.screen.screen();
             let text = screen.contents();
-            if text.contains(needle) && screen.alternate_screen() == own_screen {
-                let mouse = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
-                assert_eq!(mouse, own_screen, "{text}");
-                return;
-            }
+            let is_there = text.contains(needle) && screen.alternate_screen() == own_screen;
+            let mouse = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+            assert!(!is_there || mouse == own_screen, "{text}");
+            is_there
+        });
+    }
+
+    /// Press Ctrl+Z, and wait until the shell says that the run stopped, also where it said so before. `box`
+    /// drops what is typed earlier, with the answers that the terminal still owes the agent.
+    fn pause(&mut self) {
+        let before = self.written.len();
+        self.step("\x1a", "Stopped", false);
+        self.receive("a new stop", |run| {
+            String::from_utf8_lossy(&run.written[before..]).contains("Stopped")
+        });
+    }
+
+    fn receive(&mut self, needle: &str, is_there: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !is_there(self) {
+            let text = self.screen.screen().contents();
             // output without an end always has more to receive
             assert!(Instant::now() < deadline, "no {needle:?}:\n{text}");
             let bytes = self
@@ -801,7 +816,7 @@ impl Drop for RunInAShell {
 #[test]
 fn ctrl_z_pauses_the_run_until_fg() {
     let mut run = RunInAShell::start("", FULL_SCREEN, true);
-    run.step("\x1a", "Stopped", false);
+    run.pause();
     run.step("clear; echo away-$((40+2))\n", "away-42", false);
     let before = run.ticks();
     run.step("bg; sleep 2; clear; jobs\n", "Stopped", false);
@@ -813,7 +828,7 @@ fn ctrl_z_pauses_the_run_until_fg() {
     let told = |run: &RunInAShell| {
         String::from_utf8_lossy(&run.written).contains("POLICY OFF  To turn it on again")
     };
-    run.step("\x1a", "Stopped", false);
+    run.pause();
     run.step("clear; echo away-$((50+1))\n", "away-51", false);
     assert!(!told(&run));
     run.step("fg\n", "REDRAWN", true);
@@ -837,7 +852,7 @@ fn a_pause_makes_an_agent_that_draws_in_line_draw_once() {
         let mut run = RunInAShell::start("", agent, false);
         // two signals that continue an agent can arrive as one by chance
         for _ in 0..4 {
-            run.step("\x1a", "Stopped", false);
+            run.pause();
             run.step("clear; fg\n", drawn, false);
             std::thread::sleep(Duration::from_secs(1));
             run.step("typed", "typed", false);
@@ -858,7 +873,7 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
     // one pause can come at once by chance
     for _ in 0..4 {
         let pressed = Instant::now();
-        run.step("\x1a", "Stopped", false);
+        run.pause();
         let waited = pressed.elapsed();
         assert!(waited < Duration::from_secs(5), "{waited:?}");
         run.step("clear; echo away-$((40+2))\n", "away-42", false);
@@ -866,16 +881,15 @@ fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
     }
 }
 
-/// **What the user types after Ctrl+Z is for the shell**, also while the pause waits for the agent to end an
-/// escape sequence, which it does only after `fg` here. What it adds to the sequence then is no text.
+/// **What the user types after a pause is for the shell**, also when the agent left an escape sequence
+/// unfinished, which it ends only after `fg` here. What it adds to the sequence then is no text.
 #[test]
 fn the_shell_gets_the_keys_after_ctrl_z() {
     let agent = IN_LINE
         .replace("while", "printf '\\033]0;title'\nwhile")
         .replace("echo RESIZED", r#"printf "REST\007RESIZED\n""#);
     let mut run = RunInAShell::start("", &agent, false);
-    run.step("\x1a", "", false);
-    std::thread::sleep(Duration::from_millis(80));
+    run.pause();
     run.step("echo typed-$((40+2))\n", "typed-42", false);
     run.step("clear; fg\n", "RESIZED", false);
     let text = run.screen.screen().contents();
@@ -888,7 +902,7 @@ fn the_shell_gets_the_keys_after_ctrl_z() {
 fn ctrl_z_pauses_an_agent_that_starts() {
     let agent = IN_LINE.replace("echo READY", "read -r -t 5 line; echo DRAWN");
     let mut run = RunInAShell::start("", &agent, false);
-    run.step("\x1a", "Stopped", false);
+    run.pause();
     let text = run.screen.screen().contents();
     assert!(!text.contains("DRAWN"), "{text}");
     run.step("fg\n", "DRAWN", false);
@@ -900,7 +914,7 @@ fn ctrl_z_pauses_an_agent_that_starts() {
 fn the_shell_gets_no_answer_to_a_question_of_the_agent() {
     let agent = IN_LINE.replace("echo READY", r#"printf "READY\033[6n\n""#);
     let mut run = RunInAShell::start("", &agent, false);
-    run.step("\x1a", "Stopped", false);
+    run.pause();
     std::thread::sleep(Duration::from_millis(300));
     run.step("echo typed-$((40+2))\n", "typed-42", false);
     run.step("clear; fg\n", "RESIZED", false);
@@ -933,7 +947,7 @@ fn a_paused_run_ends_with_its_shell_and_by_a_kill() {
     let kills = ["kill %1\n", "kill %1; sleep 2\n\n"];
     for (before, kill) in [("", ""), (ignored, ""), ("", kills[0]), ("", kills[1])] {
         let mut run = RunInAShell::start(before, FULL_SCREEN, kill.is_empty());
-        run.step("\x1a", "Stopped", false);
+        run.pause();
         assert!(run.left().len() >= 2, "{:?}", run.left());
         if kill.is_empty() {
             run.shell.kill().unwrap();
