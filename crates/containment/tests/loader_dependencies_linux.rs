@@ -222,3 +222,106 @@ int main(int argc, char **argv) {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("no filesystem grant reaches"));
 }
+
+/// **A program runs when one of its libraries holds megabytes of symbol names**, as the
+/// `libnode.so` of a distribution's Node.js does.
+#[test]
+fn a_program_loads_the_libraries_of_a_library_with_megabytes_of_symbol_names() {
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        println!(
+            "skipping: Linux containment supports ARM64 (aarch64) or x86-64 (x86_64), not this architecture"
+        );
+        return;
+    }
+    const SYMBOL_NAME_BYTES: usize = 4 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let installed = root.join("installed");
+    for folder in [&project, &installed] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(
+        installed.join("leaf.c"),
+        "int leaf_answer(void) { return 42; }\n",
+    )
+    .unwrap();
+    let mut large = String::from(
+        "extern int leaf_answer(void);\nint large_answer(void) { return leaf_answer(); }\n",
+    );
+    let padding = "s".repeat(2000);
+    for index in 0..SYMBOL_NAME_BYTES / padding.len() + 64 {
+        large.push_str(&format!(
+            "int symbol_{index}_{padding}(void) {{ return 0; }}\n"
+        ));
+    }
+    std::fs::write(installed.join("large.c"), large).unwrap();
+    std::fs::write(
+        installed.join("main.c"),
+        r#"#include <stdio.h>
+extern int large_answer(void);
+int main(void) {
+    if (large_answer() != 42) return 1;
+    puts("LEAF_LIBRARY_RAN");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    for arguments in [
+        &["-shared", "-fPIC", "leaf.c", "-o", "libleaf.so"][..],
+        &[
+            "-shared",
+            "-fPIC",
+            "large.c",
+            "-L.",
+            "-lleaf",
+            "-Wl,-rpath,$ORIGIN",
+            "-o",
+            "liblarge.so",
+        ],
+        &[
+            "main.c",
+            "-L.",
+            "-llarge",
+            "-Wl,-rpath-link,.",
+            "-Wl,-rpath,$ORIGIN",
+            "-o",
+            "app",
+        ],
+    ] {
+        let build = Command::new("/usr/bin/cc")
+            .current_dir(&installed)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "fixture build failed: {build:?}");
+    }
+    // GNU `ld` writes a library's `DT_NEEDED` names after its symbol names, so the name of
+    // `libleaf.so` starts more than 4 MiB into the string table of `liblarge.so`.
+    let image = std::fs::read(installed.join("liblarge.so")).unwrap();
+    let position = |needle: &[u8]| {
+        image
+            .windows(needle.len())
+            .position(|bytes| bytes == needle)
+    };
+    let first_symbol = position(&padding.as_bytes()[..64]).unwrap();
+    let needed_name = position(b"\0libleaf.so\0").unwrap();
+    if needed_name < first_symbol + SYMBOL_NAME_BYTES {
+        println!("skipping: this linker writes a library's needed names before its symbol names");
+        return;
+    }
+
+    let app = installed.join("app");
+    let config = ContainmentConfig::new()
+        .allow(&project, Operation::Read, Scope::Root)
+        .unwrap()
+        .allow(&app, Operation::Exec, Scope::File)
+        .unwrap();
+    let output = contained(&config, &project, &[app.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "the program did not load its library's library: {output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("LEAF_LIBRARY_RAN"));
+}
