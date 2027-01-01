@@ -100,8 +100,8 @@ starts. A pack declares it as `[inputs.<name>]` under its full name, such as
 | `program` | For a `program` input: the file name to look for, such as `team-agent`. One name, with no `/`. |
 | `search` | For a `program` input with `program`: the folders to look in, in order. A folder can hold placeholders and a `*`, which matches every version folder, newest first. `{ env = "PATH" }` stands for the folders on your `PATH`. Without it, `box` looks on your `PATH` only. |
 | `installation` | For a `program` input with `program`: `["npm"]`, so that an npm global install's launcher on your `PATH` runs the native program of its platform package. It grants nothing by itself. See [A layout that resolves the program](../design/cli/profile-language.md#a-layout-that-resolves-the-program). |
-| `from` | `env:<NAME>`: a variable in the shell where you run `box`. |
-| `key` | With `from`: one key of a variable that holds a list of `key=value` items separated by commas. The value is that key's value, with spaces at either end removed and each `%XX` escape decoded. A list that names the key twice is an error, and so is a value with a bad `%XX` escape, a value that isn't UTF-8 once decoded, or a value that decodes to a NUL. |
+| `from` | `env:<NAME>`: a variable in the shell where you run `box`. `git:user.name` or `git:user.email`: that setting of your own git, for this project. A value in a file that a box can write, such as the project's `.git/config`, doesn't count. |
+| `key` | With `from = "env:<NAME>"`: one key of a variable that holds a list of `key=value` items separated by commas. The value is that key's value, with spaces at either end removed and each `%XX` escape decoded. A list that names the key twice is an error, and so is a value with a bad `%XX` escape, a value that isn't UTF-8 once decoded, or a value that decodes to a NUL. |
 | `default` | The value when neither your profile nor `from` gives one. A string, or `true` or `false`. It can hold placeholders. For a value whose usual place differs by OS, a table with a string for each OS: `{ linux = "...", macos = "..." }`. A `program` input with `program` has no `default`. |
 | `pattern` | A regular expression, in the syntax of the Rust `regex` crate, that the whole value must match. |
 | `values` | The list of allowed values. |
@@ -133,14 +133,14 @@ Here the input's value is `/my/logs`.
 `box` takes the first of these that gives a value:
 
 1. Your profile's `[options]` entry for the input.
-2. The `from` source: the variable, if your shell sets it to a nonempty value. With `key`, the
+2. The `from` source: the variable or the git setting, if it has a nonempty value. With `key`, the
    value of that key, if the list holds one and it isn't empty.
 3. For a `program` input with `program`, the first copy that `box` finds. Otherwise, the
    `default`.
 
 `box` stops with an error when an input has none of the three. `box profile show` names the source
-of each value as `your profile`, `env:<NAME>`, `search`, or `default`, and lists only the inputs
-that a placeholder reads. It prints every value as text, so a `bool` shows as `"true"` or
+of each value as `your profile`, `env:<NAME>`, `git:<setting>`, `search`, or `default`, and lists only
+the inputs that a placeholder reads. It prints every value as text, so a `bool` shows as `"true"` or
 `"false"`.
 
 Then `box` checks the value, whatever its source. A `bool` is `true` or `false`. The value matches

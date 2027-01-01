@@ -782,7 +782,14 @@ The `homebrew` layout reads a bounded receipt below a keg's physical root. A rec
 kegs in the same prefix's `Cellar`, and `box` refuses a receipt or a `pyvenv.cfg` that a run can
 write. These values select kegs; they never become commands, environment variables, or routes.
 
-**Rejected.** A host script that computes an input, or running the agent to ask it: it would
+The operator's git `user.name` and `user.email` are the one exception: an input reads them on each run
+([git settings](profile-language.md#git-settings)). A commit under another name is no use to the
+operator, and the two values decide nothing that the box allows.
+
+**Rejected.** The git values in `GIT_AUTHOR_*`: they win over the `user.name` of each repository, one
+that the agent makes for a test included. A copy of `~/.gitconfig` that keeps the two values: `box`
+would need its own parser of git's format, its includes, and their conditions. A host script that
+computes an input, or running the agent to ask it: it would
 follow any agent configuration, but it can read any file, reach the network, and read the
 credentials of `box`. A file source on an input: the profile would follow the agent's settings on
 each run, but it would then change under the operator.
@@ -791,7 +798,8 @@ each run, but it would then change under the operator.
 operator creates it again with `--force`. A host settings file can choose the provider pack, and so
 the route and the credential variable, of a profile that no one confirmed. A preference that its
 pack does not name does not reach the box. A receipt decides which kegs of its prefix a program
-reads.
+reads. For the two git settings, `box` starts git outside the box in a folder that the agent can write, so
+a repository can slow down each start by 10 seconds.
 
 <a id="the-agent-gets-only-the-host-variables-a-pack-names"></a>
 ### The agent gets a host variable only when a pack or the profile names it
@@ -1886,7 +1894,7 @@ starts. A write grant over `~/.strands` covers the protected box home
 and is refused. Other Strands tools can receive write grants for their own subfolders.
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
-`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool folder that the tool writes (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
 **Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so only

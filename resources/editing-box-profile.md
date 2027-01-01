@@ -552,8 +552,8 @@ Read the complete declaration before changing an option or its constraints in a 
 | --- | --- |
 | `type` | `string` by default, `bool`, or `program` |
 | `description` | Text for the person reading the input |
-| `from` | `env:<NAME>` reads the shell where `box` runs |
-| `key` | With `from`, reads one key of a comma-separated `key=value` list in the variable: items split at the first `=`, keys and values trimmed, the value percent-decoded. A key listed twice, an invalid escape, or a decoded NUL fails. |
+| `from` | `env:<NAME>` reads the shell where `box` runs. `git:user.name` and `git:user.email` read that setting of the operator's own git for this project, never from the project's `.git/config` |
+| `key` | With `from = "env:<NAME>"`, reads one key of a comma-separated `key=value` list in the variable: items split at the first `=`, keys and values trimmed, the value percent-decoded. A key listed twice, an invalid escape, or a decoded NUL fails. |
 | `default` | String or boolean used when no option or host value supplies one; may contain placeholders |
 | `pattern` | A Rust regular expression that the entire value must match |
 | `values` | Allowed values |
@@ -562,7 +562,7 @@ Read the complete declaration before changing an option or its constraints in a 
 | `installation` | With `program`, `["npm"]`: an npm global launcher resolves to the native program its platform package names. Grants nothing by itself. |
 | `warning` | What choosing a value permits. Creation shows it with the input's question and saves the answer even when it is the default. Cannot combine with `from` or program discovery. |
 
-The value precedence is the profile's option, then a nonempty `from` variable (with `key`, a
+The value precedence is the profile's option, then a nonempty `from` value (with `key`, a
 nonempty value for that key), then program discovery or `default`. A missing value fails when the input is used. Every source passes the same checks:
 `bool` is `true` or `false`, and the value satisfies every declared `pattern` and `values` list.
 A program passes the [program trust checks](#tools-and-program-trust).
@@ -651,6 +651,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | --- | --- |
 | `workspace` | The intended project directory, with links resolved |
 | `workspace.dashed` | The project path with each non-ASCII-alphanumeric character replaced by `-`, as used in Claude Code's project folder names |
+| `workspace.id` | 16 hex digits that name the project path, for a file or folder of its own for each project |
 | `workspace.parent`, repeated `.parent` | The folders above the project directory; at `/` it stays at `/`. No other step is supported, and `dashed` goes only right after `workspace`. |
 | `home` | The operator's home directory |
 | `pack` | Folder of the profile or pack file that holds this placeholder, resolved before merging |
@@ -901,7 +902,7 @@ inherited packs. To change that tool, merge additions into its table:
 
 ```toml
 [tool.git.env]
-GIT_AUTHOR_NAME = "Your Name"
+GIT_TERMINAL_PROMPT = "0"
 
 [tool.git.filesystem]
 read = ["${{ tool.git.root.parent }}/share/doc/git"]

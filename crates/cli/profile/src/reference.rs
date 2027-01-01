@@ -28,6 +28,11 @@ pub trait Sources {
     /// The Apple developer folder that `/usr/bin/xcode-select -p` reports.
     fn developer_dir(&mut self) -> Result<String, String>;
 
+    /// What the host program and arguments `command` print.
+    fn command(&mut self, _command: &[&str]) -> Result<Vec<u8>, String> {
+        Err("runs no program".into())
+    }
+
     /// The folder of Apple's `xcode-select` stubs.
     fn apple_stubs(&self) -> PathBuf {
         PathBuf::from(crate::host::APPLE_STUBS)

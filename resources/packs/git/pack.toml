@@ -21,24 +21,58 @@ description = "Where Homebrew is installed: its kegs, and the opt links that git
 from = "env:HOMEBREW_PREFIX"
 default = "/opt/homebrew"
 
+# The author of a commit is the repository's own, else the operator's. With neither, git would make up
+# an address from the account and the host name, so the commit gets one that reads as no person's.
+[inputs.git.user.name]
+description = "The name on a commit, when the repository sets none."
+from = "git:user.name"
+pattern = '[^[:cntrl:]]+'
+default = "Box Workload"
+
+[inputs.git.user.email]
+description = "The email address on a commit, when the repository sets none."
+from = "git:user.email"
+pattern = '[^[:cntrl:]]+'
+default = "workload@example.invalid"
+
+[storage]
+directories = ["gitconfig"]
+
+# The box's global git settings: these two, and nothing else of the operator's, which can hold a login
+# or name a program. GIT_AUTHOR_NAME, or a GIT_CONFIG_KEY_<n>, would win over the repository's own. One
+# file for each project, because the operator's git can have another name for one folder (includeIf).
+[[storage.files]]
+# never there, so the copy holds only what is set
+source = "/dev/null/gitconfig"
+optional = true
+target = "gitconfig/${{ workspace.id }}"
+mode = "copy"
+# git reads a TOML table of quoted strings as its own format
+kind = "toml"
+
+[[storage.files.set]]
+key = ["user", "name"]
+value = "${{ inputs.git.user.name }}"
+
+[[storage.files.set]]
+key = ["user", "email"]
+value = "${{ inputs.git.user.email }}"
+
 [env]
 GIT_CONFIG_NOSYSTEM = "1"
-GIT_CONFIG_GLOBAL = "/dev/null"
+GIT_CONFIG_GLOBAL = "${{ storage.gitconfig }}/${{ workspace.id }}"
 # The box has no ssh and no ~/.ssh, so a github.com SSH remote goes over HTTPS.
 GIT_CONFIG_COUNT = "2"
 GIT_CONFIG_KEY_0 = "url.https://github.com/.insteadOf"
 GIT_CONFIG_VALUE_0 = "git@github.com:"
 GIT_CONFIG_KEY_1 = "url.https://github.com/.insteadOf"
 GIT_CONFIG_VALUE_1 = "ssh://git@github.com/"
-GIT_AUTHOR_NAME = "Box Workload"
-GIT_AUTHOR_EMAIL = "workload@example.invalid"
-GIT_COMMITTER_NAME = "Box Workload"
-GIT_COMMITTER_EMAIL = "workload@example.invalid"
 GIT_EDITOR = "/usr/bin/true"
 GIT_SEQUENCE_EDITOR = "/usr/bin/true"
 
 [filesystem]
 read = [
+    "${{ storage.gitconfig }}",
     "${{ root.parent }}/libexec/git-core",
     "${{ root.parent }}/share/git-core",
     { path = "${{ macos.developer_dir }}", when = "macos" },

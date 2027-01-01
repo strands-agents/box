@@ -331,6 +331,35 @@ impl Sources for Detecting {
     }
 }
 
+/// Sources like `Fixed`, with these answers of `xcode-select -p` and of the one `git config`.
+struct Git(Result<String, String>, Option<Result<Vec<u8>, String>>);
+
+impl Sources for Git {
+    fn env(&self, name: &str) -> Option<String> {
+        Fixed.env(name)
+    }
+
+    fn env_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
+        Fixed.env_with_prefix(prefix)
+    }
+
+    fn program(&mut self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn search(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn developer_dir(&mut self) -> Result<String, String> {
+        self.0.clone()
+    }
+
+    fn command(&mut self, _: &[&str]) -> Result<Vec<u8>, String> {
+        self.1.take().expect("box asks git once")
+    }
+}
+
 /// The profile `text`, with the `[project] access = "write"` that `box profile create` writes
 /// when `text` holds no `[project]`.
 fn profile(text: &str) -> Profile {
@@ -10792,6 +10821,107 @@ fn two_rows_with_one_target_are_refused_with_both_files_named() {
     );
 }
 
+/// A name comes from no file that a box can write, and `box` asks no git that would open an install
+/// dialog. A git that gives no answer is named, because the commits then look made up.
+#[test]
+fn a_git_input_has_the_operators_value_or_says_why_not() {
+    let scene = Scene::new();
+    scene.share(
+        "who",
+        "[inputs.name]\nfrom = 'git:user.name'\npattern = '[^[:cntrl:]]+'\ndefault = 'Nobody'\n\
+         [inputs.mail]\nfrom = 'git:user.email'\npattern = '[^[:cntrl:]]+'\ndefault = 'none'\n",
+    );
+    let text = "packs = ['@box/who']\n[agent]\n\
+                command = ['/bin/x', '${{ inputs.name }}', '${{ inputs.mail }}']";
+    let folder = || Ok("/dev".to_string());
+    let ada = b"system\0file:/etc/gitconfig\0user.name\nRoot\0\
+                global\0file:/dev/a\0user.name\nAda\tLove\x1blace\0\
+                global\0file:/dev/a\0user.email\nada@example.com\0";
+    let planted = b"local\0file:.git/config\0user.name\nx\nglobal\0\
+                    worktree\0file:.git/config.worktree\0user.name\nEvil\0\
+                    local\0file:.git/config\0user.email\n\xe9\0";
+    let in_project = format!(
+        "global\0file:{}/git/config\0user.name\nEvil\0",
+        scene.context().workspace.display()
+    );
+    let nobody = ["Nobody", "none"];
+    for (folder, git, who, why) in [
+        (
+            folder(),
+            Ok([&ada[..], planted].concat()),
+            ["Ada Lovelace", "ada@example.com"],
+            "",
+        ),
+        (
+            folder(),
+            Ok(b"command\0command line:\0box.asked\n1\0".to_vec()),
+            nobody,
+            "",
+        ),
+        (
+            folder(),
+            Ok([in_project.as_bytes(), &ada[..]].concat()),
+            ["Ada Lovelace", "ada@example.com"],
+            "",
+        ),
+        (
+            folder(),
+            Ok([&ada[..], in_project.as_bytes()].concat()),
+            nobody,
+            "git/config, which a box can write",
+        ),
+        (
+            folder(),
+            Ok(b"global\0file:/dev/a\0user.name\n\0global\0file:/dev/a\0user.email\0".to_vec()),
+            nobody,
+            "",
+        ),
+        (
+            folder(),
+            Ok(b"global\0file:/dev/a\0user.name\nAndr\xe9\0".to_vec()),
+            nobody,
+            "`/usr/bin/git config` printed text that is not UTF-8",
+        ),
+        (
+            folder(),
+            Err("did not finish within 10 seconds".to_string()),
+            nobody,
+            "`/usr/bin/git config` did not finish within 10 seconds",
+        ),
+        (
+            Err("exited with exit status: 2".to_string()),
+            Ok(ada.to_vec()),
+            nobody,
+            "`xcode-select -p` exited with exit status: 2",
+        ),
+    ] {
+        let resolved = scene
+            .resolve_using(
+                &profile(text),
+                &scene.context(),
+                &mut Git(folder, Some(git)),
+            )
+            .expect("a resolve");
+        assert_eq!(resolved.agent.command[1..], who);
+        let told = resolved.storage.notices;
+        assert_eq!(told.len(), usize::from(!why.is_empty()), "{told:?}");
+        assert!(told.iter().all(|told| told.contains(why)), "{told:?}");
+    }
+}
+
+#[test]
+fn a_command_argument_takes_a_name_of_the_project() {
+    let scene = Scene::new();
+    let text = "[agent]\ncommand = ['/bin/x', '${{ workspace.dashed }}', '${{ workspace.id }}']";
+    let command = scene
+        .resolve(&profile(text))
+        .expect("a resolve")
+        .agent
+        .command;
+    assert!(command[1].ends_with("-project"), "{command:?}");
+    assert_eq!(command[2].len(), 16, "{command:?}");
+}
+
 #[test]
 fn a_storage_files_target_is_a_declared_directory_and_a_path_below_it() {
     let scene = Scene::new();
@@ -15923,17 +16053,16 @@ fn launcher_cache_scene() -> (Scene, PathBuf) {
 }
 
 /// **The Shell and Monty cannot write a launcher cache**, which a later run's MCP server runs
-/// code from: the box home's forbids name no launcher cache, so no operator permit opens one. They
-/// still leave the agent's storage directories and each tool's state to the permits.
+/// code from, or a tool's folder that the tool itself only reads: the box home's forbids cover both,
+/// so no operator permit opens one. They still leave to the permits the agent's storage directories and
+/// each tool folder that the tool writes.
 #[test]
 fn the_box_home_forbids_cover_launcher_caches_and_spare_storage_and_tool_states() {
     let (scene, bin) = launcher_cache_scene();
+    let text = LAUNCHER_CACHE_PROFILE.replace("['prefix']", "['prefix', 'fixed']")
+        + "\nfilesystem.write = ['${{ storage.prefix }}']";
     let (resolved, compiled) = scene
-        .compile_using(
-            &profile(LAUNCHER_CACHE_PROFILE),
-            &mut OnPath(bin),
-            "/usr/bin:/bin",
-        )
+        .compile_using(&profile(&text), &mut OnPath(bin), "/usr/bin:/bin")
         .expect("a compile");
     let root = &resolved.storage.root;
     let cache = root.join("mcp-cache/npx");
@@ -15960,14 +16089,12 @@ fn the_box_home_forbids_cover_launcher_caches_and_spare_storage_and_tool_states(
             !forbid.contains("mcp-cache"),
             "a launcher cache stays under the forbid: {forbid}"
         );
-        let spared: Vec<&PathBuf> = resolved
-            .storage
-            .directories
-            .iter()
-            .chain(&resolved.storage.tool_states)
-            .collect();
-        assert_eq!(spared.len(), 2, "one storage directory and one tool state");
-        for spared in spared {
+        let fixed = tilde(&root.join("tool/fetch/fixed"));
+        assert!(!forbid.contains(&fixed), "{fixed} is read-only: {forbid}");
+        for spared in [
+            &resolved.storage.directories[0],
+            &root.join("tool/fetch/prefix"),
+        ] {
             let spared = tilde(spared);
             assert!(
                 forbid.contains(&format!(

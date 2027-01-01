@@ -2,6 +2,16 @@
 
 The `@box/git` pack lets the agent run the `git` that your `PATH` finds.
 
+## Who a commit is by
+
+A commit in the box has the repository's `user.name` and `user.email`, or yours if the repository sets
+none. Your other git settings, such as aliases, signing keys, and logins, stay outside the box.
+
+To put another name on the agent's commits, set `git.user.name` and `git.user.email` in your profile. A
+repository's own name still wins.
+
+Without a name, a commit is by `Box Workload`. Without an address, it has `workload@example.invalid`.
+
 ## GitHub SSH remotes go over HTTPS
 
 The box has no `ssh` and can't read `~/.ssh`. So `@box/git` sends a GitHub SSH remote over HTTPS
@@ -63,6 +73,12 @@ The agent still types `git`.
 
 ## Limitations
 
+- `box` reads your name and address when a run starts, for the folder you start in. An `includeIf` for
+  another repository counts only in a run that you start there.
+- `box` doesn't find a name that is only in `GIT_AUTHOR_NAME` or `author.name`, and it needs
+  `/usr/bin/git`.
+- `box` doesn't use a file that a box can write. If your `~/.gitconfig` is a link into the project, as
+  with a repository of dotfiles, set the two options.
 - An SSH remote on another host than GitHub stops with `cannot run ssh`. Give the project an
   HTTPS remote for that host.
 - `[tool.git.network] contain_egress = false` in your profile does not make SSH work. `@box/git`
@@ -79,6 +95,13 @@ The agent still types `git`.
 The folder that `xcode-select -p` reports has no `git`. Select a developer folder that has one,
 such as with `sudo xcode-select -s /Applications/Xcode.app`, or install Homebrew's git with
 `brew install git` so that your `PATH` finds it first.
+
+### `git push` stops with `could not read Username` or `CONNECT tunnel failed, response 403`
+
+With `could not read Username`, the box has no login that GitHub accepts. With `CONNECT tunnel failed,
+response 403`, your policy doesn't allow `github.com`. Run `git push` in your own terminal, or give the
+box a token, which also allows `github.com`: see
+[Push to GitHub with git](../../../docs/cli/profiles.md#push-to-github-with-git).
 
 ### `git` stops with `cannot run` or `unable to find remote helper`
 

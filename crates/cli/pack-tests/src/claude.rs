@@ -150,9 +150,11 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
     let states: Vec<_> = preview
         .copies
         .iter()
-        // The pack's own placeholders are not the operator's files.
-        .filter(|(source, _, what)| {
-            !source.contains("/packs/claude/placeholder/") && what != "absent on this host"
+        // The pack's own placeholders and the git tool's file are not the operator's files of the agent.
+        .filter(|(source, target, what)| {
+            target.starts_with("agent/")
+                && !source.contains("/packs/claude/placeholder/")
+                && what != "absent on this host"
         })
         .map(|(_, target, what)| (target.as_str(), what.as_str()))
         .collect();

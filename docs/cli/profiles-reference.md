@@ -260,6 +260,7 @@ written.
 | --- | --- |
 | `workspace` | Your project, as a full path with links resolved. |
 | `workspace.dashed` | That path with each character other than an ASCII letter or digit replaced by `-`, such as `-Users-you-src-my-app`: the name Claude Code gives a project's folder. |
+| `workspace.id` | A short name for the project's path, such as `5f3a9c01d2e4b678`. Use it to give each project a file or folder of its own. |
 | `workspace.parent` | The folder that holds your project, such as `/Users/you/src`. Repeat the step to go further up, as `workspace.parent.parent`. `dashed` goes only right after `workspace`, so `workspace.parent.dashed` is an error. |
 | `home` | Your home directory. |
 | `pack` | The folder of the file that holds the placeholder. In a pack, it is that pack's folder, wherever the profile that uses it lives. |
