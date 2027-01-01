@@ -819,7 +819,8 @@ fn ctrl_z_pauses_the_run_until_fg() {
     run.pause();
     run.step("clear; echo away-$((40+2))\n", "away-42", false);
     let before = run.ticks();
-    run.step("bg; sleep 2; clear; jobs\n", "Stopped", false);
+    let stopped = r#"until [ -n "$(jobs -s)" ]; do sleep 0.1; done"#;
+    run.step(&format!("bg; {stopped}; clear; jobs\n"), "Stopped", false);
     assert_eq!(run.ticks(), before, "the agent went on while it was paused");
     // soon after `bg`, which has not stopped the run again
     run.step("bg; sleep 0.1; fg\n", "REDRAWN", true);
