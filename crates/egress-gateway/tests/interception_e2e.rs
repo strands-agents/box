@@ -2139,7 +2139,7 @@ fn holds(bytes: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn a_reply_in_a_charset_the_scan_cannot_read_is_refused() {
     let host = "api.echo.test";
-    let cases: [&[&str]; 37] = [
+    let cases: [&[&str]; 43] = [
         &["application/json; charset=utf-7"],
         &["application/json; charset=UTF-7"],
         &["application/json; charset=\"utf-7\""],
@@ -2179,6 +2179,12 @@ fn a_reply_in_a_charset_the_scan_cannot_read_is_refused() {
         &["text/plain; charset=ibm037"],
         &["text/plain; charset=cp500"],
         &["text/plain; charset=IBM-1047"],
+        &["text/plain;charset=x-IBM1025"],
+        &["text/plain; charset=IBM-Thai"],
+        &["text/plain; charset=ibm-37_P100-1995"],
+        &["text/plain; charset=u7"],
+        &["text/plain; charset=cp50220"],
+        &["text/plain; charset=JIS"],
         &["text/plain; charset=ebcdic-cp-us"],
         &["text/plain; charset=iso-2022-jp"],
         &["text/plain; charset=ISO-2022-KR"],
@@ -2315,6 +2321,8 @@ fn a_reply_in_a_charset_the_scan_reads_is_delivered_with_the_value_replaced() {
         &["text/plain; charset=iso-8859-15"],
         &["text/plain; charset=ibm437"],
         &["text/plain; charset=cp850"],
+        &["text/plain; charset=x-IBM437"],
+        &["text/plain; charset=ibm-437_P100-1995"],
         &["text/plain; charset=utf8mb4"],
         &["text/plain; charset=undefined"],
         &["text/plain; charset=none"],

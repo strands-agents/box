@@ -11,36 +11,60 @@
 /// characters.
 const HIDING_PARTS: [&str; 3] = ["utf7", "ebcdic", "iso2022"];
 
-/// Whole names, as letters and digits in lower case, of other charsets the scan cannot read: HZ
-/// can put a shift sequence between two characters, SCSU and BOCU-1 write ASCII characters as
-/// other bytes, a mailbox name is UTF-7 with another shift character, `replacement` is what the
-/// WHATWG Encoding Standard decodes HZ and ISO-2022-KR and -CN as, and `500V1` is EBCDIC page 500.
-const HIDING_NAMES: [&str; 10] = [
+/// Whole names, as letters and digits in lower case and without an `x` at the start, of other
+/// charsets the scan cannot read: HZ and the JIS names of ISO-2022-JP can put a shift sequence
+/// between two characters, SCSU and BOCU-1 write ASCII characters as other bytes, a mailbox name
+/// is UTF-7 with another shift character, `replacement` is what the WHATWG Encoding Standard
+/// decodes HZ and ISO-2022-KR and -CN as, `IBM-Thai` and `posix-bc` are EBCDIC, and `u7` is a
+/// short name of UTF-7.
+const HIDING_NAMES: [&str; 21] = [
     "hz",
     "hzgb",
     "hzgb2312",
+    "cshzgb2312",
     "scsu",
     "csscsu",
     "bocu1",
     "csbocu1",
-    "ximapmailboxname",
+    "imapmailboxname",
     "replacement",
-    "500v1",
+    "ibmthai",
+    "csibmthai",
+    "posixbc",
+    "u7",
+    "jis",
+    "jisencoding",
+    "csjisencoding",
+    "jisautodetect",
+    "7bitjis",
+    "jis7",
+    "jis8",
 ];
 
 /// What stands before an IBM code page number in a charset name, an empty prefix last for a
 /// number alone.
-const PAGE_PREFIXES: [&str; 5] = ["csibm", "ibm", "ccsid", "cp", ""];
+const PAGE_PREFIXES: [&str; 6] = ["csibm", "cpibm", "ibm", "ccsid", "cp", ""];
+
+/// What stands before an IBM code page number in hex in a name of the OSF code set registry.
+const REGISTRY_PREFIX: &str = "osf1002";
+
+/// What stands before a Windows code page number in a charset name, an empty prefix last for a
+/// number alone.
+const WINDOWS_PREFIXES: [&str; 4] = ["windows", "cp", "ms", ""];
+
+/// The Windows code pages the scan cannot read: the ISO-2022 ones, HZ, and UTF-7.
+const SHIFTING_PAGES: [u32; 8] = [50220, 50221, 50222, 50225, 50227, 50229, 52936, 65000];
 
 /// The IBM code pages that are EBCDIC, which a name gives after one of [`PAGE_PREFIXES`]: those
-/// glibc converts ASCII to as other bytes or cannot hold all of ASCII in, IBM00924, and 39, which
-/// some libraries read as 37.
-const EBCDIC_PAGES: [u32; 77] = [
-    37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423, 424,
-    500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026, 1047, 1070,
-    1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142, 1143, 1144, 1145,
-    1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160, 1164, 1166, 1364, 1371, 1388,
-    1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
+/// glibc, Java or ICU converts ASCII to as other bytes or cannot hold all of ASCII in, IBM00924,
+/// and 39, which some libraries read as 37.
+const EBCDIC_PAGES: [u32; 99] = [
+    37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 300, 420, 423,
+    424, 500, 803, 833, 834, 835, 836, 837, 838, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935,
+    937, 939, 1025, 1026, 1027, 1047, 1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132,
+    1137, 1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157,
+    1158, 1160, 1164, 1165, 1166, 1175, 1364, 1371, 1377, 1388, 1390, 1399, 4396, 4517, 4899, 4930,
+    4933, 4971, 5026, 5035, 5123, 8482, 9030, 12712, 13121, 13124, 16684, 16804, 28709,
 ];
 
 /// Each charset that `content_type`, the value of one `Content-Type` header, names, without
@@ -155,13 +179,32 @@ pub(crate) fn hides_ascii(charset: &str) -> bool {
         .filter(char::is_ascii_alphanumeric)
         .map(|character| character.to_ascii_lowercase())
         .collect();
+    // An unregistered name starts with an `x`, which is not part of what it names.
+    let known = name.strip_prefix('x').unwrap_or(&name);
+    // The page is the digits that follow the prefix; a name can go on after them, as a converter
+    // name goes on with its version.
     let page = |prefix: &&str| {
-        let number = name.strip_prefix(*prefix)?.parse::<u32>().ok()?;
+        let rest = known.strip_prefix(*prefix)?;
+        let digits = rest.len()
+            - rest
+                .trim_start_matches(|digit: char| digit.is_ascii_digit())
+                .len();
+        let number = rest[..digits].parse::<u32>().ok()?;
+        EBCDIC_PAGES.contains(&number).then_some(())
+    };
+    let windows_page = |prefix: &&str| {
+        let number = known.strip_prefix(*prefix)?.parse::<u32>().ok()?;
+        SHIFTING_PAGES.contains(&number).then_some(())
+    };
+    let registry_page = || {
+        let number = u32::from_str_radix(known.strip_prefix(REGISTRY_PREFIX)?, 16).ok()?;
         EBCDIC_PAGES.contains(&number).then_some(())
     };
     HIDING_PARTS.iter().any(|part| name.contains(part))
-        || HIDING_NAMES.contains(&name.as_str())
+        || HIDING_NAMES.contains(&known)
         || PAGE_PREFIXES.iter().find_map(page).is_some()
+        || WINDOWS_PREFIXES.iter().find_map(windows_page).is_some()
+        || registry_page().is_some()
 }
 
 #[cfg(test)]
@@ -391,6 +434,78 @@ mod tests {
             "1047",
             "ibm039",
             "500V1",
+            // The `x` of an unregistered name before a page, and a page some libraries add.
+            "x-IBM1025",
+            "xIBM037",
+            "x-IBM930",
+            "x-IBM1364",
+            "x-IBM833",
+            "X-ibm-1025",
+            "x-cp500",
+            "x-037",
+            "IBM-Thai",
+            "ibm-thai",
+            "x-IBM-Thai",
+            "cp838",
+            "ibm-838",
+            "cp833",
+            "x-IBM834",
+            "x-IBM300",
+            "ibm-1027",
+            "cpibm37",
+            "cpibm284",
+            // Text after the page number, as a converter name with its version has.
+            "ibm-37_P100-1995",
+            "ibm-1047_P100-1995,swaplfnl",
+            "ibm-16804_X110-1999",
+            "ibm-5123_P100-1999",
+            "ibm-8482_P100-1999",
+            "cp037x",
+            "ibm-37-s390",
+            "ibm-5026_P120-1999",
+            "x-IBM4933",
+            "cp1165",
+            // The code set registry's name for a page, which ends in the page number in hex.
+            "OSF10020025",
+            "osf100201f4",
+            "x-OSF10020417",
+            "OSF100225",
+            // UTF-7, EBCDIC and ISO-2022 names with that `x`.
+            "x-utf-7",
+            "x-utf7",
+            "u7",
+            "U7",
+            "x-ebcdic-cp-us",
+            "x-EBCDIC-KoreanAndKoreanExtended",
+            "cs-ebcdic-cp-us",
+            "ebcdic-us-037+euro",
+            "x-iso-2022-jp",
+            "x-windows-iso2022jp",
+            // ISO-2022-JP, HZ and UTF-7 by other names and by Windows code page.
+            "JIS",
+            "jis_encoding",
+            "csJISEncoding",
+            "x-JISAutoDetect",
+            "JISAutoDetect",
+            "7bit-jis",
+            "JIS7",
+            "JIS8",
+            "x-windows-50220",
+            "x-windows-50221",
+            "cp50220",
+            "ms50221",
+            "cp50222",
+            "cp50225",
+            "x-cp50227",
+            "cp50229",
+            "50220",
+            "cp52936",
+            "csHZGB2312",
+            "windows-65000",
+            "cp65000",
+            "IMAP-mailbox-name",
+            "csIBMThai",
+            "posix-bc",
             "ibm01140",
             "ccsid01140",
             "cp01149",
@@ -429,22 +544,31 @@ mod tests {
     #[test]
     fn every_ebcdic_code_page_is_known_under_each_prefix() {
         let pages = [
-            37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 420, 423,
-            424, 500, 803, 870, 871, 875, 880, 905, 918, 924, 930, 933, 935, 937, 939, 1025, 1026,
-            1047, 1070, 1079, 1081, 1084, 1097, 1112, 1122, 1123, 1130, 1132, 1137, 1140, 1141,
-            1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154, 1155, 1156, 1157, 1158,
-            1160, 1164, 1166, 1364, 1371, 1388, 1390, 1399, 4517, 4899, 4971, 9030, 12712, 16804,
+            37, 38, 39, 256, 273, 274, 275, 277, 278, 280, 281, 282, 284, 285, 290, 297, 300, 420,
+            423, 424, 500, 803, 833, 834, 835, 836, 837, 838, 870, 871, 875, 880, 905, 918, 924,
+            930, 933, 935, 937, 939, 1025, 1026, 1027, 1047, 1070, 1079, 1081, 1084, 1097, 1112,
+            1122, 1123, 1130, 1132, 1137, 1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148,
+            1149, 1153, 1154, 1155, 1156, 1157, 1158, 1160, 1164, 1165, 1166, 1175, 1364, 1371,
+            1377, 1388, 1390, 1399, 4396, 4517, 4899, 4930, 4933, 4971, 5026, 5035, 5123, 8482,
+            9030, 12712, 13121, 13124, 16684, 16804, 28709,
         ];
         assert_eq!(EBCDIC_PAGES, pages);
         for page in pages {
-            for prefix in ["ibm", "IBM-", "cp", "CP-", "csIBM", "ccsid", ""] {
+            for prefix in [
+                "ibm", "IBM-", "cp", "CP-", "csIBM", "cpibm", "ccsid", "", "x-IBM", "x-cp", "x-",
+            ] {
                 assert!(hides_ascii(&format!("{prefix}{page}")), "{prefix}{page}");
                 assert!(hides_ascii(&format!("{prefix}0{page}")), "{prefix}0{page}");
                 assert!(
                     hides_ascii(&format!("{prefix}{page:05}")),
                     "{prefix}{page:05}"
                 );
+                assert!(
+                    hides_ascii(&format!("{prefix}{page}_P100-1995")),
+                    "{prefix}{page}_P100-1995"
+                );
             }
+            assert!(hides_ascii(&format!("OSF1002{page:04X}")), "OSF1002 {page}");
         }
     }
 
@@ -550,7 +674,55 @@ mod tests {
             "x",
             "7",
             "utf",
-            "cp037x",
+            "u8",
+            "u16",
+            // The same spellings around a page that is not EBCDIC, or around no page.
+            "x-IBM437",
+            "x-IBM850",
+            "x-IBM943",
+            "x-IBM949",
+            "x-IBM1252",
+            "x-cp1252",
+            "x-windows-949",
+            "x-windows-1252",
+            "x-sjis",
+            "x-euc-jp",
+            "cpibm437",
+            "ibm-437_P100-1995",
+            "ibm-1252_P100-2000",
+            "ibm-5348_P100-1997",
+            "ibm-943_P15A-2003",
+            "cp1252x",
+            "cp949c",
+            "OSF100201B5",
+            "OSF10020352",
+            "osf1002",
+            "osf1002zz",
+            "ibm",
+            "cp",
+            "thai",
+            "ibm-thaix",
+            "8859-1",
+            "windows-37",
+            "page37",
+            "xx-IBM037",
+            "u7x",
+            "OSF10020500",
+            "OSF10020025x",
+            // Names near the ones above that are other charsets or none.
+            "jis_x0201",
+            "jisx0208",
+            "x-jis0208",
+            "eucjis",
+            "sjis",
+            "shift-jis",
+            "windows-50220x",
+            "windows-5022",
+            "ms932",
+            "windows-65001",
+            "cp65001",
+            "ibm-50220",
+            "windows-1047",
         ] {
             assert!(!hides_ascii(charset), "{charset}");
         }
