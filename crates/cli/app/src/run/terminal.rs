@@ -500,7 +500,6 @@ fn relay(
             }
             worker = None;
             opening = None;
-            told.get_or_insert_with(Instant::now);
             input.toggle_view = false;
             input.open = false;
         }
@@ -557,9 +556,6 @@ fn relay(
                 }
             }
         }
-        if policy_status.enabled {
-            told = None;
-        }
         input.reload_available = policy_status.pending && policy_status.enabled;
         if std::mem::take(&mut input.suspend) {
             suspending = Some(Instant::now());
@@ -569,12 +565,14 @@ fn relay(
         }
         if std::mem::take(&mut input.toggle_view) {
             opening = (input.open && view.is_none()).then(Instant::now);
-            if told.take().is_some() && view.is_some() {
-                output.extend_from_slice(b"\x1b[?1003h");
-            }
+            told = None;
+        }
+        if policy_status.enabled {
+            told = None;
         }
         // Policy can go off after the view closed, and the view then opens again for the notice
-        let telling = !input.open
+        let telling = worker.is_some()
+            && !input.open
             && suspending.is_none()
             && !policy_status.enabled
             && told.is_none_or(|at| at.elapsed() < POLICY_NOTICE);
@@ -900,7 +898,8 @@ fn relay(
             }
         }
         input.available = worker.is_some() && visible;
-        input.agent_mouse = terminal.output_state.sgr_mouse();
+        // While the line about policy shows, `box` keeps the mouse, or a wheel would send arrow keys
+        input.agent_mouse = terminal.output_state.sgr_mouse() && view.is_none();
         let start = input.between_units();
         if fds[1].revents != 0 {
             match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
@@ -944,9 +943,9 @@ fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
     if synchronized {
         output.extend_from_slice(b"\x1b[?2026l");
     }
-    if over_alternate {
-        output.extend_from_slice(b"\x1b7");
-    } else {
+    // tmux does not save the character sets with the screen
+    output.extend_from_slice(b"\x1b7");
+    if !over_alternate {
         output.extend_from_slice(b"\x1b[?1049h");
         terminal.view_screen = true;
     }
@@ -969,7 +968,7 @@ fn policy_notice(terminal: &Terminal) -> String {
         ""
     };
     format!(
-        "\x1b[?1003l\x1b[?6l\x1b[0m\x1b[2J\x1b[H{color} POLICY OFF  To turn it on again, press {} and then Ctrl+\\ ",
+        "\x1b[?6l\x1b[0m\x1b[2J\x1b[H{color} POLICY OFF  To turn it on again, press {} and then Ctrl+\\ ",
         terminal.view_key
     )
 }
@@ -984,12 +983,11 @@ fn close_view(
     nudge: &mut Option<Instant>,
 ) -> io::Result<()> {
     output.extend_from_slice(b"\x1b[0m");
-    if open.over_alternate {
-        output.extend_from_slice(b"\x1b8");
-    } else {
+    if !open.over_alternate {
         output.extend_from_slice(b"\x1b[?1049l");
         terminal.view_screen = false;
     }
+    output.extend_from_slice(b"\x1b8");
     terminal.output_state.restore_modes(output);
     if open.synchronized {
         output.extend_from_slice(b"\x1b[?2026h");
@@ -1881,7 +1879,7 @@ mod tests {
     }
 
     /// End a run whose terminal sent `before` earlier, `after` the agent's last questions, and answers each
-    /// of them `late`.
+    /// of them `late`, while the user types a k.
     fn late_answer(before: &[u8], after: Duration, late: Duration) {
         let mut session = Session::start(drawing("ACTIVITY VIEW"));
         session.type_keys(before);
@@ -1902,7 +1900,7 @@ mod tests {
                 session.screen.process(&byte);
                 if asked.ends_with(b"\x1b[6n") {
                     let (row, column) = session.screen.screen().cursor_position();
-                    answers.extend(format!("\x1b[{};{}R", row + 1, column + 1).bytes());
+                    answers.extend(format!("k\x1b[{};{}R", row + 1, column + 1).bytes());
                 }
             }
             assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
@@ -2043,8 +2041,9 @@ mod tests {
         session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
         assert!(requested.elapsed() >= SEQUENCE_WAIT);
         let frame = position(&session.output, b"frame").unwrap();
+        let open = position(&session.output, b"\x1b[?1049h").unwrap();
         assert!(
-            position(&session.output[frame..], b"\x1b[?2026l\x1b[?1049h").is_some(),
+            position(&session.output[frame..open], b"\x1b[?2026l").is_some(),
             "the view ends the agent's update so the host draws it"
         );
         session.type_keys(b"\x1d");
@@ -2151,14 +2150,16 @@ mod tests {
     /// also when policy goes off only after the view closed. The view's key goes back to the view from there.
     #[test]
     fn each_way_back_to_the_agent_with_policy_off_says_so() {
-        use vt100::MouseProtocolMode::{AnyMotion, None as NoMouse};
+        use vt100::MouseProtocolMode::AnyMotion;
         let off = |screen: &vt100::Screen| {
             let text = screen.contents();
             text.trim() == "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"
-                && screen.mouse_protocol_mode() == NoMouse
+                && screen.mouse_protocol_mode() == AnyMotion
         };
         for late in [false, true] {
             let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            session.child.write_all(b"\x1b[?1000;1006h").unwrap();
+            session.wait_for(b"\x1b[?1000;1006h");
             let view = |screen: &vt100::Screen| {
                 screen.contents().contains("ACTIVITY VIEW")
                     && screen.mouse_protocol_mode() == AnyMotion
@@ -2191,8 +2192,12 @@ mod tests {
                 .child
                 .write_all(b"\x1b[2J\x1b[Hall is well")
                 .unwrap();
-            session.press(b"typed");
-            assert_eq!(session.agent_input(5), b"typed");
+            session.press(b"\x1b[<64;5;5Mtyped");
+            assert_eq!(
+                session.agent_input(5),
+                b"typed",
+                "the wheel reached the agent"
+            );
             assert!(off(session.screen.screen()));
             session.wait(|screen| screen.contents() == "all is well");
             assert!(!session.screen.screen().alternate_screen());
@@ -2245,7 +2250,7 @@ mod tests {
             output.extend(
                 terminal
                     .output_state
-                    .process(b"\x1b[5;9r\x1b[?6h\x1b)0\x0e"),
+                    .process(b"\x1b[5;9r\x1b[?6h\x1b(0\x1b)0\x0e"),
             );
             open_view(&mut terminal, &mut output);
             output.extend(policy_notice(&terminal).bytes());
@@ -2349,15 +2354,18 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert!(off.contains("policy_off"), "{off}");
+        // Closed already before policy is on again
+        session.wait(|screen| !screen.alternate_screen() && screen.contents().contains("AGENT"));
         let on = session
             .installs
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert!(!on.contains("policy_off"), "{on}");
-        session.wait(|screen| !screen.alternate_screen() && screen.contents().contains("AGENT"));
         session.type_keys(b"\x1d");
         assert_eq!(session.agent_input(1), b"\x1d");
-        session.finish();
+        let (_, output) = session.finish();
+        let line = position(&output, b"To turn it on again");
+        assert!(line.is_none(), "the view's key is the agent's now");
     }
 
     #[test]

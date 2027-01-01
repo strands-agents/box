@@ -51,7 +51,12 @@ pub(super) fn read_owed(terminal: &mut Terminal) -> io::Result<()> {
         match nix::unistd::read(ready.fd, &mut bytes[..missing]) {
             Ok(0) => return Ok(()),
             Ok(count) => {
-                input.extend_from_slice(&bytes[..count]);
+                for &byte in &bytes[..count] {
+                    // A key that the user types between two answers is part of neither
+                    if byte == 0x1b || !matches!(input.last(), None | Some(b'R')) {
+                        input.push(byte);
+                    }
+                }
                 // An answer, and not text that the user types, shows that the next one comes too
                 if bytes[..count].contains(&0x1b) {
                     deadline = last.min(Instant::now() + wait);
