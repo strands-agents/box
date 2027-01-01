@@ -34,6 +34,16 @@ $ [command]
 [output]
 ```
 
+## Text that users read
+
+<!-- Quote word for word each sentence that this pull request adds, changes, or removes and that a user of Box reads:
+messages, errors, questions, help, and docs. For a new docs page, link to it and quote its first paragraph.
+Delete this section when there is none. -->
+
+| Where a user sees it | Before | After |
+| --- | --- | --- |
+| [Command and situation, or page] | [Old text, or "New"] | [New text] |
+
 ## Design and system changes
 
 - **Design: [Answer]**. <!-- Changed or remains the same. Name the affected behavior or interface. -->
