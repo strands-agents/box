@@ -1,10 +1,12 @@
-//! Checking a path takes time in proportion to its length.
+//! Checking a path takes memory and CPU time in proportion to its length.
 
 mod support;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use box_shell::{Filesystem, ShellKernel};
 use strands_shell::os::Kernel as _;
@@ -13,8 +15,45 @@ use strands_shell::vfs::{LASH_GID, LASH_UID};
 /// How many times longer the long path is than the short one.
 const GROWTH: usize = 16;
 
-/// Sixteen times the parts should take about sixteen times as long, and a quadratic walk about
-/// 256 times. Timing both lengths in one run lets the bound follow the speed of the machine.
+thread_local! {
+    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The system's allocator, with a count of the bytes that each thread asks for.
+struct CountingAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: the system's allocator does the work, and the count is a `const` thread-local with no
+// destructor, so reading it never allocates.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED_BYTES.set(ALLOCATED_BYTES.get() + layout.size());
+        // SAFETY: the caller's own argument.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller's own arguments, for memory that `alloc` took from the same allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+/// The CPU time of this thread, in which waiting for a busy machine doesn't count.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the call writes one `timespec`, which lives through it.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// Sixteen times the parts take up to 20 times the bytes and 25 times the CPU time, and a walk that copies or
+/// reads the whole path at each part more than 90 times one of the two.
 fn assert_grows_linearly(
     kernel: &ShellKernel,
     root: &str,
@@ -22,24 +61,23 @@ fn assert_grows_linearly(
     error: Option<ErrorKind>,
 ) {
     let proc = kernel.new_process();
-    let time_to_check = |parts: usize| {
+    let cost_of_check = |parts: usize| {
         let path = format!("{root}{}", "/a".repeat(parts));
-        let start = Instant::now();
+        let (bytes, time) = (ALLOCATED_BYTES.get(), cpu_time());
         let checked = support::run(kernel.try_stat(&proc, &path));
-        let elapsed = start.elapsed();
+        let cost = (ALLOCATED_BYTES.get() - bytes, cpu_time() - time);
         assert_eq!(checked.err().map(|error| error.kind()), error);
-        elapsed
+        cost
     };
-    let short = time_to_check(short_parts);
-    assert!(
-        short < Duration::from_secs(5),
-        "{short_parts} parts under {root:?} took {short:?}"
-    );
+    let short = cost_of_check(short_parts);
     let long_parts = GROWTH * short_parts;
-    let long = time_to_check(long_parts);
-    let bound = short * 32 + Duration::from_millis(500);
+    let long = cost_of_check(long_parts);
+    // The lower bound fails when the work moves to another thread, which neither of the two counts.
+    let bytes = GROWTH / 2 * short.0..2 * GROWTH * short.0;
+    // Room for a Mac, whose slow cores take twice as long as its fast ones.
+    let time = 64 * short.1;
     assert!(
-        long < bound,
+        bytes.contains(&long.0) && long.1 < time,
         "{long_parts} parts under {root:?} took {long:?}, {short_parts} took {short:?}"
     );
 }
