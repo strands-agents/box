@@ -97,7 +97,7 @@ impl OutputState {
             (Sequence::String, '?') if command => {
                 self.number().is_none_or(|number| matches!(number, 21 | 50))
             }
-            // An image in a file, because WezTerm repeats the name of one that it can't open
+            // An image that the terminal would open outside the box, and whose name WezTerm repeats
             (Sequence::String, ';') if self.parameters.starts_with(b"_G") => {
                 let mut keys = self.parameters[2..].split(|byte| matches!(byte, b',' | b';'));
                 self.parameters.len() == LONGEST && !self.parameters.contains(&b';')
@@ -513,7 +513,7 @@ mod tests {
                 "\x1bPtmux;\x1b\x1b[2\x1b1t",
                 "\x1bP\x18\x1b\\\x1b\x1b[2\x1b1t",
             ),
-            // The name of a file, which WezTerm repeats
+            // An image that is not in the string itself
             ("\x1b_Ga=q,t=s;bHM=", "\x1b_Ga=q,t=s\x18\x1b\\"),
             ("\x1b_Gt=f;bHM=", "\x1b_Gt=f\x18\x1b\\"),
             (

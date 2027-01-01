@@ -309,8 +309,9 @@ could be a command. It writes CAN in place of the character that completes one:
 
 - The reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), of xterm's font
   (`OSC 50 ; ?`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
-- An image that the agent names by its file or its shared memory, because WezTerm repeats a name that it
-  can't open. An image that the agent sends itself passes.
+- An image that the agent names by its file or its shared memory. The terminal would open it outside the box,
+  and WezTerm repeats the name of shared memory that it can't open. An image that the agent sends itself
+  passes.
 - A device control string that is not an image, or a question for a setting or a capability. This stops text
   for the user's function keys, and the modes in which iTerm2 types for the program. Some terminals repeat a
   setting that they don't know, so one longer than two characters is stopped too.
