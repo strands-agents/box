@@ -1146,6 +1146,7 @@ Change these only when the host's MCP configuration format or saved destination 
 | `env-var-locations` | Map agent setting names to one of the roles below |
 | `env-var-syntax` | Variable syntax containing `NAME`, such as `${NAME}`, or a list of forms, such as `["${NAME}", "$NAME"]`; required by reference roles. A form with no closing text, such as `$NAME`, takes no `:-default`, and a server that writes `$$`, or `$` before the `command-prefix`, is skipped. It also enables references in URL query values. |
 | `command-prefix` | Text that starts a value the agent runs as a command, such as `!`; a server with one is skipped. Needs `env-var-syntax`. |
+| `types`, `fields` | The agent's own `type` values and setting names, each with box's: `{ local = "stdio", remote = "http" }`, `{ environment = "env" }`. `command` can then be one list, and with `types` an entry with another `type`, or none, is no server. |
 
 | Variable role | Setting contents |
 | --- | --- |

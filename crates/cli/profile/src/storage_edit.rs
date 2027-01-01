@@ -143,9 +143,7 @@ enum Document {
 impl Document {
     fn parse(kind: Format, text: &str) -> Result<Self, Failure> {
         match kind {
-            Format::Json => serde_json::from_str(text)
-                .map(Self::Json)
-                .map_err(|error| Failure::Parse(format!("not JSON: {error}"))),
+            Format::Json => kind.parse(text).map(Self::Json).map_err(Failure::Parse),
             Format::Toml => text
                 .parse::<DocumentMut>()
                 .map(Self::Toml)
@@ -773,10 +771,11 @@ mod tests {
     fn a_file_that_is_not_its_kind_is_refused() {
         let json = edit(Format::Json, None, &[(&["a"], "b")]);
         assert!(matches!(json.rewrite("a = 1"), Err(Failure::Parse(_))));
-        assert!(matches!(
-            json.rewrite("// a comment\n{}"),
-            Err(Failure::Parse(_))
-        ));
+        let commented = json.rewrite("{\n  // mine\n  \"c\": 1,\n}");
+        assert_eq!(
+            commented,
+            Ok(Some("{\n  \"c\": 1,\n  \"a\": \"b\"\n}\n".to_string()))
+        );
         let toml = edit(Format::Toml, None, &[(&["a"], "b")]);
         assert!(matches!(toml.rewrite("{\"a\": 1}"), Err(Failure::Parse(_))));
     }

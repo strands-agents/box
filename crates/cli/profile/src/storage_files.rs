@@ -2271,7 +2271,7 @@ mod tests {
             state(&folder, &fixture.refusals()),
             Err("`storage.files[0]`: it is a folder; `keep` and `set` need a file".into())
         );
-        fixture.write(".pi/settings.json", "// jsonc\n{}");
+        fixture.write(".pi/settings.json", "not json");
         let file = fixture.edited(".pi/settings.json", "agent/settings.json", shell("x"));
         let reason = state(&file, &fixture.refusals()).expect_err("a refusal");
         assert!(

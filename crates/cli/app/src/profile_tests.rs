@@ -8485,6 +8485,66 @@ mod on_the_host {
     }
 
     #[test]
+    fn an_import_reads_a_settings_file_with_comments_in_the_agents_words() {
+        let host = FakeHost::new();
+        let write = |path: &str, text: &str| {
+            let path = host.home().join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+            std::fs::write(path, text).expect("a file");
+        };
+        write(
+            ".strands/box/profiles/acme/profile.toml",
+            "packs = [\"acme\"]\n",
+        );
+        operator_pack(
+            &host,
+            "acme",
+            r#"[run]
+command = ["/usr/bin/true"]
+[storage]
+directories = ["config"]
+[[storage.files]]
+source = "~/.acme/settings.json"
+target = "config/settings.json"
+kind = "json"
+fill = true
+keep = [["model"]]
+[[mcp-servers]]
+file = "~/.acme/settings.json"
+kind = "json"
+key = ["tools"]
+target = "config/settings.json"
+target-key = "tools"
+types = { web = "http" }
+fields = { address = "url" }
+"#,
+        );
+        write(
+            ".acme/settings.json",
+            r#"{
+                "model": "mine", // the one I use
+                "tools": {"docs": {"type": "web", "address": "https://docs.example.com/mcp"},},
+            }"#,
+        );
+        let prepared = host.launcher().prepare("acme", &host.project(), None);
+        let compiled = std::fs::read_to_string(prepared.expect("a launch").config());
+        let compiled: toml::Table = toml::from_str(&compiled.expect("box.toml")).expect("TOML");
+        assert_eq!(
+            compiled["mcp"]["docs"]["destinations"][0].as_str(),
+            Some("docs.example.com")
+        );
+        let copy = storage_root(&host.home().join(".strands/box"), "acme");
+        let copy = std::fs::read_to_string(copy.join("agent/config/settings.json"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copy.expect("a copy")).expect("JSON"),
+            serde_json::json!({
+                "model": "mine",
+                "tools": {"docs": {"type": "web", "address": "https://docs.example.com/mcp"}},
+            })
+        );
+    }
+
+    #[test]
     fn mcp_import_leaves_existing_sections_and_empty_sources_alone() {
         let host = FakeHost::new();
         let source = host.home().join(".claude.json");
@@ -13062,8 +13122,16 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nformat = \"json\"",
             "`mcp-servers[0]` holds the unknown key `format`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`",
+             `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, `fields`, `target`, \
+             `target-key`, and `when`",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"pipe\" }",
+            "`mcp-servers[0] types` is a table from the agent's names to box's; box's are stdio, http",
+        ),
+        (
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = \"env\"",
+            "`mcp-servers[0] fields` is a table from the agent's names to box's; box's are command, args",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",

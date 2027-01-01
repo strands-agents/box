@@ -1264,10 +1264,10 @@ value = "${{ box }}/bin/bash"
 - **A `set` row can take a `when`**, read at load like any other `when`. A row whose `when` does
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
-- **JSON** is written back with two-space indentation and its key order. A JSON file with comments
-  does not parse, so it stops the run. **TOML** keeps its comments and layout when `set` rewrites a
-  copy. A new table gets its own header, except inside an inline table, where it is an inline table
-  too.
+- **JSON** is written back with two-space indentation and its key order. `jsonc::to_json` blanks
+  comments and trailing commas before the parse, so an error keeps its line and column, and a rewrite
+  drops them. **TOML** keeps its comments and layout when `set` rewrites a copy. A new table gets its
+  own header, except inside an inline table, where it is an inline table too.
 
 #### `fill`
 
@@ -1508,9 +1508,11 @@ so the error names the pack. A row reads no file that the `[[storage.files]]` so
 refuses. `box` removes `[[mcp-servers]]` before Box Core reads the config. [profiles.md](profiles.md#mcp-servers)
 states how a server becomes an `[mcp.<name>]` table, and each skip reason.
 
-The reader is generic: `box` knows the MCP fields and the roles, not a harness. The code has one reader seam
-(`mcp::Reader`) with one variant. A pack key that selects another reader comes with the first
-reader that needs code.
+The reader is generic: `box` knows the MCP fields and the roles, not a harness. A row's `types` and
+`fields` are a `mcp::Shape`. `Shape::read` turns an entry into box's words before any check, and
+`Shape::write` turns what the import made of it back for the agent's copy. So each check, the ones for
+a vault credential included, sees all that the copy can hold. A field that has box's name, where the
+harness uses another, is one that the harness ignores: it reaches neither.
 
 Each target receives entries from the same parsed source snapshot used for detection.
 Later source rows win by server name before output is built, including the target of the winning

@@ -223,11 +223,13 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 | Key | What it does |
 | --- | --- |
 | `file` | Required. The file that holds the servers. It is a [path](profiles-reference.md#paths), and its name does not matter. |
-| `kind` | Required. `"json"` or `"toml"`. |
+| `kind` | Required. `"json"` or `"toml"`. A JSON file can hold comments and trailing commas. |
 | `key` | Required. The keys that lead to the table of servers, one for each level, such as `["mcp_servers"]`. A key can hold a placeholder. |
 | `env-var-locations` | Which server settings hold a variable, and how: each setting gets one of the roles below. `references` goes only on `command`, `args`, or `env`. |
 | `env-var-syntax` | How the agent writes a variable, with `NAME` where the name goes, such as `"${NAME}"`, or a list of forms, such as `["${NAME}", "$NAME"]`. A form like `$NAME`, with nothing after the name, takes no `:-default`. Required by `header-references` and `references`. With it, `box` also reads a key in the URL's query, such as `?api_key=${NAME}`. |
 | `command-prefix` | The text that starts a setting the agent runs as a command, such as `"!"`. `box` declares no server with such a setting. Needs `env-var-syntax`. |
+| `types` | For an agent that names its kinds of server differently: each `type` that it writes, with `stdio` or `http`, such as `{ local = "stdio", remote = "http" }`. See [An agent with its own names](#an-agent-with-its-own-names). |
+| `fields` | For an agent that names a setting differently: its name, with the name `box` reads, such as `{ environment = "env" }`. |
 | `target` | A file below a storage directory, such as `config/.claude.json`. Without it, the row declares servers but writes nothing into the agent's settings. |
 | `target-key` | Required with `target`. The key in `target` that holds the servers: a top-level key, such as `mcpServers`, or a list of keys, one for each level, such as `["projects", "${{ workspace }}", "mcpServers"]`. |
 | `when` | Read the file only when the condition holds, as in [`when`](profiles-reference.md#when). When it does not hold, the row adds nothing and leaves the stored file alone. |
@@ -256,6 +258,29 @@ The first three roles are for a server at a URL, and the last two for a server o
 its variables, and why it declares none for some, and
 [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
 has the fixes.
+
+### An agent with its own names
+
+`box` reads a server's `type`, `command`, `args`, `env`, `url`, `enabled`, and `disabled`. When your agent
+uses other names for them, `types` and `fields` say which:
+
+```toml
+[[mcp-servers]]
+file = "${{ home }}/.acme/settings.json"
+kind = "json"
+key = ["mcp"]
+target = "config/settings.json"
+target-key = "mcp"
+types = { local = "stdio", remote = "http" }   # "type": "local" is a server on your machine
+fields = { environment = "env" }               # the agent's name for env
+env-var-locations = { command = "references", args = "references", env = "references", headers = "header-references" }
+env-var-syntax = "{env:NAME}"
+```
+
+In `env-var-locations`, `command`, `args`, and `env` keep the names that `box` reads. In a row with `types` or
+`fields`, `command` can also be one list, of the program and its arguments. The agent's copy keeps the agent's
+names and that list. With `types`, an entry with another `type` or with none is no server, such as a timeout for
+all servers. It stays out of the box, with no line about it.
 
 ## Storage
 
@@ -291,7 +316,7 @@ optional = true
 | `when` | Copy only when the condition holds, as in [`when`](profiles-reference.md#when). |
 | `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. When the row's `when` stops holding, the copy stays in storage: while a file that `box` copied is still there, each `box run` and `box profile show` name it, with the path in storage to delete and, when the `when` is a `{ variable, equals }` on an input, the option that copies it again. They name nothing when the row's `source` has a placeholder with no value, such as an input that is not set: delete what is at the row's `target` in storage to take that copy out. |
 | `exclude` | Names that a folder copy leaves out, such as `["mcp.json"]`. Each is one file or folder name, with no `/` and no `*`, `?`, or `[`: a name is matched whole, not as a pattern, and without regard to case. The copy leaves out every entry of that name at any depth, on the first copy and on each `sync`. An `exclude` added to a row whose copy is already in storage does not delete what it names from the box: each `box run` and `box profile show` name the file it kept until you delete it in storage. Only on a row with `sync = true`, and not on a row with `kind`, `keep`, `set`, or `fill`. A source that is one file stops the run. |
-| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. |
+| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. A JSON file can hold comments and trailing commas. `box` writes the copy without them. |
 | `keep` | The values to copy, as a list of key lists. Without it, the whole file is copied. See [Copy only part of a settings file](#copy-only-part-of-a-settings-file). |
 | `fill` | `true` adds each `keep` value that the copy lacks, on every run. See [Add missing values on every run](#add-missing-values-on-every-run). |
 | `[[storage.files.set]]` | Rows of `key` and `value` that write a value into the copy on every run. See [Set a value in the copy on every run](#set-a-value-in-the-copy-on-every-run). |

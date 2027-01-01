@@ -3861,12 +3861,13 @@ struct McpRow<'a> {
     keys: Vec<String>,
     env_var_locations: BTreeMap<String, mcp::Role>,
     env_var_syntax: Option<mcp::Syntax>,
+    shape: mcp::Shape,
     target: Option<(String, Vec<String>)>,
     when: Option<&'a toml::Value>,
 }
 
 /// One `[[mcp-servers]]` row: its `file`, its `kind`, its `key` list, its `env-var-locations`, its
-/// `env-var-syntax`, and its `when`.
+/// `env-var-syntax`, its `types` and `fields`, and its `when`.
 fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     let row = row
         .as_table()
@@ -3880,6 +3881,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
                 | "env-var-locations"
                 | "env-var-syntax"
                 | "command-prefix"
+                | "types"
+                | "fields"
                 | "when"
                 | "target"
                 | "target-key"
@@ -3887,8 +3890,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     }) {
         return Err(format!(
             "`{at}` holds the unknown key `{key}`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`"
+             `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, `fields`, `target`, \
+             `target-key`, and `when`"
         ));
     }
     let forms = match row.get("env-var-syntax") {
@@ -3967,6 +3970,27 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
             env_var_locations.insert(field.clone(), role);
         }
     }
+    let words = |key: &str, known: &[&str]| -> Result<BTreeMap<String, String>, String> {
+        let refused = || {
+            let known = known.join(", ");
+            format!("`{at} {key}` is a table from the agent's names to box's; box's are {known}")
+        };
+        let table = row
+            .get(key)
+            .map(|table| table.as_table().ok_or_else(refused));
+        let entries = table.transpose()?.into_iter().flatten();
+        entries
+            .map(|(name, own)| match own.as_str() {
+                Some(own) if known.contains(&own) => Ok((name.clone(), own.to_string())),
+                _ => Err(refused()),
+            })
+            .collect()
+    };
+    let shape = mcp::Shape {
+        types: words("types", &["stdio", "http"])?,
+        // all but `type`, whose values `types` names
+        fields: words("fields", &mcp::KNOWN_FIELDS[1..])?,
+    };
     let file = string_field(row, "file", at)?.ok_or_else(|| format!("`{at}` needs `file`"))?;
     let kind = string_field(row, "kind", at)?
         .ok_or_else(|| format!("`{at}` needs `kind`, \"json\" or \"toml\""))?;
@@ -4020,6 +4044,7 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
         keys,
         env_var_locations,
         env_var_syntax,
+        shape,
         when: row.get("when"),
     })
 }
@@ -6013,6 +6038,7 @@ impl<S: Sources> Resolver<'_, S> {
                     active,
                     file: PathBuf::new(),
                     kind: written.kind,
+                    shape: written.shape,
                     key: Vec::new(),
                     env_var_locations: written.env_var_locations,
                     env_var_syntax: written.env_var_syntax,
@@ -6045,6 +6071,7 @@ impl<S: Sources> Resolver<'_, S> {
                 active,
                 file,
                 kind: written.kind,
+                shape: written.shape,
                 key: keys,
                 env_var_locations: written.env_var_locations,
                 env_var_syntax: written.env_var_syntax,
