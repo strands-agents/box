@@ -238,9 +238,9 @@ Policies that select directory opens by operation must use `enumerate` on both L
 
 When `[limits]` has no explicit settings, `monty` is `true`, `file-attributes` is `false`, MCP argument wildcards
 are disabled, MCP executable names are bare, the agent declares no `[[agent.ingress]]`,
-no egress destination has a backend, `[gateway] upgrade_http` is empty, the box ID is `box-` and 16 hexadecimal digits,
-every process leaves `file-watching` disabled and declares no `mach` table, and each telemetry target uses only the settings
-an earlier build reads,
+no egress destination has a backend, `[gateway] upgrade_http` is empty, no `[locations]` is declared,
+the box ID is `box-` and 16 hexadecimal digits, every process leaves `file-watching` disabled and
+declares no `mach` table, and each telemetry target uses only the settings an earlier build reads,
 configurations without process overrides retain version 21 when disabled and version 22 when enabled.
 These versions also require every process's `receive_mounts` array to be empty or omitted.
 An explicit process override requires record version 23.
@@ -276,15 +276,16 @@ A [`mach`](config.md#mach-services) table on any tool or local MCP server requir
 A `[limits]` table that sets `processes`, `memory`, `memory_soft`, or `cpu` requires record version 45.
 A [`credential` table](egress.md#several-credentials-on-one-route), a `secret.env` list, or a
 `required` key on a route or a remote MCP server requires record version 46.
+A box that declares [`[locations]`](config.md#locations) requires record version 47.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 
 To disable the experiment, change the global setting to `false`.
 Set `monty` to `true` before returning to a binary that supports only version 21.
 Remove all process overrides and `[limits]` settings, give each stdio MCP server its own
-program, set `file-attributes` to `false`, remove `file-watching` and `mach` from every process, remove
-`[gateway] upgrade_http`, and give each telemetry target only `env://` or `secret://` bearer
-settings before returning to a binary that supports only version 21.
+program, set `file-attributes` to `false`, remove `file-watching` and `mach` from every process,
+remove `[gateway] upgrade_http` and `[locations]`, and give each telemetry target only `env://` or
+`secret://` bearer settings before returning to a binary that supports only version 21.
 If MCP argument wildcards are enabled, replace the stars with concrete arguments and disable
 `argument_wildcards` on each server too.
 Replace each absolute MCP executable path with a bare program name that the server's `PATH`
