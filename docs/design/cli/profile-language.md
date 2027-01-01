@@ -281,6 +281,14 @@ exception: the load binds it to the folder of each file before the merge, so a `
   `box profile create` keeps the profile.
 - `storage.<dir>` in a tool table names the tool's own directory first
   ([Tool storage](#tool-storage)).
+- `run.code` is `<run directory>/code/<start>` (`lang::run_code`), a new name at each start, and only
+  a value of the agent's `env` names it. A value that names it and is kept also makes the folder and
+  its grants (`Storage::run_code`): `compile` adds it to the agent's `read`, `write`, and `exec`, and
+  to the `deny` of each tool and each stdio MCP server, and writes the `run_code_*` forbids. `box run`
+  makes the folder before the agent starts, and removes `code` when the run ends. `compile` refuses the
+  name for an agent under native filesystem policy, whose rules would keep it out. A process that
+  outlives its run keeps its grant on the old name, so it can't write what the next start runs
+  ([decisions.md](decisions.md#an-agent-runs-what-it-writes-only-in-a-folder-of-one-run)).
 - `cache` exists only in a tool table. It is `<workspace>/.cache/<name>` for a tool of the agent,
   and `<storage>/mcp-cache/<name>` for an MCP launcher ([Launcher packs](#launcher-packs)).
 - The `macos.*` names run `xcode-select` once per run, and only when a kept entry names one
@@ -629,6 +637,19 @@ with a top-level `command`, `dependency`, or `env` stops the load, and the error
 names `[agent]` and `[tool.<name>]`
 ([decisions.md](decisions.md#a-profile-uses-box-core-table-names)). A profile's top-level
 `[filesystem]` with a key other than `deny`, `deny_write`, or `when` stops it too.
+
+#### The agent's own server
+
+A value of the agent's `env` names `run.port`
+([the name](../../cli/packs-reference.md#the-agents-own-server)). It stays in the text as
+`lang::PORT_TO_PICK` until `compile_run` picks the port. On macOS `own_server::free_port` picks it, and Box
+Core opens it as `[agent] loopback_ports`. On Linux it is 0.
+
+The port is a random one below the ports that macOS gives outgoing connections, so no connection takes
+it between the pick and Box Core's hold, and no other program can know it before the run. The run holds
+a UDP socket of the same number until it ends, which no TCP bind conflicts with, so a second run that
+draws the port takes another one before the first run's server listens. A policy edit compiles the
+profile again and keeps the run's port, or the edit would need a restart.
 
 ### Tool packs
 
@@ -1136,8 +1157,8 @@ a name or a key from the workspace, such as `${{ workspace.dashed }}` in a `targ
   policy permits, whatever the grants say.
 - `box run` refuses a storage directory that is a link.
 - `box run` refuses a write grant in `~/.strands/box`
-  ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). Storage is the one
-  exception: a run can write its own storage directories.
+  ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). Two exceptions let an
+  agent write there: its storage directories, and its [`run.code`](#built-in-names) folder.
 
 ### Copies
 
@@ -1825,7 +1846,7 @@ records nothing. A file that an earlier box could write still stops the run, wit
 | A pack runs host code | A pack holds data, and `box` runs no program that a pack's input names. The one host program `box` runs for a pack is the fixed `/usr/bin/xcode-select -p`, for [`macos.developer_dir`](#the-developer-folder). A program that runs outside the box comes from a [plugin](plugins.md), which only the profile lists, or from the profile's own `[secret-source.<scheme>]`. An input of a plugin belongs to that plugin, so no pack and no other plugin declares it, and the profile's own source reads no input. |
 | A box plants a tool for a later run | A tool is skipped when its program, a helper, or a full path in a `#!` line of them lies in the workspace, the run's storage, `~/.strands/box`, or under a write grant of the run, as written, as real, or through a link on the way. A program that a tool starts from its own storage, such as the `rustc` that rustup starts, is not checked: project code the tool runs can change it for every project of the profile, the unit of isolation ([decisions.md](decisions.md#a-tool-owns-its-state-outside-the-workspace)). |
 | A script runs an interpreter with no grants | A `#!` line must name a tool table of the run, or the script is skipped. |
-| A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
+| A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`), except the agent's own [`run.code`](#built-in-names) folder, which no later run sees. |
 | A path escapes its root | The rules under [Values](#values). |
 | A storage path escapes storage | Each storage directory name is one plain path component, and a copy's `target` starts with a declared storage directory, then plain names. |
 | A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |

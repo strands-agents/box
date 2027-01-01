@@ -221,6 +221,9 @@ pub struct Process {
     /// The agent's `[[agent.ingress]]` entries, which Box Core validates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) ingress: Vec<toml::Table>,
+    /// The agent's own loopback ports, which a run with an own server picks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loopback_ports: Vec<u16>,
 }
 
 /// The `[tool.<name>.network]` table of one tool.

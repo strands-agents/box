@@ -18,7 +18,9 @@ use crate::compile::{Compiled, Instance, Run, compile};
 use crate::create::Discovery;
 use crate::create::{HostSources, process_env};
 use crate::error::Error;
-use crate::files::{create_real_directory, io_error, read_regular, remove_if_present};
+use crate::files::{
+    create_real_directory, io_error, read_regular, remove_box_written, remove_if_present,
+};
 use crate::host::{
     Host, box_home_base, canonical, canonicalize, default_box_home, resolved, tilde,
 };
@@ -357,6 +359,9 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// The agent's own port of the running box, which a compile during the run keeps.
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
+    pub(crate) own_port: Option<u16>,
     /// What earlier boxes could write, for a run that asks before it uses such a file.
     pub(crate) shared: Option<&'a Shared>,
 }
@@ -437,6 +442,22 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    let mut env = resolved.agent.env.values_mut();
+    if env.any(|value| value.contains(lang::PORT_TO_PICK)) {
+        #[cfg(target_os = "macos")]
+        let port = match settings.own_port {
+            Some(port) => port,
+            None => crate::own_server::free_port()?,
+        };
+        // On Linux the box has a loopback of its own, where a server can ask for any free port.
+        #[cfg(not(target_os = "macos"))]
+        let port = 0;
+        for value in resolved.agent.env.values_mut() {
+            *value = value.replace(lang::PORT_TO_PICK, &port.to_string());
+        }
+        #[cfg(target_os = "macos")]
+        resolved.agent.loopback_ports.push(port);
+    }
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -663,14 +684,17 @@ impl HeldBoxes {
         self.held.is_empty()
     }
 
-    /// Remove each held box. `removed` counts the removed folders, also when a removal fails.
+    /// Remove each held box, also after one that stays, and answer the first failure. `removed` counts
+    /// the removed folders.
     pub fn remove(self, removed: &mut usize) -> Result<(), Error> {
+        let mut result = Ok(());
         for (path, lock) in &self.held {
-            if remove_held(path, lock)? {
-                *removed += 1;
+            match remove_held(path, lock) {
+                Ok(gone) => *removed += usize::from(gone),
+                Err(error) => result = result.and(Err(error)),
             }
         }
-        Ok(())
+        result
     }
 }
 
@@ -1274,6 +1298,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    own_port: None,
                     shared: Some(&shared),
                 },
             )?;
@@ -1320,6 +1345,11 @@ impl Launcher {
                 self.claim_name(name, file)?;
             }
             prepare_tool_scratch(&resolved, &instance.directory)?;
+            // what a killed run left there; the end of this run reports what stays
+            let _ = remove_box_written(&instance.directory.join(lang::CODE));
+            if let Some(folder) = &compiled.storage.run_code {
+                create_real_directory(folder, &instance.directory)?;
+            }
             let Copied { not_copied, synced } =
                 copy_files(&compiled.storage, &instance.directory, home, base)?;
             let hooks = apply_hooks(&compiled.storage, &hooks, home)?;
@@ -1538,13 +1568,16 @@ pub(crate) fn prepare_tool_scratch(resolved: &Resolved, run: &Path) -> Result<()
         if process.env.get("TMPDIR").map(Path::new) != Some(folder.as_path()) {
             continue;
         }
-        create_real_directory(&folder, run)?;
-        let entries =
-            std::fs::read_dir(&folder).map_err(|source| io_error("list", &folder, source))?;
-        for entry in entries {
-            let entry = entry.map_err(|source| io_error("list", &folder, source))?;
-            remove_if_present(&entry.path())?;
+        if let Err(link @ Error::Symlink { .. }) = create_real_directory(&folder, run) {
+            return Err(link);
         }
+        match remove_box_written(&folder) {
+            // a program of a killed run still writes there
+            Err(Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            removed => _ = removed?,
+        }
+        create_real_directory(&folder, run)?;
     }
     Ok(())
 }
@@ -1981,6 +2014,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                own_port: None,
                 shared: None,
             },
         )?;
@@ -2335,8 +2369,14 @@ enum Hold {
     Running,
 }
 
-/// Remove the run folder `path` while `_held` holds its lock, so no box starts in it meanwhile.
-fn remove_held(path: &Path, _held: &Option<std::fs::File>) -> Result<bool, Error> {
+/// Remove the run folder `path` while `held` holds its lock, so no box starts in it meanwhile. With no
+/// lock, `path` can be a link, and nothing behind it goes.
+fn remove_held(path: &Path, held: &Option<std::fs::File>) -> Result<bool, Error> {
+    if held.is_some() {
+        for written in [lang::CODE, crate::tool::SCRATCH] {
+            remove_box_written(&path.join(written))?;
+        }
+    }
     remove_if_present(path)
 }
 
@@ -2779,6 +2819,9 @@ impl Launch {
                 },
             ))
         };
+        if let Err(error) = remove_box_written(&self.config.with_file_name(lang::CODE)) {
+            eprintln!("box: could not remove the code that the agent ran: {error}");
+        }
         if self.unused(*result.as_ref().unwrap_or(&ExitCode::FAILURE))
             && let Some(directory) = self.config.parent()
             && std::fs::remove_dir(directory.join("box")).is_ok()
@@ -3066,6 +3109,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    own_port: None,
                     shared: None,
                 },
             )

@@ -30,6 +30,8 @@ pub(super) struct ProfilePolicy {
     instance: Instance,
     protected: Vec<PathBuf>,
     config: String,
+    /// The agent's own port of this run, which each compile keeps so that `config` stays the same.
+    own_port: Option<u16>,
     text: String,
     /// The forbids in `text` that `box` writes for every box, which stay while policy is off.
     generated: String,
@@ -69,6 +71,7 @@ impl ProfilePolicy {
             instance,
             protected,
             config: run.compiled.box_toml.clone(),
+            own_port: run.resolved.agent.loopback_ports.first().copied(),
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
         }
@@ -114,6 +117,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                own_port: self.own_port,
                 shared: None,
             },
         )
@@ -399,6 +403,19 @@ pub(super) mod tests {
 
     impl Scene {
         pub(in crate::run) fn new() -> Self {
+            Self::named("[agent]\ncommand = [\"/usr/bin/true\"]\n", None)
+        }
+
+        /// A run of a profile whose agent starts its own server.
+        fn own_server() -> Self {
+            let pack = "[pack]\nname = \"served\"\nversion = 1\nkind = \"agent\"\n\
+                        [run]\ncommand = [\"/usr/bin/true\"]\n\
+                        [env]\nACME_PORT = \"${{ run.port }}\"\n";
+            Self::named("packs = [\"served\"]\n", Some(pack))
+        }
+
+        /// A run of a named profile with a policy file, `rest`, and the pack `served` when given.
+        fn named(rest: &str, pack: Option<&str>) -> Self {
             let root = tempfile::Builder::new()
                 .prefix("bx")
                 .tempdir_in("/tmp")
@@ -408,11 +425,13 @@ pub(super) mod tests {
             let folder = home.join(".strands/box/profiles/test");
             std::fs::create_dir_all(&workspace).unwrap();
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(
-                folder.join("profile.toml"),
-                "policies = [\"policy.dw\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n",
-            )
-            .unwrap();
+            if let Some(pack) = pack {
+                let served = home.join(".strands/box/packs/served");
+                std::fs::create_dir_all(&served).unwrap();
+                std::fs::write(served.join("pack.toml"), pack).unwrap();
+            }
+            let profile = format!("policies = [\"policy.dw\"]\n{rest}");
+            std::fs::write(folder.join("profile.toml"), profile).unwrap();
             std::fs::write(folder.join("policy.dw"), "").unwrap();
             let launcher = Launcher::from_host()
                 .home(home)
@@ -499,6 +518,33 @@ pub(super) mod tests {
             received(&reloads).contains("latest"),
             "the reload reads the file"
         );
+    }
+
+    /// **A policy edit in a run with its own server loads with no restart**: the watcher's compile
+    /// keeps the run's own port, so the configuration stays the run's and only the policy is new.
+    #[test]
+    fn a_policy_edit_in_a_run_with_its_own_server_needs_no_restart() {
+        let scene = Scene::own_server();
+        assert_eq!(
+            scene.profile.own_port.is_some(),
+            cfg!(target_os = "macos"),
+            "box picks a port, at random, where the agent shares the host's loopback"
+        );
+        assert_eq!(
+            scene.profile.compile(),
+            Ok(None),
+            "an unchanged profile compiles to the run's own configuration"
+        );
+        scene.save(
+            "policy.dw",
+            "@id(\"latest\") forbid (principal, action, resource);",
+        );
+        let pending = scene
+            .profile
+            .compile()
+            .expect("the edit compiles with no restart")
+            .expect("the edit is new");
+        assert!(pending.text.contains("latest"), "{}", pending.text);
     }
 
     /// **A profile file's folder that is removed and made again still reloads**, as a `git checkout`

@@ -447,7 +447,7 @@ class Runner(unittest.TestCase):
     def test_the_launch_layer_runs_each_check_as_its_profile_with_its_args(self):
         agents = self.root / "agents"
         agents.mkdir()
-        for agent in ("codex", "kiro-cli"):
+        for agent in ("codex", "kiro-cli", "opencode"):
             (agents / agent).write_text("#!/bin/sh\n")
             (agents / agent).chmod(0o755)
         # The stub's runs are all GREEN, so a check whose expect records a refusal differs.

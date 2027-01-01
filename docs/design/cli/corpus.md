@@ -90,7 +90,7 @@ each run, so a second run of the same profile on the host cannot be scored by mi
 The scripted layer runs on the corpus bench, `corpus.yml`, on GitHub-hosted macOS runners, with
 advisory ARM64 Linux runners beside them, on a schedule and on dispatch. It never runs on a pull
 request, and `CI Gate` does not need it. The `macos` job of `cli-test.yml` runs the `probe` launch check
-and starts Claude Code, Codex, and Kiro CLI under the profiles their starters make (`launch.toml`). The bench
+and starts Claude Code, Codex, OpenCode, and Kiro CLI under the profiles their starters make (`launch.toml`). The bench
 runs the cells that have a script. Each cell runs under the profile its `profile` field names,
 by default the `corpus` profile: the tool packs `box profile create` adds, `@box/npx`, and the corpus's own, with bash
 as the agent, and

@@ -327,10 +327,11 @@ box: Profiles
     packs @box/claude, @box/bedrock, @box/cargo, @box/git, @box/node, @box/npm, @box/pnpm, @box/yarn
 
 Starters:
-  claude  Claude Code
-  codex   Codex
-  kiro    Kiro CLI
-  pi      pi
+  claude    Claude Code
+  codex     Codex
+  kiro      Kiro CLI
+  opencode  OpenCode
+  pi        pi
 ```
 
 A profile that `box` can't read shows `! invalid:` and the reason. The list doesn't read the packs,
@@ -505,7 +506,7 @@ The `RULE` column names the rule that decided, by its `@id`
 The history also has a `policy` row each time the box installs a policy or refuses one, such as when
 you turn policy off or on, or apply a policy edit. Its `RESULT` is `installed` or `refused`, and its
 `RESOURCE` is `policy.dw`, or `policy off` while policy is off. While policy is off, the forbids
-`box` writes for every box still apply, and every other operation is a `permit` by rule
+that [`policy_off`](policies-reference.md#generated-policy) lists still apply, and every other operation is a `permit` by rule
 `policy_off`.
 
 ```text

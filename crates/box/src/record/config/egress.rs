@@ -219,24 +219,19 @@ pub(super) fn validate_egress_and_remote(
 /// The reserved name of the surrounding OS's loopback, which Box maps for the gateway and guards here.
 pub(crate) const HOST_LOOPBACK_NAME: &str = "host.box.internal";
 
-/// Refuse a secret on `host.box.internal` that names no port, or names a port that leads back to
-/// the agent: an `[[agent.ingress]]` `listen` port or `workload_port`.
+/// Refuse a secret on `host.box.internal` that names no port, or one of the
+/// [`agent_ports`](super::ProcessSpec::agent_ports), which leads back to the agent.
 pub(super) fn validate_host_loopback_secrets(
     egress: &BTreeMap<String, EgressEntry>,
     remote_mcp: &BTreeMap<String, EgressEntry>,
-    ingress: &[super::ingress::Ingress],
+    agent: Option<&super::ProcessSpec>,
 ) -> Result<(), ConfigError> {
     // A plain request to this name carries the real secret to whatever process holds the port
-    // (docs/design/decisions.md#a-secret-rides-only-tls), and an ingress port relays to the agent.
-    let agent_ports: Vec<u16> = ingress
-        .iter()
-        .flat_map(|entry| {
-            entry
-                .listen_address()
-                .map(|address| address.port())
-                .into_iter()
-                .chain([entry.workload_port])
-        })
+    // (docs/design/decisions.md#a-secret-rides-only-tls); an ingress port relays to the agent, and
+    // on macOS the agent's own server listens on a loopback port of the surrounding OS.
+    let agent_ports: BTreeMap<u16, &str> = agent
+        .into_iter()
+        .flat_map(super::ProcessSpec::agent_ports)
         .collect();
     for (origin, name, entry) in union_pairs(egress, remote_mcp) {
         if entry.credentials().next().is_none() || !entry.backends.is_empty() {
@@ -251,17 +246,16 @@ pub(super) fn validate_host_loopback_secrets(
             if !host.eq_ignore_ascii_case(HOST_LOOPBACK_NAME) {
                 continue;
             }
-            let reason = match port {
+            let reason = match port.map(|port| (port, agent_ports.get(&port))) {
                 None => format!(
                     "destination {destination:?} carries a secret to `{HOST_LOOPBACK_NAME}` with no \
                      port; name the port of the service, such as \"{HOST_LOOPBACK_NAME}:4259\""
                 ),
-                Some(port) if agent_ports.contains(&port) => format!(
-                    "destination {destination:?} carries a secret to port {port}, which an \
-                     `[[agent.ingress]]` entry uses, so the secret would reach the agent; use the \
-                     port of the service"
+                Some((port, Some(owner))) => format!(
+                    "destination {destination:?} carries a secret to port {port}, which {owner} \
+                     uses, so the secret would reach the agent; use the port of the service"
                 ),
-                Some(_) => continue,
+                Some((_, None)) => continue,
             };
             return Err(ConfigError::Credential {
                 host: origin.table(name),
@@ -5671,20 +5665,21 @@ mod tests {
     }
 
     /// A secret on `host.box.internal` needs a port, and the port may not lead back to the agent
-    /// through an `[[agent.ingress]]` entry; a route without a secret, or with a backend, is not
-    /// checked.
+    /// through an `[[agent.ingress]]` entry or one of its `loopback_ports`; a route without a
+    /// secret, or with a backend, is not checked.
     #[test]
     fn reserved_name_secret_port_not_ingress() {
-        let ingress = vec![crate::record::config::ingress::Ingress {
-            listen: "0.0.0.0:8080".to_string(),
-            workload_port: 8081,
-        }];
+        let agent: super::super::ProcessSpec = toml::from_str(
+            "command = [\"x\"]\nloopback_ports = [50123]\n\
+             [[ingress]]\nlisten = \"0.0.0.0:8080\"\nworkload_port = 8081",
+        )
+        .expect("an agent");
         let check = |destination: &str, rest: &str| {
             let fixture: Fixture = toml::from_str(&format!(
                 "[egress.local]\ndestinations = [\"{destination}\"]\n{rest}"
             ))
             .expect("test config parses");
-            validate_host_loopback_secrets(&fixture.egress, &BTreeMap::new(), &ingress)
+            validate_host_loopback_secrets(&fixture.egress, &BTreeMap::new(), Some(&agent))
         };
         let secret = "secret.ref = \"env://LOCAL_KEY\"\n";
         check("host.box.internal:4259", secret).expect("a service port is accepted");
@@ -5701,6 +5696,7 @@ mod tests {
             ("HOST.box.internal", "with no port"),
             ("host.box.internal:8080", "port 8080"),
             ("host.box.internal:8081/v1", "port 8081"),
+            ("host.box.internal:50123", "`[agent] loopback_ports`"),
         ] {
             let refusal = check(destination, secret)
                 .expect_err(destination)

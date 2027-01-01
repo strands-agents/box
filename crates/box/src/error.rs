@@ -96,6 +96,7 @@ impl Internal {
                     Code::B0112.into()
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::LoopbackPort { .. } => Code::B0705.into(),
                 SuperviseError::DirectoryStream { .. } => Code::B0125.into(),
                 SuperviseError::StreamCopy { .. } => Code::B1008.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
@@ -892,6 +893,10 @@ pub(crate) enum SuperviseError {
     #[error("workload process control failed: {reason}")]
     Ingress { reason: String },
 
+    /// One of the agent's `loopback_ports` is in use, or the box could not hold it.
+    #[error("{reason}")]
+    LoopbackPort { reason: String },
+
     /// Native filesystem policy could not be set up or kept running.
     #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
     #[error("workload process control failed: {reason}")]
@@ -1035,7 +1040,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 37] = [
+        let cases: [(BoxError, Kind); 38] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -1075,6 +1080,13 @@ mod tests {
                 }
                 .into(),
                 Code::B0704.into(),
+            ),
+            (
+                SuperviseError::LoopbackPort {
+                    reason: "the agent's own port 50123 is in use".into(),
+                }
+                .into(),
+                Code::B0705.into(),
             ),
             (
                 SuperviseError::AlsoShutdown {

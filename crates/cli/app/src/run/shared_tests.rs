@@ -591,6 +591,7 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
             observations: None,
             resources: None,
             install: None,
+            own_port: None,
             shared: Some(&shared),
         },
     );

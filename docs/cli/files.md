@@ -134,8 +134,8 @@ change it.
 Each profile has a storage folder, `~/.strands/box/storage/<profile>/default/`. The agent keeps its
 settings and sessions in its `agent/` folder there between runs. Every project the profile runs in
 shares it, and some agents keep their sign-in there too, so give it the same care as the agent's
-own settings folder. The agent can write to the folders in `agent/` and nowhere else in
-`~/.strands/box`. The rest of the storage folder holds what `box` keeps for the tools and MCP
+own settings folder. The agent can write to the folders in `agent/`, and nowhere else in
+`~/.strands/box` but the run's `code/` folder below. The rest of the storage folder holds what `box` keeps for the tools and MCP
 servers the agent runs.
 
 Beside `default/`, `.shared-files.json` holds your answers about
@@ -152,7 +152,8 @@ says which of your files come into storage, and when.
 Each run has a folder in `~/.strands/box/r/`, named by its box ID, such as `b-5b8e3d70c92f14ab`. It
 holds the settings and rules the run used (`box.toml` and `policy.dw`), a record of what the box
 allowed and stopped (`records.jsonl`), and the box's own state. The box ID lets you
-[run in the same box again](cli.md#run-in-the-same-box-again).
+[run in the same box again](cli.md#run-in-the-same-box-again). While the run lasts, `code/` can hold
+[what the agent unpacks and runs](packs-reference.md#let-the-agent-run-what-it-unpacks).
 
 [Terminal runs](cli.md#box-run) append the Box messages they receive, including warnings, to
 `box.log`. Only your account can read it, and it has no size limit. The agent's output stays on

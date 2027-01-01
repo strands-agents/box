@@ -121,6 +121,12 @@ name = "box-inherited-handles-probe"
 path = "tests/support/inherited_handles_probe.rs"
 required-features = ["test-support"]
 
+# The workload the macOS own-port tests run: it tries the binds and options an agent may try.
+[[bin]]
+name = "box-port-probe"
+path = "tests/support/port_probe.rs"
+required-features = ["test-support"]
+
 # Drives `close_inherited_descriptors` and its fallbacks
 # (`crates/box/src/bin/strands-box-sock-alias/close_descriptors.rs`, included here by path) from a
 # freshly spawned process, so wiping the descriptor table above stderr -- the very thing under

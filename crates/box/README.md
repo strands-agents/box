@@ -124,6 +124,7 @@ Both tables hold the same four fields, and a `[tool.<label>]` also holds `gramma
 | `filesystem` | The direct reach of this process's own filesystem calls |
 | `grammar` | `[tool.<label>]` only, and experimental: the tool grammar for the program the tool runs. It loads only when `[experimental-features] tool-grammars = true` |
 | `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers and the agent's port it relays them to; needs `ingress = true` in `[experimental-features]` |
+| `loopback_ports` | `[agent]` only: ports that the agent serves and calls itself on `127.0.0.1`, which no relay reaches |
 
 `tool_grammars.rs` pins the `tool-grammars` switch, the startup refusals, and the grammar action
 that decides a spawn of a bound program.

@@ -86,6 +86,7 @@ fixes keeps them in a README, linked here.
 - [`@box/claude`](../../resources/packs/claude/README.md): Claude Code
 - [`@box/codex`](../../resources/packs/codex/README.md): Codex
 - [`@box/kiro`](../../resources/packs/kiro/README.md): Kiro CLI
+- [`@box/opencode`](../../resources/packs/opencode/README.md): OpenCode
 - [`@box/pi`](../../resources/packs/pi/README.md): pi
 
 **Model providers**
@@ -94,7 +95,7 @@ fixes keeps them in a README, linked here.
 - `@box/bedrock-mantle`: Amazon Bedrock's OpenAI-compatible endpoint, for Codex
 - `@box/anthropic`: the Anthropic API
 - [`@box/claude-subscription`](../../resources/packs/claude-subscription/README.md): a claude.ai subscription, for Claude Code
-- `@box/openai`: the OpenAI API, for Codex
+- `@box/openai`: the OpenAI API, for Codex and OpenCode
 
 **Tools**
 

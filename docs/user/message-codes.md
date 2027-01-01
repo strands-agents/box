@@ -167,7 +167,7 @@ is what you intended.
 | `B0209` | note | A telemetry target receives each MCP tool call's arguments and output in clear text. | Remove `mcp_tool_calls` from the target's `include` unless it must receive them. See [a tool call](telemetry.md#a-tool-call). |
 | `B0210` | note | A process connects to the network directly, with no egress gateway, no network policy decision, and no credential injection. | Set `contain_egress = false` only for a program whose client cannot use a proxy. See [Network](mcp.md#network). |
 | `B0211` | note | Box gives a process with native egress no proxy and no certificate authority, so its client uses its own defaults. | No action when the program trusts its own roots. See [Network](mcp.md#network). |
-| `B0212` | warning | A process's write grant reaches a program it may run, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
+| `B0212` | warning | A process's write grant reaches a program it may run, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. If the path is in `~/.strands/box/r/<box-id>/code`, leave it: the agent [runs what it unpacks there](../cli/packs-reference.md#let-the-agent-run-what-it-unpacks). See [what is refused](config.md#what-is-refused). |
 | `B0213` | note | The policy runs in log-only mode, so each denial is recorded and the action goes ahead. | Use log-only mode only to trial a policy where it is acceptable that the policy protects nothing. See [log-only mode](policy.md#log-only-mode). |
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
@@ -222,6 +222,7 @@ is what you intended.
 | `B0702` | warning | Accepting a caller on a host listener failed, and the relay retries. | Read the reason in the text. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0703` | warning | The agent's port did not answer a relayed caller. | Make the agent listen on its `workload_port` on `127.0.0.1` or `0.0.0.0`. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0704` | error | An ingress listener could not be bound or relayed, so the box did not start or stopped. | Free the host address, or stop the process that already listens on the agent's port. See [`[[agent.ingress]]`](config.md#agentingress). |
+| `B0705` | error | One of the agent's loopback ports is in use, or the box could not hold it on every IPv4 address of the Mac, so the box did not start, or stopped. | Find the program that uses the port with `lsof -nP -iTCP:<port>` and stop it, or name another port. If nothing uses it, wait 30 seconds and run the box again. See [`loopback_ports`](config.md#loopback_ports). |
 
 <a id="b08"></a>
 
