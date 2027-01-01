@@ -21,6 +21,10 @@ pub struct Correlation {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     jsonrpc_request_id: Option<String>,
+    /// The Box-minted name of the shell call this work belongs to. Never serialized and never read
+    /// from a request, so it can't be sent across the broker protocol or set by a caller.
+    #[serde(skip)]
+    shell_call: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -110,6 +114,20 @@ impl Correlation {
         self
     }
 
+    /// Attach the name of the shell call this work belongs to. Only Box's trusted process calls
+    /// this, with a name it minted; a request can't supply one.
+    #[must_use]
+    pub fn shell_call(mut self, name: Option<&str>) -> Self {
+        self.shell_call = identifier(name);
+        self
+    }
+
+    /// The name of the shell call this work belongs to, if Box attached one.
+    #[must_use]
+    pub fn shell_call_name(&self) -> Option<&str> {
+        self.shell_call.as_deref()
+    }
+
     /// Prefer message context, and take the transport's parent when the message carries none.
     #[must_use]
     pub fn with_transport(mut self, transport: Self) -> Self {
@@ -118,6 +136,7 @@ impl Correlation {
             self.tracestate = transport.tracestate;
         }
         self.request_id = self.request_id.or(transport.request_id);
+        self.shell_call = self.shell_call.or(transport.shell_call);
         self
     }
 
@@ -214,6 +233,7 @@ impl Correlation {
         [
             ("strands.box.request.id", self.request_id.as_deref()),
             ("jsonrpc.request.id", self.jsonrpc_request_id.as_deref()),
+            ("strands.box.shell.call.id", self.shell_call.as_deref()),
         ]
         .into_iter()
         .filter_map(|(key, value)| identifier(value).map(|value| (key, value)))
@@ -322,6 +342,28 @@ mod tests {
             assert!(
                 serde_json::from_value::<Correlation>(raw).is_err(),
                 "{field} must be refused rather than dropped"
+            );
+        }
+    }
+
+    /// **A shell-call name never crosses the broker protocol**: it isn't serialized, so it can't
+    /// reach the box, and it can't be deserialized, so the box can't send one in.
+    #[test]
+    fn a_shell_call_name_is_never_serialized_or_read_from_the_wire() {
+        let call = "0123456789abcdef0123456789abcdef";
+        let correlation = Correlation::from_headers(Some(PARENT), None).shell_call(Some(call));
+        assert_eq!(correlation.shell_call_name(), Some(call));
+        assert_eq!(
+            correlation.attributes(),
+            vec![("strands.box.shell.call.id", call.into())]
+        );
+        let wire = serde_json::to_value(&correlation).unwrap();
+        assert_eq!(wire, serde_json::json!({ "traceparent": PARENT }));
+        for field in ["shell_call", "shell_call_id"] {
+            let raw = serde_json::json!({ field: call });
+            assert!(
+                serde_json::from_value::<Correlation>(raw).is_err(),
+                "{field} must be refused rather than read"
             );
         }
     }

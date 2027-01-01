@@ -189,7 +189,9 @@ async fn fetch_inner(
     routing: &EgressRouting,
     mut request: FetchRequest,
 ) -> Result<MontyObject, String> {
-    telemetry::Correlation::current().inject_http(&mut request.headers);
+    let correlation = telemetry::Correlation::current();
+    crate::run::broker::kernel::name_shell_call(&correlation, &mut request.headers);
+    correlation.inject_http(&mut request.headers);
     let ca = reqwest::Certificate::from_pem(&routing.ca_pem).map_err(|error| error.to_string())?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
