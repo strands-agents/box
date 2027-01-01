@@ -304,6 +304,8 @@ pub fn bring_in(
     let mut seen = BTreeSet::new();
     lines.retain(|line| seen.insert(line.clone()));
     resolved.optional_routes.own_providers = lines;
+    // after the routes of these providers, which take a saved key too
+    logins.leave_out(layers, resolved);
 }
 
 impl<S: Sources> Split<'_, S> {
