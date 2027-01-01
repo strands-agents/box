@@ -387,7 +387,7 @@ impl Drop for SigningHeaders {
 }
 
 /// The first `Content-Encoding` value, over every repeated header, naming a non-`identity` coding.
-pub(super) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&str> {
+pub(crate) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&str> {
     headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
