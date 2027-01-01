@@ -509,12 +509,17 @@ fn receive_listener(control: &UnixStream) -> io::Result<(OwnedFd, bool)> {
     message.msg_iovlen = 1;
     message.msg_control = ancillary.as_mut_ptr().cast();
     message.msg_controllen = size_of_val(&ancillary);
-    // SAFETY: recvmsg receives initialized writable buffers and close-on-exec descriptor ownership.
-    let received =
-        checked(
-            unsafe { libc::recvmsg(control.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) }
-                as libc::c_long,
-        )?;
+    let received = loop {
+        // SAFETY: recvmsg receives initialized writable buffers and close-on-exec descriptor ownership.
+        match checked(unsafe {
+            libc::recvmsg(control.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC)
+        } as libc::c_long)
+        {
+            // a stop and `SIGCONT` interrupt a receive with a timeout, also with no handler
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            received => break received?,
+        }
+    };
     let mut descriptors = Vec::new();
     let mut headers = 0;
     let mut malformed = false;

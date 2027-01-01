@@ -29,7 +29,6 @@ use crate::record::config::limits::{
 use crate::record::config::limits::{SHELL_TIMEOUT_GRACE, ShellLimits};
 use crate::record::config::{AuthoritySource, Record};
 use crate::record::layout::BoxRoot;
-use crate::run::broker::invalid_input;
 use crate::run::broker::mcp::DiscoveryRegistry;
 use crate::run::broker::program::{
     Chunk, DrainOutcome, InputRefusal, Program, ProgramControl, ProgramOutput,
@@ -41,6 +40,7 @@ use crate::run::broker::protocol::{
 };
 use crate::run::broker::reach::Reach;
 use crate::run::broker::shell::{EgressRouting, ShellSpec};
+use crate::run::broker::{invalid_input, send_within};
 use crate::run::credential::ProvisionedVariable;
 
 /// How many client connections may be in flight at once.
@@ -1296,10 +1296,10 @@ async fn finish_writer(pump: &mut ConnectionTask<io::Result<()>>) -> io::Result<
     let Some(mut task) = pump.task.take() else {
         return Ok(());
     };
-    match tokio::time::timeout(SERVE_IO_TIMEOUT, &mut task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Err(io::Error::other(error)),
-        Err(_) => {
+    match send_within(SERVE_IO_TIMEOUT, &mut task).await {
+        Some(Ok(result)) => result,
+        Some(Err(error)) => Err(io::Error::other(error)),
+        None => {
             task.abort();
             let _ = task.await;
             Err(timed_out("finish the transport writer"))
@@ -1413,12 +1413,12 @@ where
     use tokio::io::AsyncWriteExt as _;
 
     while let Some(outbound) = outbound.recv().await {
-        let written = tokio::time::timeout(io_timeout, async {
+        let written = send_within(io_timeout, async {
             write_frame(&mut writer, &outbound.frame).await?;
             writer.flush().await
         })
         .await
-        .map_err(|_| timed_out("write and flush a transport frame"))?;
+        .ok_or_else(|| timed_out("write and flush a transport frame"))?;
         drop(outbound.release);
         written?;
     }
@@ -1765,6 +1765,7 @@ fn timed_out(operation: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::broker::across_a_stop;
     use crate::run::broker::protocol::Stream;
 
     use std::path::{Path, PathBuf};
@@ -4612,6 +4613,49 @@ done"#;
                     .into_owned();
             }
         }
+    }
+
+    /// **A stop of the box costs a client no output**, also at the end of its connection, and one that never
+    /// reads still loses it in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_of_the_box_leaves_a_client_its_time_to_read() {
+        let blocked_pump = || {
+            let (writer, reader) = tokio::io::duplex(16);
+            let (queued, outbound) = tokio::sync::mpsc::channel(1);
+            let body = Body::Output {
+                stream: Stream::Stdout,
+                data: encode_payload(b"more than the client's socket holds"),
+            };
+            let frame = Frame {
+                version: PROTOCOL_VERSION,
+                program: 1,
+                body,
+            };
+            let sent = queued.try_send(OutboundFrame {
+                frame,
+                release: None,
+            });
+            assert!(sent.is_ok(), "the queue is empty");
+            (pump_frames(writer, outbound), reader)
+        };
+        let (pump, mut reader) = blocked_pump();
+        let sent = across_a_stop(pump, read_frame::<Frame, _>(&mut reader)).await;
+        sent.expect("the client reads the frame");
+
+        let local = tokio::task::LocalSet::new();
+        let (pump, mut reader) = blocked_pump();
+        let mut pump = ConnectionTask::new(local.spawn_local(pump));
+        let end = across_a_stop(
+            finish_writer(&mut pump),
+            read_frame::<Frame, _>(&mut reader),
+        );
+        let sent = local.run_until(end).await;
+        sent.expect("the client reads the frame at the end of its connection");
+
+        let (pump, _reader) = blocked_pump();
+        let blocked = tokio::time::Instant::now();
+        assert_eq!(pump.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(blocked.elapsed().as_secs(), SERVE_IO_TIMEOUT.as_secs());
     }
 
     #[test]

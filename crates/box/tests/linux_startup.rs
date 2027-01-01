@@ -4,12 +4,16 @@
 
 #[path = "support/bounded_output.rs"]
 mod bounded_output;
+#[path = "support/descendants.rs"]
+mod descendants;
 #[path = "support/fixture.rs"]
 mod fixture;
 
 use std::ffi::{OsStr, OsString};
+use std::net::TcpListener;
 use std::os::unix::ffi::OsStringExt;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const LEGACY_OPT_IN: &str = "EXPERIMENTAL_LINUX_SUPPORT";
 const X86_OPT_IN: &str = "EXPERIMENTAL_X86_SUPPORT";
@@ -143,6 +147,53 @@ fn linux_workload_runs_without_startup_opt_ins() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"linux-startup-ok\n");
+}
+
+/// **A run that is paused and continued while it starts goes on with its start**, in a box that also
+/// waits for ingress.
+#[test]
+fn a_start_goes_on_after_a_pause() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let configured = fixture::Request::with_config(
+        "linux-paused-start",
+        "permit(principal, action, resource);",
+        &format!(
+            "[[agent.ingress]]\nlisten = \"127.0.0.1:{port}\"\nworkload_port = 8080\n\
+             [experimental-features]\ningress = true\n"
+        ),
+    )
+    .expect();
+    let mut command = configured.command_for("/bin/bash");
+    command.args(["-c", "printf 'linux-startup-ok\n'"]);
+    let mut run = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while run.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            run.kill().unwrap();
+            panic!("the run did not end in 60 seconds");
+        }
+        for signal in [libc::SIGSTOP, libc::SIGCONT] {
+            for process in [vec![run.id()], descendants::descendants(run.id())].concat() {
+                // SAFETY: a signal to a process that this test started.
+                unsafe { libc::kill(process as i32, signal) };
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let output = run.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, b"linux-startup-ok\n", "{stderr}");
 }
 
 #[test]

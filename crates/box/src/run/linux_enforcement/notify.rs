@@ -231,8 +231,15 @@ pub(super) fn receive_handles(socket: &UnixStream, count: usize) -> io::Result<V
     // SAFETY: recvmsg receives live, aligned buffers. Header bounds precede descriptor reads.
     // SCM_RIGHTS supplies fresh descriptors, each transferred once into OwnedFd for error-path cleanup.
     unsafe {
-        let received = libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC);
-        checked(received as i32)?;
+        let received = loop {
+            match checked(
+                libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) as i32,
+            ) {
+                // a stop and `SIGCONT` interrupt a receive with a timeout, also with no handler
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                received => break received?,
+            }
+        };
         let mut handles = Vec::new();
         let mut headers = 0;
         let mut malformed = false;
@@ -594,6 +601,28 @@ mod tests {
         // SAFETY: F_GETFD takes no pointer argument; receive_handles checked the descriptor count.
         let flags = checked(unsafe { libc::fcntl(handles[0].as_raw_fd(), libc::F_GETFD) }).unwrap();
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    /// **A signal does not end the wait for a handoff**, as a pause of the run and `SIGCONT` would.
+    #[test]
+    fn a_signal_does_not_end_the_wait_for_a_handoff() {
+        use std::os::unix::thread::JoinHandleExt as _;
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: an empty handler without SA_RESTART, for a signal that no other test uses.
+        unsafe {
+            let mut action: libc::sigaction = zeroed();
+            action.sa_sigaction = nothing as *const () as usize;
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+        }
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let wait = std::thread::spawn(move || receive_handles(&receiver, 1));
+        for _ in 0..50 {
+            // SAFETY: the thread is not joined yet.
+            unsafe { libc::pthread_kill(wait.as_pthread_t(), libc::SIGUSR2) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        transfer(&sender, &[sender.as_raw_fd()]).unwrap();
+        assert_eq!(wait.join().unwrap().unwrap().len(), 1);
     }
     struct Listener {
         descriptor: OwnedFd,

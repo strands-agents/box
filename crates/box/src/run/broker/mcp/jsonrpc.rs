@@ -11,6 +11,7 @@ use crate::run::broker::host::OutboundFrame;
 use crate::run::broker::protocol::{
     Body, Frame, MAX_CHUNK_BYTES, PROTOCOL_VERSION, ProgramId, Stream, encode_payload,
 };
+use crate::run::broker::send_within;
 
 /// The largest magnitude at which every JSON reader holds an integer exactly (RFC 8259, section 6).
 const MAXIMUM_EXACT_INTEGER: u64 = (1 << 53) - 1;
@@ -93,7 +94,7 @@ pub(super) async fn emit_text(
     let mut chunks = bytes.chunks(MAX_CHUNK_BYTES).peekable();
     while let Some(chunk) = chunks.next() {
         let final_release = chunks.peek().is_none().then(|| release.take()).flatten();
-        tokio::time::timeout(
+        send_within(
             MCP_BROKER_IO_TIMEOUT,
             frames.send(OutboundFrame {
                 frame: Frame {
@@ -108,7 +109,7 @@ pub(super) async fn emit_text(
             }),
         )
         .await
-        .map_err(|_| {
+        .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "the MCP client output timed out",
@@ -128,7 +129,18 @@ pub(super) async fn emit_text(
 mod tests {
     use serde_json::{Value, json};
 
-    use super::is_request_id;
+    use super::{emit_text, is_request_id};
+    use crate::run::broker::across_a_stop;
+
+    /// **A stop of the box costs a client no MCP reply** that waits behind other output.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_of_the_box_leaves_a_queued_reply_its_time() {
+        let (frames, mut queue) = tokio::sync::mpsc::channel(1);
+        let first = emit_text(&frames, 1, b"first", None).await;
+        first.expect("the queue is empty");
+        let sent = across_a_stop(emit_text(&frames, 1, b"second", None), queue.recv()).await;
+        sent.expect("the queue takes the second reply");
+    }
 
     #[test]
     fn a_request_id_is_a_string_or_an_integer_every_reader_holds_exactly() {

@@ -23,6 +23,7 @@ use super::server::{
     MCP_BROKER_IO_TIMEOUT, MCP_DISCOVERY_RESPONSE_TIMEOUT, RunningMcpServer, read_server_frame,
     single_line, validate_initialize_result,
 };
+use crate::run::broker::send_within;
 use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, McpToolCallRecord};
 
 mod protocol_2026_07_28;
@@ -549,8 +550,8 @@ async fn read_server_frames(
     loop {
         let frame = read_server_frame(&mut stdout).await;
         let stopped = frame.is_err();
-        let sent = tokio::time::timeout(MCP_BROKER_IO_TIMEOUT, frames.send(frame)).await;
-        if !matches!(sent, Ok(Ok(()))) || stopped {
+        let sent = send_within(MCP_BROKER_IO_TIMEOUT, frames.send(frame)).await;
+        if !matches!(sent, Some(Ok(()))) || stopped {
             break;
         }
     }
@@ -818,7 +819,7 @@ async fn answer_closed_connection(exchange: &mut Exchange<'_>) {
     );
     // One limit for all the answers, so a client that reads slowly cannot hold the close open.
     let answers = answer_waiting_requests(exchange, &message);
-    let _ = tokio::time::timeout(MCP_BROKER_IO_TIMEOUT, answers).await;
+    let _ = send_within(MCP_BROKER_IO_TIMEOUT, answers).await;
 }
 
 /// Answer each request in flight with `message`, and return whether there was one to answer.

@@ -161,8 +161,9 @@ cd ~/src/my-app
 box run claude
 ```
 
-`box` shows a loading display until Claude Code is ready, and then Claude Code starts with an
-[activity banner](cli.md#the-activity-banner) below it. Press **Ctrl+]** to expand the banner.
+`box` shows a loading display until Claude Code is ready, and then Claude Code starts. Press
+**Ctrl+]** at any time to open the [activity view](cli.md#the-activity-view), and press it again to
+go back to Claude Code.
 
 If you already use Claude Code in this project, it goes straight to the prompt, because `box`
 brings in your finished onboarding and your answer to the folder trust question. Otherwise Claude
@@ -180,7 +181,7 @@ Now watch the box work. Ask Claude Code to create `hello.txt` with the word hi i
 if it asks. The file shows up in `~/src/my-app`. Then ask Claude Code to run
 `echo hi > ~/outside.txt` in its shell, and say yes if it asks. The box stops that command, and
 Claude Code tells you it couldn't write the file. Press **Ctrl+]** to see the denial in the
-banner. If Claude Code uses its own Write tool instead, the box stops that too, but the banner
+activity view. If Claude Code uses its own Write tool instead, the box stops that too, but the view
 doesn't show it ([The box](how-box-works.md#the-box) says why).
 
 Quit Claude Code with `/exit` to end the run. `box` then shows any messages saved during the run,

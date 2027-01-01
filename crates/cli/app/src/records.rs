@@ -79,7 +79,7 @@ impl Decision {
     }
 
     /// A row for the box installing or refusing a policy, at startup or on a reload, such as the
-    /// activity banner turning policy off or on. Other control records are left out.
+    /// activity view turning policy off or on. Other control records are left out.
     fn from_policy_change(span: &Value) -> Option<Self> {
         let result = match attribute(span, "strands.box.control.operation")? {
             "policy_installed" => "installed",
@@ -253,7 +253,7 @@ pub(crate) fn show(
     }
 }
 
-/// One decision a run's records hold, as the activity banner restores it at startup.
+/// One decision a run's records hold, as the activity view restores it at startup.
 pub(crate) struct SavedDecision<'a> {
     pub(crate) time: Option<std::time::SystemTime>,
     pub(crate) permitted: bool,

@@ -40,4 +40,35 @@ fn invalid_input(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
+/// Wait for `send` up to `limit`, and return `None` after it. A stop of this process, as between Ctrl+Z and
+/// `fg`, uses up one tenth of the limit at most, so a client that stopped too still gets its time to read.
+async fn send_within<T>(limit: std::time::Duration, send: impl Future<Output = T>) -> Option<T> {
+    const STEPS: u32 = 10;
+    tokio::pin!(send);
+    for _ in 0..STEPS {
+        if let Ok(sent) = tokio::time::timeout(limit / STEPS, &mut send).await {
+            return Some(sent);
+        }
+    }
+    None
+}
+
 pub(crate) use host::BrokerHost;
+
+/// What `send` gives when this process stops in the middle of it, and `read` comes only after the stop.
+#[cfg(test)]
+async fn across_a_stop<T: std::fmt::Debug>(send: impl Future<Output = T>, read: impl Future) -> T {
+    tokio::pin!(send);
+    for stop in [
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(60),
+    ] {
+        tokio::time::advance(stop).await;
+        tokio::select! {
+            biased;
+            sent = &mut send => panic!("the send did not wait for the read: {sent:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    tokio::join!(send, read).0
+}

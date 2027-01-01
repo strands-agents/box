@@ -385,31 +385,3 @@ fn a_home_workspace_is_refused_before_the_agent_is_checked() {
     assert!(message.contains("is your home folder"), "{message}");
     assert!(message.contains("cd into a project folder"), "{message}");
 }
-
-#[test]
-fn the_last_banner_flag_wins_and_no_flag_leaves_the_choice_to_the_files() {
-    for (args, expected) in [
-        (&[][..], None),
-        (&["--banner"][..], Some(true)),
-        (&["--no-banner"][..], Some(false)),
-        (&["--banner", "--no-banner"][..], Some(false)),
-        (&["--no-banner", "--banner"][..], Some(true)),
-    ] {
-        let parsed = Cli::try_parse_from(["box", "run", "claude"].iter().chain(args))
-            .expect("the flags parse");
-        let Command::Run {
-            banner, no_banner, ..
-        } = parsed.command
-        else {
-            panic!("a run");
-        };
-        assert_eq!(flag(banner, no_banner), expected, "{args:?}");
-    }
-}
-
-#[test]
-fn box_run_hands_the_flag_choice_to_its_launcher() {
-    for banner in [None, Some(true), Some(false)] {
-        assert_eq!(run_launcher(banner).banner_flag(), banner);
-    }
-}

@@ -390,11 +390,12 @@ done"#;
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        let mut wait = |needle: &str| {
+        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
+        let mut wait = |needle: &str, view: bool| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) {
+                if text.contains(needle) && screen.screen().alternate_screen() == view {
                     return text;
                 }
                 let bytes = received
@@ -403,7 +404,7 @@ done"#;
                 screen.process(&bytes);
             }
         };
-        wait("READY");
+        wait("READY", false);
         let mut request = 0;
         let mut keys = input.try_clone().unwrap();
         let mut check = |outcome: &str| {
@@ -411,7 +412,7 @@ done"#;
             writeln!(keys, "{request}").unwrap();
             format!("{outcome} {request} ")
         };
-        let first = wait(&check("DENIED"));
+        let first = wait(&check("DENIED"), false);
         let pid = first
             .lines()
             .find_map(|line| line.strip_prefix("DENIED 1 "))
@@ -442,25 +443,40 @@ done"#;
             &profile_path,
             &profile.replace("policy.dw", "rules/extra.dw"),
         );
-        wait("UPDATE READY");
-        wait(&check("DENIED"));
-        input.write_all(b"\x1b\x12").unwrap();
-        wait("POLICY RELOADED");
-        wait(&check("OK"));
+        input.write_all(b"\x1d").unwrap();
+        wait("UPDATE READY", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("DENIED"), false);
+        input.write_all(b"\x1d\x1b\x12").unwrap();
+        wait("POLICY RELOADED", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
         edit(&nested, &deny);
-        wait("UPDATE READY");
-        wait(&check("OK"));
-        input.write_all(b"\x1b\x12").unwrap();
-        wait("POLICY RELOADED");
+        input.write_all(b"\x1d").unwrap();
+        wait("UPDATE READY", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
+        input.write_all(b"\x1d\x1b\x12").unwrap();
+        wait("POLICY RELOADED", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
         let outcome = check("DENIED");
-        assert!(wait(&outcome).contains(&format!("{outcome}{pid}")));
+        assert!(wait(&outcome, false).contains(&format!("{outcome}{pid}")));
         edit(&nested, "invalid policy");
-        wait("POLICY ON (update failed)");
-        wait(&check("DENIED"));
+        input.write_all(b"\x1d").unwrap();
+        wait("POLICY ON (update failed)", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("DENIED"), false);
         assert_eq!(snapshot(), original);
-        input.write_all(b"\x1c").unwrap();
-        wait("POLICY OFF");
-        wait(&check("OK"));
+        input.write_all(b"\x1d\x1c").unwrap();
+        wait("POLICY OFF", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("READY", false);
+        wait(&check("OK"), false);
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -490,7 +506,8 @@ done"#;
 
 /// **Policy off keeps the rules `box` writes**: with a profile policy that permits everything, the
 /// box's shell cannot append to the profile's `policy.dw` with policy on or off, so a run cannot
-/// plant rules that the next run loads.
+/// plant rules that the next run loads. `box` says that policy is off on the way back to the agent, and at
+/// the end.
 #[test]
 fn policy_off_still_refuses_a_write_to_the_profiles_policy() {
     use std::io::{Read as _, Write as _};
@@ -547,11 +564,12 @@ done"#,
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 120, 0);
-        let mut wait = |needle: &str| {
+        // Waits for `needle` on the agent's screen, or on the activity view when `view` is set.
+        let mut wait = |needle: &str, view: bool| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
-                if text.contains(needle) {
+                if text.contains(needle) && screen.screen().alternate_screen() == view {
                     return;
                 }
                 let bytes = received
@@ -560,13 +578,18 @@ done"#,
                 screen.process(&bytes);
             }
         };
-        wait("READY");
+        wait("READY", false);
         writeln!(input, "1").unwrap();
-        wait("REFUSED 1");
-        input.write_all(b"\x1c").unwrap();
-        wait("POLICY OFF");
+        wait("REFUSED 1", false);
+        input.write_all(b"\x1d\x1c").unwrap();
+        wait("POLICY OFF", true);
+        input.write_all(b"\x1d").unwrap();
+        wait("POLICY OFF  To turn it on again", true);
+        wait("READY", false);
         writeln!(input, "2").unwrap();
-        wait("REFUSED 2");
+        wait("REFUSED 2", false);
+        writeln!(input, "quit").unwrap();
+        wait("box: policy was off when this run ended", false);
     }));
     let _ = input.write_all(b"quit\n");
     let output = wait_for_output(child);
@@ -580,6 +603,7 @@ done"#,
 
 fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File) {
     use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
 
     let size = nix::pty::Winsize {
@@ -589,6 +613,11 @@ fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File
         ws_ypixel: 0,
     };
     let pair = nix::pty::openpty(Some(&size), None).unwrap();
+    // a run that holds this end of its own terminal never sees it close
+    let flags = nix::libc::FD_CLOEXEC;
+    // SAFETY: the flags of an open descriptor.
+    let set = unsafe { nix::libc::fcntl(pair.master.as_raw_fd(), nix::libc::F_SETFD, flags) };
+    assert_eq!(set, 0);
     let slave = std::fs::File::from(pair.slave);
     command
         .env("TERM", "xterm-256color")
@@ -609,10 +638,396 @@ fn spawn_at_terminal(mut command: Command, typed: &str) -> (Child, std::fs::File
     (command.spawn().unwrap(), master)
 }
 
-/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal with the banner on. Wait
-/// for each of `needles` in order on the screen, then send a line so the script can finish. Return
-/// the screen as it was when the last needle appeared.
-fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> String {
+/// An agent that draws on a screen of its own, also when it ends, and writes to `ticks` each second until
+/// it reads a line.
+const FULL_SCREEN: &str = r#"
+trap 'printf "\033[2J\033[HREDRAWN"' WINCH
+trap 'printf "\033[?1049hBYE"; exit' TERM
+printf '\033[?1049h\033[?1000;1006hREADY'
+while ! IFS= read -r -t 1 line; do echo >> ticks; done
+printf '\033[?1000;1006;1049lGOT %s\n' "$line"
+"#;
+
+/// An agent that writes below what the terminal holds, and says when it gets another window.
+const IN_LINE: &str = r#"
+trap 'echo RESIZED' WINCH
+echo READY
+while ! IFS= read -r -t 1 line; do :; done
+echo "GOT $line"
+"#;
+
+/// An agent that prints colors and two-byte characters without a break.
+const FLOOD: &str = r#"
+line=$(printf '\033[31m\303\251x%.0s' {1..1000})
+echo READY
+while :; do echo "$line"; done
+"#;
+
+/// An interactive shell at a terminal, with a run in it.
+struct RunInAShell {
+    scene: Scene,
+    shell: Child,
+    input: std::fs::File,
+    received: std::sync::mpsc::Receiver<Vec<u8>>,
+    screen: vt100::Parser,
+    written: Vec<u8>,
+    /// What the terminal answers, and when: like a slow connection, a while later and in order.
+    answers: std::sync::mpsc::Sender<(Instant, String)>,
+    answers_after: Duration,
+}
+
+impl RunInAShell {
+    /// Start `agent` by `<before> box run`. In a `nested` one, `agent` is the job of an interactive shell in
+    /// the box, so the keys go to another group than the session's own, and that shell goes on when it sees
+    /// its job stop. A Linux box refuses a shell its jobs, so there `agent` always leads its session.
+    fn start(before: &str, agent: &str, nested: bool) -> Self {
+        use std::io::{Read as _, Write as _};
+
+        let scene = Scene::new();
+        let file = scene.workspace().join("agent.sh");
+        std::fs::write(&file, agent).unwrap();
+        let file = file.display();
+        let script = if nested && cfg!(target_os = "macos") {
+            format!(r#"exec "$BASH" --noprofile --norc -ic "\"\$BASH\" '{file}'; :""#)
+        } else {
+            format!(r#"exec "$BASH" '{file}'"#)
+        };
+        let mut shell = scene.process(Path::new("/bin/bash"));
+        shell
+            .args(["--noprofile", "--norc", "-i"])
+            .current_dir(scene.workspace())
+            .env("PS1", "shell> ")
+            .env("BOX", env!("CARGO_BIN_EXE_box"))
+            .env("SCRIPT", script);
+        let (shell, input) = spawn_at_terminal(shell, "");
+        let mut output = input.try_clone().unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 8192];
+            while let Ok(count) = output.read(&mut bytes) {
+                if count == 0 || send.send(bytes[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut terminal = input.try_clone().unwrap();
+        let (answers, owed) = std::sync::mpsc::channel::<(Instant, String)>();
+        std::thread::spawn(move || {
+            for (at, answer) in owed {
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                let _ = terminal.write_all(answer.as_bytes());
+            }
+        });
+        let mut run = Self {
+            scene,
+            shell,
+            input,
+            received,
+            screen: vt100::Parser::new(40, 200, 0),
+            written: Vec::new(),
+            answers,
+            answers_after: Duration::from_millis(100),
+        };
+        run.step("", "shell> ", false);
+        let line = format!("{before} \"$BOX\" run probe -- -c \"$SCRIPT\"\n");
+        let drawn = if agent.contains("READY") {
+            "READY"
+        } else {
+            "Starting probe"
+        };
+        run.step(&line, drawn, agent == FULL_SCREEN);
+        run
+    }
+
+    /// Type `keys` and wait for `needle`, on a screen of the agent or of `box` when `own_screen` is set.
+    fn step(&mut self, keys: &str, needle: &str, own_screen: bool) {
+        use std::io::Write as _;
+
+        self.input.write_all(keys.as_bytes()).unwrap();
+        self.receive(needle, |run| {
+            let screen = run.screen.screen();
+            let text = screen.contents();
+            let is_there = text.contains(needle) && screen.alternate_screen() == own_screen;
+            let mouse = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+            assert!(!is_there || mouse == own_screen, "{text}");
+            is_there
+        });
+    }
+
+    /// Press Ctrl+Z, and wait until the shell says that the run stopped, also where it said so before. `box`
+    /// drops what is typed earlier, with the answers that the terminal still owes the agent.
+    fn pause(&mut self) {
+        self.step_anew("\x1a", "Stopped");
+    }
+
+    /// Type `keys` and wait for a `needle` that comes after them, also where one is on the screen already.
+    fn step_anew(&mut self, keys: &str, needle: &str) {
+        let before = self.written.len();
+        self.step(keys, needle, false);
+        self.receive(needle, |run| {
+            String::from_utf8_lossy(&run.written[before..]).contains(needle)
+        });
+    }
+
+    fn receive(&mut self, needle: &str, is_there: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !is_there(self) {
+            let text = self.screen.screen().contents();
+            // output without an end always has more to receive
+            assert!(Instant::now() < deadline, "no {needle:?}:\n{text}");
+            let bytes = self
+                .received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
+            for byte in bytes {
+                self.written.push(byte);
+                self.screen.process(&[byte]);
+                // where is the cursor?
+                if self.written.ends_with(b"\x1b[6n") {
+                    let (row, column) = self.screen.screen().cursor_position();
+                    let answer = format!("\x1b[{};{}R", row + 1, column + 1);
+                    let at = Instant::now() + self.answers_after;
+                    self.answers.send((at, answer)).unwrap();
+                }
+            }
+        }
+    }
+
+    fn ticks(&self) -> usize {
+        std::fs::read(self.scene.workspace().join("ticks")).map_or(0, |text| text.len())
+    }
+
+    /// The command lines of `box` and its agent, which both name the workspace.
+    fn left(&self) -> Vec<String> {
+        let workspace = self.scene.workspace().display().to_string();
+        let listed = Command::new("ps")
+            .args(["-axww", "-o", "command="])
+            .output();
+        let listed = stdout(&listed.expect("ps runs"));
+        let left = listed.lines().filter(|line| line.contains(&workspace));
+        left.map(str::to_string).collect()
+    }
+}
+
+/// A failed test leaves no stopped run behind.
+impl Drop for RunInAShell {
+    fn drop(&mut self) {
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
+    }
+}
+
+/// **Ctrl+Z gives the user their shell, and `fg` the agent**, also from the open activity view. Meanwhile
+/// the agent does nothing, also after `bg`, and it finds its screen and its keys again. When policy is off,
+/// the user reads so after `fg`, and not at the pause.
+#[test]
+fn ctrl_z_pauses_the_run_until_fg() {
+    let mut run = RunInAShell::start("", FULL_SCREEN, true);
+    run.pause();
+    run.step("clear; echo away-$((40+2))\n", "away-42", false);
+    let before = run.ticks();
+    let stopped = r#"until [ -n "$(jobs -s)" ]; do sleep 0.1; done"#;
+    run.step(&format!("bg; {stopped}; clear; jobs\n"), "Stopped", false);
+    assert_eq!(run.ticks(), before, "the agent went on while it was paused");
+    // soon after `bg`, which has not stopped the run again
+    run.step("bg; sleep 0.1; fg\n", "REDRAWN", true);
+    run.step("\x1d", "Policy File", true);
+    run.step("\x1c", "POLICY OFF", true);
+    let told = |run: &RunInAShell| {
+        String::from_utf8_lossy(&run.written).contains("POLICY OFF  To turn it on again")
+    };
+    run.pause();
+    run.step("clear; echo away-$((50+1))\n", "away-51", false);
+    assert!(!told(&run));
+    run.step("fg\n", "REDRAWN", true);
+    assert!(told(&run));
+    run.step("hello!\n", "GOT hello", false);
+    run.step("", " ended", false);
+    run.step("echo status-$?\n", "status-0", false);
+}
+
+/// **An agent without a screen of its own draws once after a pause**: when it continues, or else for a
+/// change of its window. A second drawing would clear the shell's lines above it.
+#[test]
+fn a_pause_makes_an_agent_that_draws_in_line_draw_once() {
+    let draws = format!("trap 'echo CONTINUED' CONT\n{IN_LINE}");
+    // as a spinner does, which is no new screen
+    let spins = format!("trap 'printf SPIN' CONT\n{IN_LINE}");
+    for (agent, drawn, other) in [
+        (&draws, "CONTINUED", "RESIZED"),
+        (&spins, "RESIZED", "CONTINUED"),
+    ] {
+        let mut run = RunInAShell::start("", agent, false);
+        // two signals that continue an agent can arrive as one by chance
+        for _ in 0..4 {
+            run.pause();
+            run.step("clear; fg\n", drawn, false);
+            std::thread::sleep(Duration::from_secs(1));
+            run.step("typed", "typed", false);
+            let text = run.screen.screen().contents();
+            assert!(!text.contains(other), "{text}");
+            if *agent == draws {
+                assert_eq!(text.matches(drawn).count(), 1, "{text}");
+            }
+        }
+        run.step("\n", "GOT typed", false);
+    }
+}
+
+/// **What the agent wrote before a pause is no drawing after it**, so an agent that draws only for a change of
+/// its window still does.
+#[test]
+fn an_agent_draws_again_after_a_pause_that_cut_its_output() {
+    // it writes each second between the first pause and the second
+    let agent = r#"
+trap 'echo RESIZED' WINCH
+trap 'pauses=$((pauses + 1))' CONT
+echo READY
+while ! IFS= read -r -t 1 line; do if [ "$pauses" = 1 ]; then echo late; fi; done
+echo "GOT $line"
+"#;
+    let mut run = RunInAShell::start("", agent, false);
+    run.pause();
+    run.step("clear; fg\n", "late", false);
+    // `box` reads nothing of the agent while it waits for this
+    run.answers_after = Duration::from_millis(2500);
+    run.pause();
+    run.step_anew("clear; fg\n", "RESIZED");
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **An agent that prints without a break can't put a pause off.**
+#[test]
+fn ctrl_z_pauses_an_agent_that_never_stops_printing() {
+    let mut run = RunInAShell::start("", FLOOD, true);
+    // one pause can come at once by chance
+    for _ in 0..4 {
+        let pressed = Instant::now();
+        run.pause();
+        let waited = pressed.elapsed();
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        run.step("clear; echo away-$((40+2))\n", "away-42", false);
+        run.step("fg\n", "éxéx", false);
+    }
+}
+
+/// **A command of the agent loses no output in a long pause**, also when the agent was not reading it.
+#[test]
+fn a_command_loses_no_output_in_a_pause() {
+    let agent = r#"
+exec 3<&0
+bash -c 'for i in $(seq 1 20); do seq 100000 105000; done' | {
+  while read -r line; do
+    lines=$((lines + 1))
+    if [ $lines = 1000 ]; then echo READY; read -r -t 2 -u 3; fi
+  done
+  echo "GOT $lines"
+}
+echo "STATUS ${PIPESTATUS[0]}"
+"#;
+    let mut run = RunInAShell::start("", agent, false);
+    run.pause();
+    // Box Core waits five seconds for a program to take its output
+    std::thread::sleep(Duration::from_secs(6));
+    run.step("clear; fg\n", "STATUS", false);
+    let text = run.screen.screen().contents();
+    assert!(text.contains("GOT 100020\nSTATUS 0"), "{text}");
+}
+
+/// **What the user types after a pause is for the shell**, also when the agent left an escape sequence
+/// unfinished, which it ends only after `fg` here. What it adds to the sequence then is no text.
+#[test]
+fn the_shell_gets_the_keys_after_ctrl_z() {
+    let agent = IN_LINE
+        .replace("while", "printf '\\033]0;title'\nwhile")
+        .replace("echo RESIZED", r#"printf "REST\007RESIZED\n""#);
+    let mut run = RunInAShell::start("", &agent, false);
+    run.pause();
+    run.step("echo typed-$((40+2))\n", "typed-42", false);
+    run.step("clear; fg\n", "RESIZED", false);
+    let text = run.screen.screen().contents();
+    assert!(!text.contains("REST"), "{text}");
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **Ctrl+Z also pauses an agent that has drawn nothing yet**, while `box` says that it starts.
+#[test]
+fn ctrl_z_pauses_an_agent_that_starts() {
+    let agent = IN_LINE.replace("echo READY", "read -r -t 5 line; echo DRAWN");
+    let mut run = RunInAShell::start("", &agent, false);
+    run.pause();
+    let text = run.screen.screen().contents();
+    assert!(!text.contains("DRAWN"), "{text}");
+    run.step("fg\n", "DRAWN", false);
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **What the terminal answers the agent after Ctrl+Z is not typed at the shell's prompt.**
+#[test]
+fn the_shell_gets_no_answer_to_a_question_of_the_agent() {
+    let agent = IN_LINE.replace("echo READY", r#"printf "READY\033[6n\n""#);
+    let mut run = RunInAShell::start("", &agent, false);
+    run.pause();
+    std::thread::sleep(Duration::from_millis(300));
+    run.step("echo typed-$((40+2))\n", "typed-42", false);
+    run.step("clear; fg\n", "RESIZED", false);
+    run.step("hello!\n", "GOT hello", false);
+}
+
+/// **With no shell above `box`, Ctrl+Z gives the agent back at once**: nothing could continue a pause. That
+/// is also so where the terminal belongs to another session, as after `su -c` on Linux.
+#[test]
+fn ctrl_z_with_no_shell_does_not_pause_the_run() {
+    let own_session = r#"perl -MPOSIX -e 'fork ? wait : (POSIX::setsid(), exec @ARGV)'"#;
+    for before in ["exec", own_session] {
+        let mut run = RunInAShell::start(before, FULL_SCREEN, true);
+        run.step("\x1a", "REDRAWN", true);
+        run.step("hello!\n", "GOT hello", false);
+    }
+}
+
+/// **A paused run ends with its shell**, as when its window closes, also where it ignores the hangup, as
+/// under `nohup`. It ends by `kill %1` too, and leaves the shell its screen, its input and its modes, also
+/// where the shell keeps a job in the background from writing.
+#[test]
+fn a_paused_run_ends_with_its_shell_and_by_a_kill() {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    use std::io::Write as _;
+
+    // an interactive bash of macOS gives its children no ignored hangup
+    let ignored = r#"sh -c 'trap "" HUP; exec "$@"' sh"#;
+    // the last one leaves a line in the terminal that only the shell may read
+    let kills = ["kill %1\n", "kill %1; sleep 2\n\n"];
+    for (before, kill) in [("", ""), (ignored, ""), ("", kills[0]), ("", kills[1])] {
+        let mut run = RunInAShell::start(before, FULL_SCREEN, kill.is_empty());
+        run.pause();
+        assert!(run.left().len() >= 2, "{:?}", run.left());
+        if kill.is_empty() {
+            run.shell.kill().unwrap();
+        } else {
+            // the agent's `read` times out during the pause, so it answers the end at once
+            write!(run.input, "stty tostop; sleep 1; {kill}").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !run.left().is_empty() {
+            assert!(Instant::now() < deadline, "still there: {:?}", run.left());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !kill.is_empty() {
+            run.step("", " ended", false);
+            let modes = tcgetattr(&run.input).unwrap().local_flags;
+            let line_by_line = modes.contains(LocalFlags::ICANON);
+            assert!(!line_by_line || kill == kills[1], "not the prompt's modes");
+            // the shell has the terminal, and its job goes, whatever status the run ended with
+            run.step("\nwait %1; jobs %1 || echo no-$((40+2))\n", "no-42", false);
+        }
+    }
+}
+
+/// Run `box run probe <flags> -- -c <script>` at a 40x200 pseudo-terminal. Wait for each of
+/// `agent` in order on the agent's screen, open the activity view with Ctrl+] and wait for each of
+/// `view` there, then close it and send a line so the script can finish. Return the view's screen.
+fn view_run(scene: &Scene, flags: &[&str], script: &str, agent: &[&str], view: &[&str]) -> String {
     use std::io::{Read as _, Write as _};
     use std::sync::mpsc;
 
@@ -630,7 +1045,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
     });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut screen = vt100::Parser::new(40, 200, 0);
-        for needle in needles {
+        let wait = |screen: &mut vt100::Parser, needle: &str| {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let text = screen.screen().contents();
@@ -642,8 +1057,17 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
                     .unwrap_or_else(|error| panic!("{error}: missing {needle:?}\n{text}"));
                 screen.process(&bytes);
             }
+        };
+        for needle in agent {
+            wait(&mut screen, needle);
         }
-        screen.screen().contents()
+        input.write_all(b"\x1d").unwrap();
+        for needle in view {
+            wait(&mut screen, needle);
+        }
+        let shown = screen.screen().contents();
+        input.write_all(b"\x1d").unwrap();
+        shown
     }));
     let _ = input.write_all(b"done\n");
     let output = wait_for_output(child);
@@ -657,7 +1081,7 @@ fn banner_run(scene: &Scene, flags: &[&str], script: &str, needles: &[&str]) -> 
 }
 
 #[test]
-fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
+fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
     const FILES: usize = 120;
     let scene = Scene::new();
     scene.profile(
@@ -677,12 +1101,20 @@ fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
         names.join(" ")
     );
     let counted = format!("{FILES} operations denied");
-    let _ = banner_run(
+    let shown = view_run(
         &scene,
         &[],
         &script,
-        &["READY", "BLOCKED fs:read ", ".denied", "DONE", &counted],
+        &["READY", "DONE"],
+        &[".denied", &counted],
     );
+    // A 40-row view fills its table with the burst's decisions, allowed and denied.
+    let rows = shown
+        .lines()
+        .filter(|line| line.contains(" DENY ") || line.contains(" ALLOW "))
+        .count();
+    assert!(rows > 30, "{shown}");
+    assert!(shown.contains(".denied"), "{shown}");
     let run = new_run(&[], &scene.runs());
     let refused = decisions(&run)
         .into_iter()
@@ -693,14 +1125,15 @@ fn the_banner_counts_every_denial_of_a_burst_that_the_records_hold() {
     assert_eq!(refused, FILES, "the records hold one refusal per file");
 
     // A rerun of the same box starts from the denials that history lists. That none of them shows
-    // as a new denial is pinned by the banner's unit test: the notice lasts 5 seconds, and a debug
+    // as a new denial is pinned by the view's unit test: the notice lasts 5 seconds, and a debug
     // box can take longer than that to draw its first frame.
     let id = box_id(&run);
-    let _ = banner_run(
+    let _ = view_run(
         &scene,
         &["--box-id", &id],
         "printf 'AGAIN\\n'\nIFS= read -r request\n",
-        &["AGAIN", &counted],
+        &["AGAIN"],
+        &[&counted],
     );
 }
 
@@ -4331,12 +4764,7 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
     use std::io::Read as _;
 
     let scene = Scene::new();
-    let command = scene.command_with(
-        &scene.workspace(),
-        "probe",
-        &["--no-banner"],
-        &["-c", "true"],
-    );
+    let command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
     let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4606,12 +5034,7 @@ fn a_startup_failure_at_a_terminal_shows_the_error_and_leaves_no_run_folder() {
 
     let scene = Scene::new();
     let long = long_box_home(&scene, 66);
-    let mut command = scene.command_with(
-        &scene.workspace(),
-        "probe",
-        &["--no-banner"],
-        &["-c", "true"],
-    );
+    let mut command = scene.command_with(&scene.workspace(), "probe", &[], &["-c", "true"]);
     command.env("BOX_HOME", &long);
     let (child, mut output) = spawn_at_terminal(command, "");
     let (sent, received) = std::sync::mpsc::channel();

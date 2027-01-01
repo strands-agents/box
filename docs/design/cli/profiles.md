@@ -238,10 +238,10 @@ directory. It keeps reused runs and any run where Core has written state, includ
 that exits with a nonzero status.
 
 Once `box` calls `strands_box::run()`, Box Core runs in the `box` process. It owns the signals. The
-CLI reference describes [terminal behavior](../../cli/cli.md#the-activity-banner) and
+CLI reference describes [terminal behavior](../../cli/cli.md#the-activity-view) and
 [exit status](../../cli/cli.md#exit-status).
 
-With the activity banner on, `box` first reads the box's `records.jsonl` with the reader
+At a terminal, `box` first reads the box's `records.jsonl` with the reader
 `box runs history` uses, and the run starts after that read. A rerun of a box (`--box-id`) so opens
 with the counts history lists, and none of those decisions shows as a new denial. Box Core has not
 started yet and `box` holds the box's lock, so the read holds every earlier run and nothing of this
@@ -254,14 +254,105 @@ Without native filesystem policy, we estimate that a day of agent work records h
 thousand decisions, so a reused box rarely gets near that. With native filesystem policy, one `npm
 install` can record tens of thousands, and a workload that exports large spans grows the file too.
 Two later optimizations would cut the cost. Skipping the log lines, which repeat each decision and
-which the banner does not read, before they are parsed halves it. Storing the banner's counts in the
+which the activity view does not read, before they are parsed halves it. Storing the view's counts in the
 run folder when a run ends removes the read.
 
 `box` then passes
 `RunOptions::policy_decisions`, the sending half of a channel from `strands_box::policy_decisions`.
-Box Core puts each policy decision on it as the decision is made, so the banner reads this run's
-decisions in memory and does not poll `records.jsonl`. Box Core never waits for the banner: when the
+Box Core puts each policy decision on it as the decision is made, so the activity view reads this run's
+decisions in memory and does not poll `records.jsonl`. Box Core never waits for the view: when the
 channel is full, it drops the decision from the channel and counts it.
+
+While the activity view is open, `box` holds the agent's output and writes it after the view
+closes. It holds at most 16 MiB (`HELD_LIMIT`), then stops reading the agent's terminal until the
+view closes. It never drops held output: terminal output is a stream of cursor moves, mode changes,
+and erases that each assume the earlier ones ran, so a gap leaves the screen and the terminal's
+modes wrong until the agent happens to redraw everything. When `box` stops reading, an agent that
+writes to its terminal synchronously waits in that write. Claude Code does not: it runs on Bun,
+which queues the write, so it keeps working and its output waits in its own memory.
+
+The view opens and the run pauses between two of the agent's escape sequences, because the terminal would
+read what follows as part of an open one. An agent that doesn't finish a sequence or a synchronized
+update within 250 ms (`SEQUENCE_WAIT`) can't put either off: `box` ends the sequence on the terminal and
+drops its rest, which would show as text.
+
+While policy is off, the way back to the agent goes past a line that says so. `box` keeps the agent's
+output for those two seconds (`POLICY_NOTICE`), so the agent can't draw over it, and gives the agent what
+the operator types. When policy goes off only after the view closed, the line comes over the agent's
+screen. It comes again after a pause. A view that fails turns policy on again, because only the view can.
+
+Some answers of the terminal are a string, such as a color or its name. No byte of a string is a key of
+`box`, up to its end or to a second in which no byte comes (`answers::WAIT`). The agent gets it, also while
+the view is open. The Escape key and a capital P typed fast send the start of a string too, and then the
+next keys go to the agent until a second without one.
+
+`box` reads the terminal also while the agent doesn't, because its own keys come after what the agent
+left unread. It holds that input for the agent. Once more than 16 MiB wait (`UNREAD_LIMIT`), `box` drops
+each new key, answer, and paste as a whole until the agent has read some, and says so once in `box.log`. A
+bracketed paste is never cut: one that starts below the limit arrives whole, however large it is.
+
+At the end of a run and at a pause, the terminal can still owe the agent an answer, such as where the cursor
+is, and the shell would take it for typed text. So `box` asks where the cursor is each time, in four random
+places, and reads up to that answer (`answers::read_owed`). A terminal answers in order, so each older
+answer has come by then, and the agent can't ask a question with the same answer. What the user typed before
+it goes as well. `box` doesn't look for questions in the agent's output to skip this: each terminal answers
+some that the others don't.
+
+A terminal that doesn't answer holds the shell up for a second (`answers::WAIT`). One that has answered in
+this run gets five seconds (`answers::SLOW_WAIT`), because its answer comes, over a slow line too. The wait
+starts again with each answer, up to 30 seconds in all (`answers::LONGEST_WAIT`). What comes later lands at
+the prompt: from a terminal slower than that, and from an agent that asked more than the terminal answers in
+that time.
+
+So `box` also stops the questions whose answer is text that the agent chose, because at the prompt that text
+could be a command. It writes CAN in place of the character that completes one:
+
+- The reports of the window's title and the icon's label (`CSI 20 t` and `CSI 21 t`), of xterm's font
+  (`OSC 50 ; ?`), and of Kitty's colors (`OSC 21`), where Kitty repeats a name that it doesn't know.
+- An image that the agent names by its file or its shared memory. The terminal would open it outside the box,
+  and WezTerm repeats the name of shared memory that it can't open. An image that the agent sends itself
+  passes.
+- A device control string that is not an image, or a question for a setting or a capability. This stops text
+  for the user's function keys, and the modes in which iTerm2 types for the program. Some terminals repeat a
+  setting that they don't know, so one longer than two characters is stopped too.
+
+tmux's passthrough is such a string. What is inside goes to the terminal around tmux, which `box` can't ask
+where the cursor is, and tmux reads it in its own way. Its own setting for it, `allow-passthrough`, is off
+unless the user turns it on.
+
+A question counts only when `box` reads it, so the terminal gets nothing that it could read in another way
+(`OutputState::process`). It gets only whole characters of UTF-8. A control character passes inside an
+image or another string that no terminal answers, and in no other sequence, because some terminals skip one
+there and others end the sequence. Where the number in a question is too large, or a control sequence is
+longer than 256 characters or has a letter that is not ASCII, `box` can't read it, and it ends with CAN too.
+Where the agent leaves a string without ending it, `box` ends it, because Kitty reads on past a CAN and past
+the start of another sequence. The controls of 8 bits, U+0080 to U+009F, become spaces, and the sequences
+that turn them on are stopped.
+
+The other answers are numbers, names that the terminal knows, Base64, or the letters and digits that name a
+notification of Kitty, and pass. One of those can still spell a path: the clipboard, where the terminal lets
+a program read it
+([The agent writes to your terminal](../../cli/limitations.md#the-agent-writes-to-your-terminal)).
+
+Ctrl+Z pauses the run. The agent leads a session that holds no shell, so the kernel drops the stop that an
+agent asks for itself, and `box` takes the key instead. It gives the terminal its own modes back, stops the
+process group that leads the agent's session and the one that gets the keys, and then its own process group,
+so that the shell sees a stopped job. After `fg` it puts the agent's modes back. An agent on the alternate
+screen also gets a change of its window size for a moment, which makes it redraw. An agent that draws in line
+gets one only when it draws nothing by itself, because Claude Code draws when it continues, and clears the
+shell's lines for a change of its window. When the run is woken to end, as by `kill %1` or a closed window,
+`box` leaves the terminal alone. Policy, egress and the Shell stop with `box`, so nothing new passes them
+during a pause. Only after each `bg` does `box` run for about 0.4 seconds, until it stops again. `box` stops
+the agent last, just before itself, because a program in a sandbox whose output nobody takes for some seconds
+loses its connection to the agent. Each tool and each stdio MCP server has a process group of its own and goes
+on, inside its sandbox, until it waits for `box`, as a tool does when the pipe for its output is full.
+
+Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
+calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
+answer. At the streaming rate, 1 MiB takes about six minutes and 16 MiB about 100 minutes of
+nonstop streaming. With a 64 KiB limit, a 3,000-word answer that started under the open view
+finished while it stayed open for three minutes, and the whole answer reached the terminal within
+two seconds of closing it.
 
 ## What `box profile show` runs
 
@@ -321,48 +412,7 @@ with `Error::PolicyCheck`.
 | Environment | The environment of `box run`. Box Core reads a credential such as `env://AWS_BEARER_TOKEN_BEDROCK` from it. The agent gets only its `[agent] env`, and Box Core adds the variables it owns. |
 | Files | `box.toml` and `policy.dw` in the run directory. |
 
-With the banner, `box run` sets `TERM=xterm-256color` and `COLORTERM=truecolor` in `[agent.env]`.
-Profile previews and runs without the banner use the profile's values.
-
-### Whether a run shows the banner
-
-`box run` decides the display once, after it loads the profile and before it resolves the packs.
-The first of these that is set wins, and the banner is on when none is set:
-
-1. `--banner` or `--no-banner`. Clap's `overrides_with` makes the last of the two win, so an
-   alias or a wrapper script that adds one flag can be overridden on the command line.
-2. `[banner] enabled` in `profile.toml`.
-3. `[banner] enabled` in `~/.strands/box/config.toml`.
-
-The banner shows only when all three standard streams are terminals, so `enabled = true` does not
-force it into a piped run. This is why the choice is on or off, and not a three-value
-`--banner=auto|always|never` as with `--color`: `always` cannot be honored.
-
-The flag is a `--banner` and `--no-banner` pair, as in git and cargo, and not `--banner=<bool>`.
-No other flag of `box` takes `true` or `false` as a value, and `--help` shows each of the pair as
-its own line.
-
-Both files hold the same `[banner]` table with the same keys, so a profile overrides the
-operator's file key by key, with no rename. The table names the thing it sets, not the command
-that reads it (`[run]`) or a category (`[display]`, `[settings]`), so a later banner key has one
-home and an unrelated `box run` setting does not join it. `enabled` is its only key.
-
-The profile holds `[banner]`, though it changes no grant or rule
-([decisions](decisions.md#box-run-takes-no-option-values)), because the display reaches
-`box.toml`: the banner sets the agent's `TERM` and `COLORTERM`. A pack holds no `[banner]`, as it
-holds no `agent-args`: the display is the operator's choice. `[banner]` is a language key, so it is
-removed before the merge and never reaches `box.toml`. `Profile::parse` checks it, so a bad value
-fails at load with the line, before the run directory exists. The operator's file is read on every
-run, whole: `Launcher::display_for` loads the starters menu, checks `[policy-starters]` with
-`PolicyMenu::check_config`, and reads `[banner]`, so any error in the file stops the run with the
-path of the file, as it stops `box profile create`. A malformed settings file never runs quietly.
-The check reads only `config.toml`, never a policy folder that it lists.
-
-The policy refresh compiles with the display that the run started with. A `[banner]` edit during a
-run then leaves `box.toml` unchanged, so it does not block a policy update, and it takes effect on
-the next run.
-
-This is the `box.toml` that `box run claude` writes with the banner in `~/src/my-app` for the profile above
+This is the `box.toml` that `box run claude` writes in `~/src/my-app` for the profile above
 (shortened: the `[tool.*]` tables and the telemetry variables are left out, and paths are under
 `/Users/me`):
 
@@ -381,11 +431,9 @@ AWS_REGION = "us-east-1"
 CLAUDE_CODE_TMPDIR = "/Users/me/.strands/box/storage/claude/default/agent/tmp"
 CLAUDE_CODE_USE_BEDROCK = "1"
 CLAUDE_CONFIG_DIR = "/Users/me/.strands/box/storage/claude/default/agent/config"
-COLORTERM = "truecolor"
 DISABLE_AUTOUPDATER = "1"
 IS_SANDBOX = "1"
 PATH = "/usr/bin:/bin"
-TERM = "xterm-256color"
 TMPDIR = "/Users/me/.strands/box/storage/claude/default/agent/tmp"
 
 [agent.filesystem]

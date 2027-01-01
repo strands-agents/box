@@ -15,21 +15,21 @@ add = ["acme-claude"]
 add = ["team"]
 default = "team"
 
-[banner]
-enabled = false
+[key-bindings]
+activity-view = "ctrl+g"
 ```
 
 | Table | What it sets |
 | --- | --- |
 | [`[starters]`](#starters) | Which starters `box profile create` offers. |
 | [`[policy-starters]`](#policy-starters) | Which policies `box profile create` offers, and the one that Enter picks. |
-| [`[banner]`](#banner) | Whether runs show the activity banner. |
+| [`[key-bindings]`](#key-bindings) | Which key opens the activity view while an agent runs. |
 
 The file holds only these three tables, and `box` refuses any other key. `box run` checks the
-whole file, even for a profile that already exists, and `box profile create` checks `[starters]`
-and `[policy-starters]`. So a mistake in a menu stops both, and a mistake in `[banner]` stops the
-next run. Without the file, the menus hold what ships with Box and what your collections add, and
-the banner is on.
+whole file, even for a profile that already exists, and `box profile create` checks the menus. So
+a mistake in a menu stops both, and a mistake in `[key-bindings]` stops the next run. Without the
+file, the menus hold what ships with Box and what your collections add, and **Ctrl+]** opens the
+activity view.
 
 ## `collection.toml`
 
@@ -108,13 +108,25 @@ else the shipped `@box/<name>`. A policy from a collection always takes its full
 `policy` names it. [Set the policy menu](starters.md#set-the-policy-menu) shows how to offer a
 policy of your own.
 
-## `[banner]`
+## `[key-bindings]`
 
-Whether runs show the [activity banner](cli.md#the-activity-banner).
+Which key opens and closes the [activity view](cli.md#the-activity-view). Change it when your
+agent or your terminal already uses **Ctrl+]**.
 
 | Key | What it does |
 | --- | --- |
-| `enabled` | `false` turns the banner off for every profile, and `true` turns it on. |
+| `activity-view` | The key that opens and closes the view, such as `"ctrl+g"`. The default is `"ctrl+]"`. |
 
-A profile's own [`[banner] enabled`](profiles-reference.md#what-a-profile-holds) wins over this
-one, and `--banner` or `--no-banner` on [`box run`](cli.md#box-run) wins over both.
+Write the key as `ctrl+`, `alt+`, or `ctrl+alt+`, then one key. With `ctrl`, the key is a letter or
+`]`. With `alt` alone, it is a lowercase letter or a digit. Case doesn't matter in
+the modifiers, so `Ctrl+G` works too.
+
+`box` refuses a key that a shell or a terminal needs: **Ctrl+C**, **Ctrl+D**, **Ctrl+Z**,
+**Ctrl+\\**, **Ctrl+S**, **Ctrl+Q**, and the keys that a terminal sends for Enter, Tab, Backspace,
+Escape, and a line feed (**Ctrl+M**, **Ctrl+I**, **Ctrl+H**, **Ctrl+[**, and **Ctrl+J**). It also
+refuses **Ctrl+Alt+R**, which reloads the policy in the view. Avoid **Ctrl+B** in tmux and
+**Ctrl+A** in screen, which those use for their own keys. An Alt key reaches `box` as Escape and
+then the key, so prefer a Ctrl key with an agent that acts on Escape.
+
+While the view is open, its own keys stay the same: **Esc** or **q** goes back to the agent, and
+the view's key does too.
