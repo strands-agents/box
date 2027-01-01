@@ -5,6 +5,7 @@ pub(crate) mod ca;
 pub(crate) mod connect;
 mod diagnostic;
 mod handle;
+pub(crate) mod handshake_note;
 pub(crate) mod http1;
 pub(crate) mod l7;
 pub(crate) mod listener;
@@ -175,6 +176,10 @@ pub(crate) struct SharedState {
     pub(crate) reply_copies: Arc<body::CopyBudget>,
     /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
     pub(crate) listening: Option<SocketAddr>,
+    /// The hosts and kinds of workload handshake failure already named on stderr.
+    pub(crate) noted_handshakes: handshake_note::NotedFailures,
+    /// The live connections, whose shutdown ends a handshake through no fault of the workload.
+    pub(crate) connections: Arc<listener::Connections>,
 }
 
 impl SharedState {
@@ -351,6 +356,7 @@ impl MitmInterceptor {
             }
         };
 
+        let connections = Arc::new(listener::Connections::new(config.max_connections));
         let state = Arc::new(SharedState {
             controls,
             config: config.clone(),
@@ -365,9 +371,9 @@ impl MitmInterceptor {
                 Bound::Tcp(_, address) => Some(*address),
                 Bound::Unix(..) => None,
             },
+            noted_handshakes: handshake_note::NotedFailures::default(),
+            connections: connections.clone(),
         });
-
-        let connections = Arc::new(listener::Connections::new(config.max_connections));
 
         // Each arm records the transport it bound so the handle never guesses.
         let (transport, accept_thread) = match bound {
