@@ -587,7 +587,6 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
         &[],
         &process_env,
         RunSettings {
-            display: Display::Direct,
             observations: None,
             resources: None,
             install: None,

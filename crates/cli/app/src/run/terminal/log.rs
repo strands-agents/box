@@ -18,6 +18,7 @@ pub(super) struct Log {
     tail: String,
     truncated: bool,
     unshown: usize,
+    pub(super) policy_off: bool,
 }
 
 impl Log {
@@ -53,6 +54,7 @@ impl Log {
             tail: String::new(),
             truncated: false,
             unshown: 0,
+            policy_off: false,
         }
     }
 
@@ -155,8 +157,13 @@ impl Log {
 
     /// What `box` prints on exit. A run that `box` removes gets only the preview and the hint.
     pub(super) fn report(mut self, launch: &Launch, kept: bool) -> String {
-        let preview = self.preview();
+        let mut preview = self.preview();
         let explain = self.explain();
+        if self.policy_off {
+            preview.push_str(
+                "box: policy was off when this run ended; the next run starts with policy on\n",
+            );
+        }
         if !kept {
             return match explain {
                 Some(code) => format!("{preview}box: to see what to do, run: box explain {code}\n"),

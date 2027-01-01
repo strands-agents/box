@@ -14,6 +14,7 @@ use strands_box_cli_profile::files;
 use strands_box_cli_profile::fixtures;
 use strands_box_cli_profile::host;
 mod installation;
+mod key_bindings;
 use strands_box_cli_profile::lang;
 use strands_box_cli_profile::locate;
 use strands_box_cli_profile::mcp;

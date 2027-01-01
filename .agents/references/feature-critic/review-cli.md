@@ -224,7 +224,7 @@ generated policy, say whether a cell in the golden corpus (`test-corpus/README.m
 A claim that no test can check, such as "the agent starts in a box", needs a real run. Run it once
 by hand, with a dummy credential, and report the command and the result under `BY HAND`. The
 agent reaching its provider and getting an authentication error counts as a start, and so does
-the agent's own screen in the box, under the `box` banner. Run it in the background and stop it
+the agent's own screen in the box. Run it in the background and stop it
 after that. For a pull request, `scripts/try-build.sh <pr>` runs the build that CI made. If you
 cannot run it, report the claim as unverified.
 

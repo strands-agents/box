@@ -14,28 +14,37 @@ use ratatui::layout::Rect;
 use signal_hook::iterator::Signals;
 
 use super::Launch;
-use super::banner::{BANNER_ROWS, Banner, Decision, HistoryCommands, PolicyStatus};
+use super::banner::{Banner, Decision, HistoryCommands, PolicyStatus};
 use super::policy::PolicyControl;
 use super::startup;
 use crate::error::Error;
-use alacritty_terminal::term::{ClipboardType, TermMode};
-use emulator::Emulator;
 use input::Input;
 use log::Log;
-use mouse::Mouse;
 
-mod emulator;
+mod answers;
 mod input;
 mod log;
 mod mouse;
 mod native;
 
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-/// The policy decisions Box Core holds for the banner before it drops one, which Box Core
+/// The policy decisions Box Core holds for the activity view before it drops one, which Box Core
 /// reserves up front.
 const DECISION_CAPACITY: usize = 8 * 1024;
-/// The most policy decisions the banner takes before it draws a frame.
+/// The most policy decisions the activity view takes before it draws a frame.
 const DECISIONS_PER_FRAME: usize = 8 * 1024;
+/// How long the activity view waits for the agent to finish an escape sequence or a synchronized
+/// update before it opens.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(250);
+/// The agent output the open activity view holds before `box` stops reading the agent, which a
+/// streaming Claude Code fills in about 100 minutes (docs/design/cli/profiles.md#start-box-core).
+const HELD_LIMIT: usize = 16 * 1024 * 1024;
+/// The input the agent has not read that `box` holds before it drops more, far above a usual paste.
+const UNREAD_LIMIT: usize = 16 * 1024 * 1024;
+/// How long the user reads that policy is off, on the way from the view back to the agent.
+const POLICY_NOTICE: Duration = Duration::from_secs(2);
+/// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
+const REDRAW_NUDGE: Duration = Duration::from_millis(50);
 
 pub(super) fn attached() -> bool {
     io::stdin().is_terminal()
@@ -54,16 +63,10 @@ pub(super) fn run(
     execute: impl for<'a> FnOnce(strands_box::RunOptions<'a>) -> ExitCode,
 ) -> Result<ExitCode, Error> {
     let mut terminal = Terminal::new().map_err(terminal_error)?;
-    let with_banner = matches!(launch.display, super::Display::Banner);
-    if !with_banner {
-        terminal.panel_rows = 0;
-    }
+    terminal.view_key = launch.key_bindings.activity_view.clone();
     let mut reporting = nonblocking_output(io::stderr()).map_err(terminal_error)?;
-    let pair = openpty(
-        &child_size(terminal.size, terminal.panel_rows),
-        &terminal.original,
-    )
-    .map_err(|error| terminal_error(error.into()))?;
+    let pair = openpty(&terminal.size, &terminal.original)
+        .map_err(|error| terminal_error(error.into()))?;
     let mut master = File::from(pair.master);
     let workload_terminal = File::from(pair.slave);
     for descriptor in [&master, &workload_terminal] {
@@ -88,6 +91,7 @@ pub(super) fn run(
             .display()
             .to_string(),
     );
+    banner.view_key = launch.key_bindings.activity_view.to_string();
     banner.history = Some(HistoryCommands {
         all: launch.history_command(false),
         denials: launch.history_command(true),
@@ -95,7 +99,7 @@ pub(super) fn run(
     // Box Core has not started, and this launch holds the box's lock, so the records hold every
     // earlier run of this box and nothing of this one. The run waits for this read
     // (docs/design/cli/profiles.md#start-box-core).
-    if with_banner && let Some(saved) = crate::records::saved(&launch.home, &launch.journal) {
+    if let Some(saved) = crate::records::saved(&launch.home, &launch.journal) {
         banner.restore(saved);
     }
     let saved = [
@@ -122,11 +126,7 @@ pub(super) fn run(
             let redirect = Redirect::new(saved, writer.as_raw_fd())?;
             drop(writer);
             terminal.start()?;
-            let policy = if with_banner {
-                Some(PolicyControl::start(launch.policy.clone())?)
-            } else {
-                None
-            };
+            let policy = PolicyControl::start(launch.policy.clone())?;
             let mut diagnostics = Log::open(launch, reader);
             ui = Some(
                 std::thread::Builder::new()
@@ -138,7 +138,7 @@ pub(super) fn run(
                                 &mut master,
                                 workload_terminal,
                                 &mut diagnostics,
-                                policy.as_ref(),
+                                Some(&policy),
                                 &profile,
                                 |initial| {
                                     BannerWorker::new(
@@ -168,7 +168,7 @@ pub(super) fn run(
             launch.report();
             Ok(())
         })),
-        policy_decisions: with_banner.then_some(sender),
+        policy_decisions: Some(sender),
         events,
         ..launch.run_options()
     });
@@ -229,11 +229,12 @@ fn duplicate(fd: i32) -> io::Result<File> {
 
 #[derive(Clone)]
 struct BannerRequest {
+    /// Whether the activity view is open; a closed view only records decisions.
+    open: bool,
     columns: usize,
-    minimized: bool,
     activity: super::history::ActivityView,
-    host_rows: u16,
-    child_rows: u16,
+    rows: u16,
+    scroll: usize,
     pointer: Option<(usize, u16)>,
     color: bool,
     policy: PolicyStatus,
@@ -245,6 +246,8 @@ struct BannerFrame {
     bytes: Vec<u8>,
     controls: Option<(u16, super::banner::Heading)>,
     files: Vec<(Rect, String)>,
+    scroll: usize,
+    page: usize,
 }
 
 struct BannerWorker {
@@ -269,40 +272,47 @@ impl BannerWorker {
                     &decision.rule,
                 );
             }
+            if !request.open {
+                return Ok(BannerFrame {
+                    scroll: request.scroll,
+                    request,
+                    bytes: Vec::new(),
+                    controls: None,
+                    files: Vec::new(),
+                    page: 0,
+                });
+            }
             banner.activity = request.activity;
             banner.policy = request.policy;
             banner.copied = request.copied.clone();
-            let mut panel = banner.view(request.columns, request.minimized);
-            let available = request.host_rows.saturating_sub(request.child_rows);
-            let first = request.child_rows + 1 + available.saturating_sub(panel.buffer.area.height);
-            let skipped = panel.buffer.area.height.saturating_sub(available);
-            panel.hover(request.pointer.and_then(|(column, row)| {
-                row.checked_sub(first).map(|row| (column, row + skipped))
-            }));
-            let host_row = |row: u16| {
-                row.checked_sub(skipped)
-                    .map(|row| first + row)
-                    .filter(|row| *row <= request.host_rows)
-            };
+            // Panel rows count from 0, and host rows from 1.
+            let mut panel = banner.view(request.columns, request.rows, request.scroll);
+            panel.hover(
+                request
+                    .pointer
+                    .and_then(|(column, row)| row.checked_sub(1).map(|row| (column, row))),
+            );
             let controls = panel
                 .heading
                 .take()
-                .and_then(|(row, heading)| host_row(row).map(|row| (row, heading)));
+                .map(|(row, heading)| (row + 1, heading));
             let files = panel
                 .files
                 .drain(..)
-                .filter_map(|(mut area, path)| {
-                    area.y = host_row(area.y)?;
-                    Some((area, path))
+                .map(|(mut area, path)| {
+                    area.y += 1;
+                    (area, path)
                 })
                 .collect();
             let mut bytes = Vec::new();
-            panel.write(&mut bytes, request.child_rows + 1, available, request.color)?;
+            panel.write(&mut bytes, 1, request.rows, request.color)?;
             Ok(BannerFrame {
                 request,
                 bytes,
                 controls,
                 files,
+                scroll: panel.scroll,
+                page: panel.page,
             })
         })
     }
@@ -349,7 +359,7 @@ impl BannerWorker {
                 let failure = match result {
                     Ok(Ok(())) => return,
                     Ok(Err(error)) => error,
-                    Err(_) => io::Error::other("banner worker panicked"),
+                    Err(_) => io::Error::other("activity view worker panicked"),
                 };
                 let _ = frames.try_send(Err(failure));
             })?;
@@ -358,6 +368,15 @@ impl BannerWorker {
             frames: receiver,
         })
     }
+}
+
+/// The open activity view: whether it opened over the agent's own alternate screen, and the agent
+/// output it holds until it closes.
+struct OpenView {
+    over_alternate: bool,
+    /// Whether the view interrupted a synchronized update, which the replay starts again.
+    synchronized: bool,
+    held: Vec<u8>,
 }
 
 fn relay(
@@ -380,38 +399,55 @@ fn relay(
     let mut retained_terminal = Some(workload_terminal);
     let mut phase = DisplayPhase::Startup;
     let mut visible = false;
-    let native = policy.is_none();
-    let mut native_startup = native.then(native::StartupOutput::default);
+    let mut native_startup = Some(native::StartupOutput::default());
     let started = Instant::now();
     let mut loading_frame = None;
     let mut input = Input::new();
+    input.view_key = terminal.view_key.clone();
     let mut output = Vec::new();
     let mut written = 0;
     let mut finishing = false;
     let mut drain_deadline: Option<Instant> = None;
-    let initial = BannerRequest {
+    let mut activity = ActivityView::default();
+    let mut policy_status = PolicyStatus::default();
+    let mut scroll = 0_usize;
+    let request = |open: bool,
+                   terminal: &Terminal,
+                   activity,
+                   scroll,
+                   pointer,
+                   policy,
+                   copied: &Option<(String, Instant)>| BannerRequest {
+        open,
         columns: usize::from(terminal.size.ws_col.saturating_sub(1)),
-        minimized: true,
-        activity: ActivityView::default(),
-        host_rows: terminal.size.ws_row,
-        child_rows: child_size(terminal.size, terminal.panel_rows).ws_row,
-        pointer: None,
+        activity,
+        rows: terminal.size.ws_row,
+        scroll,
+        pointer,
         color: terminal.color,
-        policy: PolicyStatus::default(),
-        copied: None,
+        policy,
+        copied: copied.clone(),
     };
-    let mut worker = match (!native).then(|| start_banner(initial)) {
-        Some(Ok(worker)) => Some(worker),
-        Some(Err(error)) => {
-            diagnostics.message(&format!("box: banner disabled: {error}\n"));
+    let mut worker = match start_banner(request(
+        false,
+        terminal,
+        activity,
+        scroll,
+        None,
+        policy_status,
+        &None,
+    )) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            diagnostics.message(&format!("box: activity view disabled: {error}\n"));
             None
         }
-        None => None,
     };
-    let mut screen = Emulator::new(
-        child_size(terminal.size, terminal.panel_rows).ws_row,
-        terminal.size.ws_col,
-    );
+    let mut view: Option<OpenView> = None;
+    let mut opening: Option<Instant> = None;
+    // When the user read that policy is off, on the way from the view back to the agent.
+    let mut told: Option<Instant> = None;
+    let mut nudge: Option<Instant> = None;
     let mut panel: Option<BannerFrame> = None;
     let mut pending_files = None;
     let mut pending_copy = None;
@@ -419,31 +455,30 @@ fn relay(
     let mut copied = None;
     let mut drawn = None;
     let mut dirty = true;
-    let mut activity = ActivityView::default();
-    let mut policy_status = PolicyStatus::default();
     let mut pending_input = PendingInput::default();
     let mut forwarded_input = Vec::new();
     let mut bytes = [0_u8; 16 * 1024];
     let mut master_closed = false;
     let mut diagnostics_closed = false;
-    let mut last_modes = None;
     const INPUT_LIMIT: usize = 64 * 1024;
     loop {
         let mut failed = false;
         if let Some(BannerWorker { frames, .. }) = &worker {
             loop {
                 match frames.try_recv() {
-                    Ok(Ok(mut next)) => {
-                        input.controls = next.controls.take();
-                        panel = Some(next);
+                    Ok(Ok(next)) => {
+                        if next.request.open {
+                            scroll = next.scroll;
+                            panel = Some(next);
+                        }
                     }
                     Ok(Err(error)) => {
-                        diagnostics.message(&format!("box: banner disabled: {error}\n"));
+                        diagnostics.message(&format!("box: activity view disabled: {error}\n"));
                         failed = true;
                         break;
                     }
                     Err(TryRecvError::Disconnected) => {
-                        diagnostics.message("box: banner disabled: worker stopped\n");
+                        diagnostics.message("box: activity view disabled: worker stopped\n");
                         failed = true;
                         break;
                     }
@@ -452,39 +487,23 @@ fn relay(
             }
         }
         if failed {
-            // A toggle that arrived with the last frame would turn policy off with no banner.
+            // A toggle that arrived with the last frame would turn policy off with no view.
             input.toggle_policy = false;
             if let Some(policy) = policy {
                 policy.restore()?;
             }
             worker = None;
-            panel = None;
-            input.banner_shown = false;
-            input.controls = None;
-            input.files.clear();
-            pending_files = None;
-            dirty = true;
+            opening = None;
+            input.toggle_view = false;
+            input.open = false;
         }
-        input.enabled = worker.is_some() && visible;
-        input.banner_running = worker.is_some();
         dirty |= terminal.resizes.pending().next().is_some();
         let requested_size = terminal_size(terminal.input.as_raw_fd())?;
-        let rows = if worker.is_none() {
-            0
-        } else if input.minimized {
-            1
-        } else {
-            BANNER_ROWS
-        };
-        if requested_size != terminal.size || rows != terminal.panel_rows {
+        if requested_size != terminal.size {
             terminal.size = requested_size;
-            terminal.panel_rows = rows;
-            let size = child_size(terminal.size, rows);
-            input.selecting = false;
-            screen.clear_selection();
-            screen.resize(size.ws_row, size.ws_col);
             if !master_closed
-                && unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == -1
+                && unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &terminal.size) }
+                    == -1
             {
                 return Err(io::Error::last_os_error());
             }
@@ -493,62 +512,117 @@ fn relay(
             pending_files = None;
             dirty = true;
         }
-        input.native_rows = child_size(terminal.size, terminal.panel_rows).ws_row;
+        if nudge.is_some_and(|at| at <= Instant::now()) {
+            nudge = None;
+            if !master_closed {
+                resize_child(master, terminal.size)?;
+            }
+        }
         for _ in 0..std::mem::take(&mut input.navigation) {
             activity = activity.next();
+            scroll = 0;
+        }
+        for action in input.actions.drain(..) {
+            match action {
+                input::Action::CopyPath(path) => copy_request = Some((path, true)),
+                input::Action::Scroll(movement) => {
+                    let page = panel.as_ref().map_or(1, |frame| frame.page.max(1)) as isize;
+                    scroll = match movement {
+                        input::Scroll::Rows(rows) => scroll.saturating_add_signed(rows),
+                        input::Scroll::Pages(pages) => scroll.saturating_add_signed(pages * page),
+                        input::Scroll::Newest => 0,
+                        input::Scroll::Oldest => usize::MAX / 2,
+                    };
+                }
+            }
         }
         if let Some(policy) = policy {
-            if std::mem::take(&mut input.toggle_policy) {
-                policy.toggle()?;
-            }
-            if std::mem::take(&mut input.reload_policy) {
-                policy.reload()?;
-            }
             for (status, error) in policy.changes.try_iter() {
                 policy_status = status;
+                diagnostics.policy_off = !status.enabled;
                 if let Some(error) = error {
                     diagnostics.message(&format!("box: policy update failed: {error}\n"));
                 }
             }
         }
         input.reload_available = policy_status.pending && policy_status.enabled;
-        if let Some(BannerWorker { requests, .. }) = &worker {
-            let _ = requests.try_send(BannerRequest {
-                columns: usize::from(terminal.size.ws_col.saturating_sub(1)),
-                minimized: input.minimized,
-                activity,
-                host_rows: terminal.size.ws_row,
-                child_rows: input.native_rows,
-                pointer: input.pointer,
-                color: terminal.color,
-                policy: policy_status,
-                copied: copied.clone(),
+        if std::mem::take(&mut input.toggle_view) {
+            opening = (input.open && view.is_none()).then(Instant::now);
+            told = None;
+        }
+        if policy_status.enabled {
+            told = None;
+        }
+        // Policy can go off after the view closed, and the view then opens again for the notice
+        let telling = worker.is_some()
+            && !input.open
+            && !policy_status.enabled
+            && told.is_none_or(|at| at.elapsed() < POLICY_NOTICE);
+        if telling && view.is_none() {
+            opening.get_or_insert_with(Instant::now);
+        }
+        if opening.is_some_and(|at| may_open(&terminal.output_state, at)) && !finishing {
+            opening = None;
+            view = Some(open_view(terminal, &mut output));
+            dirty = true;
+        }
+        if telling && view.is_some() {
+            told.get_or_insert_with(|| {
+                output.extend(policy_notice(terminal).bytes());
+                Instant::now()
             });
         }
-        if !input.selecting {
-            dirty |= screen.process(&[]);
+        if !input.open {
+            input.controls = None;
+            input.files.clear();
+            input.pointer = None;
+            pending_files = None;
+            panel = None;
+            drawn = None;
+            if !telling && let Some(open) = view.take() {
+                close_view(terminal, &mut output, master, open, &mut nudge)?;
+            }
         }
-        let modes = screen.mode();
-        update_input_modes(&mut input, modes);
-        let mode_key = (modes, input.enabled);
+        // A policy key acts only once the view shows its result. A key pressed while the view
+        // waits to open stays pending, and one left when the open is cancelled is dropped.
+        if view.is_none() && opening.is_none() {
+            input.toggle_policy = false;
+            input.reload_policy = false;
+        }
+        if let Some(policy) = policy.filter(|_| view.is_some()) {
+            if std::mem::take(&mut input.toggle_policy) {
+                policy.toggle()?;
+            }
+            if std::mem::take(&mut input.reload_policy) {
+                policy.reload()?;
+            }
+        }
+        if let Some(BannerWorker { requests, .. }) = &worker {
+            let _ = requests.try_send(request(
+                view.is_some() && input.open,
+                terminal,
+                activity,
+                scroll,
+                input.pointer,
+                policy_status,
+                &copied,
+            ));
+        }
         if phase == DisplayPhase::Startup && unsafe { libc::tcgetpgrp(master.as_raw_fd()) } > 0 {
             phase = DisplayPhase::Ready;
         }
         let can_write = output.is_empty();
         let content_ready = native_startup
             .as_ref()
-            .map_or_else(|| screen.has_content(), native::StartupOutput::ready);
+            .is_none_or(native::StartupOutput::ready);
         let revealing = phase == DisplayPhase::Agent && !visible && can_write && content_ready;
         if !visible && can_write && !finishing {
             if revealing {
                 output.extend_from_slice(startup::CLEAR);
-                if let Some(mut startup) = native_startup.take() {
-                    output.append(&mut startup.bytes);
-                } else if terminal.active {
-                    output.extend_from_slice(b"\x1b[?1049h\x1b[0m\x1b[r\x1b[2J\x1b[H\x1b[?2004h\x1b[?9;1000;1002;1003;1005;1006;1015;1016l\x1b[?1006h\x1b[?1003h");
+                if let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
                 }
                 visible = true;
-                input.enabled = worker.is_some();
             } else if !master_closed {
                 let frame =
                     (started.elapsed().as_millis() / startup::INTERVAL.as_millis()) as usize;
@@ -563,48 +637,9 @@ fn relay(
                 }
             }
         }
-        let can_render = !native && visible && can_write && !finishing;
-        if !native
-            && can_write
-            && phase == DisplayPhase::Agent
-            && !finishing
-            && last_modes != Some(mode_key)
-        {
-            write!(
-                output,
-                "\x1b[?1{}\x1b{}\x1b[?1004{}\x1b[?2004h",
-                if modes.contains(TermMode::APP_CURSOR) {
-                    'h'
-                } else {
-                    'l'
-                },
-                if modes.contains(TermMode::APP_KEYPAD) {
-                    '='
-                } else {
-                    '>'
-                },
-                if modes.contains(TermMode::FOCUS_IN_OUT) {
-                    'h'
-                } else {
-                    'l'
-                }
-            )?;
-            write!(
-                output,
-                "\x1b[?1006h\x1b[?1003{}",
-                if input.enabled || input.mouse.tracking != 0 {
-                    'h'
-                } else {
-                    'l'
-                }
-            )?;
-            last_modes = Some(mode_key);
-        }
         if panel.as_ref().is_some_and(|frame| {
             frame.request.columns != usize::from(terminal.size.ws_col.saturating_sub(1))
-                || frame.request.host_rows != terminal.size.ws_row
-                || frame.request.child_rows != input.native_rows
-                || frame.request.minimized != input.minimized
+                || frame.request.rows != terminal.size.ws_row
         }) {
             panel = None;
             input.controls = None;
@@ -613,36 +648,26 @@ fn relay(
         if let Some(frame) = panel.as_ref() {
             dirty |= drawn.as_ref() != Some(&frame.bytes);
         }
-        if dirty && can_render {
-            screen.render(&mut output)?;
-            if let Some(panel) = &panel {
-                output.write_all(&panel.bytes)?;
-                input.banner_shown = true;
-                drawn = Some(panel.bytes.clone());
-                pending_files = Some(panel.files.clone());
-            } else {
-                drawn = None;
-                input.banner_shown = false;
-                pending_files = Some(Vec::new());
-                for row in input.native_rows..terminal.size.ws_row {
-                    write!(output, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
-                }
-            }
-            screen.restore_cursor(&mut output)?;
+        if dirty
+            && can_write
+            && view.is_some()
+            && let Some(frame) = &mut panel
+        {
+            output.extend_from_slice(&frame.bytes);
+            input.controls = frame.controls.take();
+            drawn = Some(frame.bytes.clone());
+            pending_files = Some(frame.files.clone());
             dirty = false;
         }
-        if phase == DisplayPhase::Agent {
-            pending_input.push(InputSource::Reply, screen.take_replies(&mut output));
-            if output.len() < INPUT_LIMIT
-                && let Some((text, show_notice)) = copy_request.take()
-            {
-                emulator::copy_to_clipboard(&mut output, ClipboardType::Clipboard, &text);
-                pending_copy = show_notice.then_some(text);
-            }
+        if phase == DisplayPhase::Agent
+            && output.len() < INPUT_LIMIT
+            && let Some((text, show_notice)) = copy_request.take()
+        {
+            copy_to_clipboard(&mut output, &text);
+            pending_copy = show_notice.then_some(text);
         }
         let before = written;
         let complete = write_pending(&mut terminal.output, &output, &mut written)?;
-        terminal.output_state.process(&output[before..written]);
         if written > before {
             drain_deadline = None;
         }
@@ -659,21 +684,20 @@ fn relay(
         if master_closed && diagnostics_closed {
             if output.is_empty() {
                 if finishing {
-                    termios::tcsetattr(&terminal.input, SetArg::TCSANOW, &terminal.original)?;
-                    terminal.active = false;
-                    return Ok(());
+                    return terminal.hand_back();
+                }
+                if let Some(open) = view.take() {
+                    close_view(terminal, &mut output, master, open, &mut nudge)?;
+                    input.open = false;
                 }
                 let hidden = !visible && phase != DisplayPhase::Ready && !content_ready;
-                if hidden && (native_startup.is_some() || !native) {
+                if hidden {
                     output.extend_from_slice(startup::CLEAR);
                 }
-                if hidden && let Some(mut startup) = native_startup.take() {
-                    output.append(&mut startup.bytes);
-                } else if hidden || (visible && (native || !dirty)) {
+                if hidden && let Some(startup) = native_startup.take() {
+                    output.extend(terminal.output_state.process(&startup.bytes));
+                } else {
                     restore_screen(&mut output, terminal.output_state.alternate())?;
-                    if !native {
-                        screen.write_primary(&mut output)?;
-                    }
                     finishing = true;
                 }
             }
@@ -686,15 +710,16 @@ fn relay(
                 return Ok(());
             }
         }
+        let held = view.as_ref().map_or(0, |open| open.held.len());
         let mut fds = [
             libc::pollfd {
-                fd: if master_closed || input.selecting {
+                fd: if master_closed {
                     -1
                 } else {
                     master.as_raw_fd()
                 },
                 events: (if phase != DisplayPhase::Ready
-                    && pending_input.replies < INPUT_LIMIT
+                    && held < HELD_LIMIT
                     && output.len()
                         + native_startup
                             .as_ref()
@@ -718,11 +743,8 @@ fn relay(
                 } else {
                     terminal.input.as_raw_fd()
                 },
-                events: if pending_input.keyboard < INPUT_LIMIT {
-                    libc::POLLIN
-                } else {
-                    0
-                },
+                // Whatever the agent reads, because the keys of `box` are in here too
+                events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
@@ -773,12 +795,34 @@ fn relay(
                     if phase == DisplayPhase::Startup {
                         phase = DisplayPhase::Ready;
                     }
+                    let mut agent = &bytes[..n];
                     if let Some(startup) = &mut native_startup {
-                        startup.push(&bytes[..n], &mut output);
-                    } else if native {
-                        output.extend_from_slice(&bytes[..n]);
-                    } else {
-                        dirty |= screen.process(&bytes[..n]);
+                        let start = output.len();
+                        startup.push(agent, &mut output);
+                        let modes = output.split_off(start);
+                        output.extend(terminal.output_state.process(&modes));
+                        agent = &[];
+                    }
+                    if view.is_none()
+                        && let Some(at) = opening
+                    {
+                        // Pass the agent's bytes through up to the first place the view may open.
+                        while let Some((byte, rest)) = agent.split_first()
+                            && !may_open(&terminal.output_state, at)
+                        {
+                            output.extend(terminal.output_state.process(&[*byte]));
+                            agent = rest;
+                        }
+                        if may_open(&terminal.output_state, at) && !finishing {
+                            opening = None;
+                            view = Some(open_view(terminal, &mut output));
+                            dirty = true;
+                        }
+                    }
+                    let host = terminal.output_state.process(agent);
+                    match &mut view {
+                        Some(open) => open.held.extend(host),
+                        None => output.extend(host),
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => master_closed = true,
@@ -804,52 +848,132 @@ fn relay(
                 Err(e) => return Err(e),
             }
         }
-        if master_closed && diagnostics_closed {
-            dirty |= screen.finish_output();
-        }
-        update_input_modes(&mut input, screen.mode());
+        input.available = worker.is_some() && visible;
+        // While the line about policy shows, `box` keeps the mouse, or a wheel would send arrow keys
+        input.agent_mouse = terminal.output_state.sgr_mouse() && view.is_none();
+        let start = input.between_units();
         if fds[1].revents != 0 {
-            let room = bytes
-                .len()
-                .min(INPUT_LIMIT.saturating_sub(pending_input.keyboard));
-            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes[..room]) {
+            match nix::unistd::read(terminal.input.as_raw_fd(), &mut bytes) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "terminal input closed",
                     ));
                 }
-                Ok(n) if native => forwarded_input.extend_from_slice(&bytes[..n]),
                 Ok(n) => input.route(&bytes[..n], &mut forwarded_input),
                 Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => {}
                 Err(e) => return Err(e.into()),
             }
         }
+        terminal.answered |= input.answered;
         input.flush_escape(&mut forwarded_input);
-        for action in input.actions.drain(..) {
-            match action {
-                input::Action::Select(click) => {
-                    if let Some(text) = screen.select(click) {
-                        copy_request = Some((text, false));
-                    }
-                    dirty = true;
-                }
-                input::Action::ClearSelection => dirty |= screen.clear_selection(),
-                input::Action::CopyPath(path) => copy_request = Some((path, true)),
-                input::Action::Scroll(scroll) => {
-                    dirty |= screen.clear_selection();
-                    dirty |= screen.scroll(scroll);
-                }
-            }
+        if pending_input.push(&forwarded_input, start) {
+            diagnostics.message(
+                "box: the agent left 16 MiB of input unread; box drops new input until it reads\n",
+            );
         }
-        pending_input.push(InputSource::Keyboard, std::mem::take(&mut forwarded_input));
-        if phase == DisplayPhase::Agent {
-            pending_input.push(InputSource::Reply, screen.take_replies(&mut output));
-        }
+        forwarded_input.clear();
         if !master_closed {
             pending_input.write(master)?;
         }
     }
+}
+
+/// Whether the activity view may open now: between the agent's escape sequences and characters and
+/// after its synchronized update, or anywhere after a short wait for that.
+fn may_open(state: &native::OutputState, requested: Instant) -> bool {
+    state.boundary() && !state.synchronized() || requested.elapsed() >= SEQUENCE_WAIT
+}
+
+/// Open the activity view on the host's alternate screen, which keeps the agent's screen. An agent
+/// already on the alternate screen is drawn over, and redrawn when the view closes.
+fn open_view(terminal: &mut Terminal, output: &mut Vec<u8>) -> OpenView {
+    let over_alternate = terminal.output_state.alternate().is_some();
+    let synchronized = terminal.output_state.synchronized();
+    terminal.output_state.cut(output);
+    if synchronized {
+        output.extend_from_slice(b"\x1b[?2026l");
+    }
+    // tmux does not save the character sets with the screen
+    output.extend_from_slice(b"\x1b7");
+    if !over_alternate {
+        output.extend_from_slice(b"\x1b[?1049h");
+        terminal.view_screen = true;
+    }
+    // What the agent left on its alternate screen goes: an image, double lines, and an open link
+    output.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[0m\x1b[2J");
+    output.extend_from_slice(
+        b"\x1b(B\x0f\x1b[?2004h\x1b[?69l\x1b[?25l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1005l\x1b[?1015l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
+    );
+    OpenView {
+        over_alternate,
+        synchronized,
+        held: Vec::new(),
+    }
+}
+
+/// What the user reads alone on the screen while policy is off, in colors that the agent can't change unless
+/// the user wants none.
+fn policy_notice(terminal: &Terminal) -> String {
+    let color = if terminal.color {
+        "\x1b[1;38;2;228;232;235;48;2;190;48;35m"
+    } else {
+        ""
+    };
+    format!(
+        "\x1b[?6l\x1b[0m\x1b[2J\x1b[H{color} POLICY OFF  To turn it on again, press {} and then Ctrl+\\ ",
+        terminal.view_key
+    )
+}
+
+/// Close the activity view: give the host back the agent's screen and modes, then the agent output
+/// the view held.
+fn close_view(
+    terminal: &mut Terminal,
+    output: &mut Vec<u8>,
+    master: &File,
+    open: OpenView,
+    nudge: &mut Option<Instant>,
+) -> io::Result<()> {
+    output.extend_from_slice(b"\x1b[0m");
+    if !open.over_alternate {
+        output.extend_from_slice(b"\x1b[?1049l");
+        terminal.view_screen = false;
+    }
+    output.extend_from_slice(b"\x1b8");
+    terminal.output_state.restore_modes(output);
+    if open.synchronized {
+        output.extend_from_slice(b"\x1b[?2026h");
+    }
+    output.extend_from_slice(&open.held);
+    if open.over_alternate {
+        resize_child(
+            master,
+            Winsize {
+                ws_row: terminal.size.ws_row.saturating_sub(1).max(1),
+                ..terminal.size
+            },
+        )?;
+        *nudge = Some(Instant::now() + REDRAW_NUDGE);
+    }
+    Ok(())
+}
+
+fn resize_child(master: &File, size: Winsize) -> io::Result<()> {
+    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } == -1 {
+        match io::Error::last_os_error() {
+            error if matches!(error.raw_os_error(), Some(libc::EIO | libc::EBADF)) => Ok(()),
+            error => Err(error),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn copy_to_clipboard(output: &mut Vec<u8>, text: &str) {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    output.extend_from_slice(format!("\x1b]52;c;{encoded}\x07").as_bytes());
 }
 
 fn write_pending(output: &mut impl Write, bytes: &[u8], written: &mut usize) -> io::Result<bool> {
@@ -905,16 +1029,14 @@ pub(super) fn nonblocking_output(output: impl AsFd) -> io::Result<File> {
         .open(nix::unistd::ttyname(output)?)
 }
 
-enum InputSource {
-    Keyboard,
-    Reply,
-}
-
+/// The input that the agent has not read.
 #[derive(Default)]
 struct PendingInput {
-    chunks: VecDeque<(InputSource, Vec<u8>, usize)>,
-    keyboard: usize,
-    replies: usize,
+    bytes: VecDeque<u8>,
+    /// Whether the agent leaves so much unread that `box` drops what comes.
+    dropping: bool,
+    /// Whether `box` has dropped any input in this run.
+    dropped: bool,
     closed: bool,
 }
 
@@ -927,36 +1049,36 @@ impl PendingInput {
     }
 
     fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.bytes.is_empty()
     }
-    fn push(&mut self, source: InputSource, bytes: Vec<u8>) {
+
+    /// Hold or drop `bytes` for the agent, as the last `start` decided, so that a paste or an answer of the
+    /// terminal arrives whole or not at all, and return whether this is the first drop.
+    fn push(&mut self, bytes: &[u8], start: bool) -> bool {
+        if start {
+            self.dropping = self.bytes.len() >= UNREAD_LIMIT;
+        }
         if self.closed || bytes.is_empty() {
-            return;
+            return false;
         }
-        match source {
-            InputSource::Keyboard => self.keyboard += bytes.len(),
-            InputSource::Reply => self.replies += bytes.len(),
+        if !self.dropping {
+            self.bytes.extend(bytes);
+            return false;
         }
-        self.chunks.push_back((source, bytes, 0));
+        !std::mem::replace(&mut self.dropped, true)
     }
+
     fn write(&mut self, master: &mut impl Write) -> io::Result<()> {
-        let Some((source, bytes, consumed)) = self.chunks.front_mut() else {
+        if self.is_empty() {
             return Ok(());
-        };
-        match master.write(&bytes[*consumed..]) {
+        }
+        match master.write(self.bytes.as_slices().0) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "terminal input write stopped",
             )),
             Ok(n) => {
-                *consumed += n;
-                match source {
-                    InputSource::Keyboard => self.keyboard -= n,
-                    InputSource::Reply => self.replies -= n,
-                }
-                if *consumed == bytes.len() {
-                    self.chunks.pop_front();
-                }
+                self.bytes.drain(..n);
                 Ok(())
             }
             Err(e)
@@ -976,37 +1098,20 @@ impl PendingInput {
     }
 }
 
-fn update_input_modes(input: &mut Input, modes: TermMode) {
-    input.agent_paste = modes.contains(TermMode::BRACKETED_PASTE);
-    input.mouse = Mouse {
-        tracking: if modes.contains(TermMode::MOUSE_MOTION) {
-            1003
-        } else if modes.contains(TermMode::MOUSE_DRAG) {
-            1002
-        } else if modes.contains(TermMode::MOUSE_REPORT_CLICK) {
-            1000
-        } else {
-            0
-        },
-        format: if modes.contains(TermMode::SGR_MOUSE) {
-            1006
-        } else if modes.contains(TermMode::UTF8_MOUSE) {
-            1005
-        } else {
-            0
-        },
-    };
-}
-
 struct Terminal {
     input: File,
     output: File,
     resizes: Signals,
     original: Termios,
     size: Winsize,
-    panel_rows: u16,
+    /// Whether the host shows the activity view's alternate screen, which `box` must leave.
+    view_screen: bool,
+    /// The key that opens and closes the view.
+    view_key: crate::key_bindings::Key,
     active: bool,
     color: bool,
+    /// Whether the terminal has answered in this run.
+    answered: bool,
     output_state: native::OutputState,
 }
 
@@ -1018,8 +1123,10 @@ impl Terminal {
             resizes: Signals::new([libc::SIGWINCH])?,
             original: termios::tcgetattr(io::stdin())?,
             size: terminal_size(0)?,
-            panel_rows: 1,
+            view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             output_state: native::OutputState::default(),
             color: std::env::var("TERM").is_ok_and(|term| term != "dumb")
                 && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
@@ -1033,6 +1140,15 @@ impl Terminal {
         self.active = true;
         Ok(())
     }
+
+    /// Give the terminal back to the shell, without the answers that it still owes the agent.
+    fn hand_back(&mut self) -> io::Result<()> {
+        // A terminal that does not answer keeps nobody waiting for long
+        let _ = answers::read_owed(self);
+        termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original)?;
+        self.active = false;
+        Ok(())
+    }
 }
 
 impl Drop for Terminal {
@@ -1040,8 +1156,11 @@ impl Drop for Terminal {
         if !self.active {
             return;
         }
+        if self.view_screen {
+            let _ = (&self.output).write_all(b"\x1b[?1049l");
+        }
         let _ = restore_screen(&mut &self.output, self.output_state.alternate());
-        let _ = termios::tcsetattr(&self.input, SetArg::TCSANOW, &self.original);
+        let _ = self.hand_back();
     }
 }
 
@@ -1052,9 +1171,9 @@ fn restore_screen(output: &mut impl Write, alternate: Option<u16>) -> io::Result
     }
     write!(
         output,
-        "\x1b[!p\x1b7\x1b[?6l\x1b[r\x1b8\
+        "\x1b[!p\x1b7\x1b[?6l\x1b[?69l\x1b[r\x1b8\
              \x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\
-             \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[=0u\
+             \x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?2031l\x1b[?2048l\x1b[=0u\x1b[>4m\
              \x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b(B\x1b[0m\x1b[0 q\x1b[?25h"
     )
 }
@@ -1074,28 +1193,39 @@ pub(super) fn terminal_size(fd: i32) -> io::Result<Winsize> {
     Ok(size)
 }
 
-fn child_size(mut size: Winsize, panel_rows: u16) -> Winsize {
-    size.ws_col = size
-        .ws_col
-        .max(alacritty_terminal::term::MIN_COLUMNS as u16);
-    if panel_rows == 0 {
-        return size;
-    }
-    size.ws_row = size
-        .ws_row
-        .saturating_sub(panel_rows)
-        .saturating_sub(1)
-        .max(1);
-    size
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    /// A frame of `bytes` for `request`.
+    fn frame(request: BannerRequest, bytes: Vec<u8>) -> BannerFrame {
+        BannerFrame {
+            request,
+            bytes,
+            controls: None,
+            files: Vec::new(),
+            scroll: 0,
+            page: 0,
+        }
+    }
+
+    /// A worker that draws `text` at the top of the open view.
+    fn drawing(text: &'static str) -> impl FnOnce(BannerRequest) -> io::Result<BannerWorker> {
+        move |initial| {
+            BannerWorker::spawn(initial, move |request| {
+                let bytes = if request.open {
+                    format!("\x1b[2J\x1b[1;1H{text}").into_bytes()
+                } else {
+                    Vec::new()
+                };
+                Ok(frame(request, bytes))
+            })
+        }
+    }
 
     #[test]
-    fn every_decision_from_a_burst_reaches_the_banner_count() {
+    fn every_decision_from_a_burst_reaches_the_view_count() {
         let (sender, receiver) = mpsc::channel();
         let total = DECISIONS_PER_FRAME * 3 + 7;
         for index in 0..total {
@@ -1110,18 +1240,12 @@ mod tests {
                 .unwrap();
         }
         let denied = (0..total).filter(|index| index % 5 != 0).count();
-        let size = Winsize {
-            ws_row: 20,
-            ws_col: 200,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
         let request = BannerRequest {
+            open: true,
             columns: 199,
-            minimized: false,
             activity: super::super::history::ActivityView::default(),
-            host_rows: 20,
-            child_rows: child_size(size, BANNER_ROWS).ws_row,
+            rows: 20,
+            scroll: 0,
             pointer: None,
             color: false,
             policy: PolicyStatus::default(),
@@ -1160,7 +1284,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "banner never showed {expected}: {text}"
+                "the view never showed {expected}: {text}"
             );
             let _ = worker.requests.try_send(request.clone());
         }
@@ -1172,79 +1296,122 @@ mod tests {
         let policy = "/profiles/claude/policy.dw";
         for width in [4, 60, 120] {
             for height in [1, 2, 3, 5, 8, 40] {
-                for minimized in [true, false] {
-                    let size = Winsize {
-                        ws_row: height,
-                        ws_col: width,
-                        ws_xpixel: 0,
-                        ws_ypixel: 0,
-                    };
-                    let request = BannerRequest {
-                        columns: usize::from(width - 1),
-                        minimized,
-                        activity: super::super::history::ActivityView::default(),
-                        host_rows: height,
-                        child_rows: child_size(size, if minimized { 1 } else { BANNER_ROWS })
-                            .ws_row,
-                        pointer: None,
-                        color: false,
-                        policy: PolicyStatus::default(),
-                        copied: Some((config.into(), Instant::now())),
-                    };
-                    let worker = BannerWorker::new(
-                        Banner::new("claude", config, policy),
-                        || None,
-                        request.clone(),
-                    )
+                let request = BannerRequest {
+                    open: true,
+                    columns: usize::from(width - 1),
+                    activity: super::super::history::ActivityView::default(),
+                    rows: height,
+                    scroll: 0,
+                    pointer: None,
+                    color: false,
+                    policy: PolicyStatus::default(),
+                    copied: Some((config.into(), Instant::now())),
+                };
+                let worker = BannerWorker::new(
+                    Banner::new("claude", config, policy),
+                    || None,
+                    request.clone(),
+                )
+                .unwrap();
+                let frame = worker
+                    .frames
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
                     .unwrap();
-                    let frame = worker
-                        .frames
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap()
-                        .unwrap();
-                    let mut screen = vt100::Parser::new(height, width, 0);
-                    screen.process(&frame.bytes);
-                    for (path, name) in [(policy, "policy.dw"), (config, "profile.toml")] {
-                        let visible_row = screen
-                            .screen()
-                            .rows(0, width)
-                            .position(|line| line.contains(name))
-                            .map(|row| row as u16 + 1);
-                        let target = frame.files.iter().find(|(_, file)| file == path);
-                        assert_eq!(
-                            target.map(|(area, _)| area.y),
-                            visible_row,
-                            "{width}x{height}, minimized={minimized}, {name}"
-                        );
-                        if let Some((area, _)) = target {
-                            if path == config && area.y > request.child_rows + 1 {
-                                assert!(
-                                    screen
-                                        .screen()
-                                        .rows(0, width)
-                                        .nth(usize::from(area.y - 2))
-                                        .unwrap()
-                                        .contains("Copied path")
-                                );
-                            }
-                            let mut input = Input::new();
-                            input.minimized = minimized;
-                            input.native_rows = request.child_rows;
-                            input.files = frame.files.clone();
-                            let mut agent = Vec::new();
-                            input.route(
-                                format!("\x1b[<0;{};{}M", area.x + 1, area.y).as_bytes(),
-                                &mut agent,
+                let mut screen = vt100::Parser::new(height, width, 0);
+                screen.process(&frame.bytes);
+                for (path, name) in [(policy, "policy.dw"), (config, "profile.toml")] {
+                    let visible_row = screen
+                        .screen()
+                        .rows(0, width)
+                        .position(|line| line.contains(name))
+                        .map(|row| row as u16 + 1);
+                    let target = frame.files.iter().find(|(_, file)| file == path);
+                    assert_eq!(
+                        target.map(|(area, _)| area.y),
+                        visible_row,
+                        "{width}x{height}, {name}"
+                    );
+                    if let Some((area, _)) = target {
+                        if path == config && area.y > 1 {
+                            assert!(
+                                screen
+                                    .screen()
+                                    .rows(0, width)
+                                    .nth(usize::from(area.y - 1))
+                                    .unwrap()
+                                    .contains("Copied path")
                             );
-                            assert!(matches!(
-                                input.actions.as_slice(),
-                                [input::Action::CopyPath(copied)] if copied == path
-                            ));
-                            assert!(agent.is_empty());
                         }
+                        let mut input = Input::new();
+                        input.open = true;
+                        input.files = frame.files.clone();
+                        let mut agent = Vec::new();
+                        input.route(
+                            format!("\x1b[<0;{};{}M", area.x + 1, area.y).as_bytes(),
+                            &mut agent,
+                        );
+                        assert!(matches!(
+                            input.actions.as_slice(),
+                            [input::Action::CopyPath(copied)] if copied == path
+                        ));
+                        assert!(agent.is_empty());
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_closed_view_records_decisions_without_drawing() {
+        let queued = Arc::new(Mutex::new(std::collections::VecDeque::from([Decision {
+            permitted: false,
+            action: "net:connect".into(),
+            resource: "closed.example:443".into(),
+            reason: None,
+            rule: "<default-deny>".into(),
+        }])));
+        let source = Arc::clone(&queued);
+        let mut request = BannerRequest {
+            open: false,
+            columns: 119,
+            activity: super::super::history::ActivityView::LatestDenials,
+            rows: 20,
+            scroll: 0,
+            pointer: None,
+            color: false,
+            policy: PolicyStatus::default(),
+            copied: None,
+        };
+        let worker = BannerWorker::new(
+            Banner::new("claude", "/p/profile.toml", "/p/policy.dw"),
+            move || source.lock().unwrap().pop_front(),
+            request.clone(),
+        )
+        .unwrap();
+        let closed = worker
+            .frames
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(closed.bytes.is_empty());
+        assert!(
+            queued.lock().unwrap().is_empty(),
+            "a closed view still takes decisions, so Box Core's channel never fills"
+        );
+        request.open = true;
+        worker.requests.send(request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = worker
+                .frames
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            if String::from_utf8_lossy(&frame.bytes).contains("closed.example:443") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the denial never showed");
         }
     }
 
@@ -1258,13 +1425,8 @@ mod tests {
     }
 
     #[test]
-    fn native_display_hides_startup_logs_and_preserves_terminal_bytes() {
-        assert!(exercise_worker(|_| unreachable!(), 12, None, true).is_empty());
-    }
-
-    #[test]
     fn early_exit_and_slow_output_keep_the_final_screen() {
-        for (native, slow) in [(true, false), (false, false), (false, true)] {
+        for slow in [false, true] {
             let size = Winsize {
                 ws_row: 40,
                 ws_col: 120,
@@ -1280,16 +1442,17 @@ mod tests {
                 input,
                 resizes: Signals::new([libc::SIGWINCH]).unwrap(),
                 size,
-                panel_rows: u16::from(!native),
+                view_screen: false,
+                view_key: crate::key_bindings::KeyBindings::default().activity_view,
                 active: false,
+                answered: false,
                 color: false,
                 output_state: native::OutputState::default(),
             };
             terminal.start().unwrap();
             nonblocking(&host);
             nonblocking(&terminal.output);
-            let inner =
-                openpty(&child_size(size, terminal.panel_rows), &terminal.original).unwrap();
+            let inner = openpty(&size, &terminal.original).unwrap();
             let mut master = File::from(inner.master);
             let mut child = File::from(inner.slave);
             let workload_terminal = child.try_clone().unwrap();
@@ -1307,9 +1470,6 @@ mod tests {
                     drop(write);
                 }))
             } else {
-                if !native {
-                    child.write_all(b"PRIMARY").unwrap();
-                }
                 child.write_all(b"\x1b[?1049h").unwrap();
                 drop(child);
                 drop(write);
@@ -1323,17 +1483,10 @@ mod tests {
                     &mut master,
                     workload_terminal,
                     &mut diagnostics,
-                    (!native).then_some(&policy),
+                    Some(&policy),
                     "test",
                     |initial| {
-                        BannerWorker::spawn(initial, |request| {
-                            Ok(BannerFrame {
-                                request,
-                                bytes: Vec::new(),
-                                controls: None,
-                                files: Vec::new(),
-                            })
-                        })
+                        BannerWorker::spawn(initial, |request| Ok(frame(request, Vec::new())))
                     },
                 );
                 (result, terminal)
@@ -1356,7 +1509,7 @@ mod tests {
                 assert!(
                     last_output.elapsed() < Duration::from_secs(10)
                         && started.elapsed() < Duration::from_secs(60),
-                    "relay did not finish: native={native}, slow={slow}, bytes={}",
+                    "relay did not finish: slow={slow}, bytes={}",
                     output.len()
                 );
                 std::thread::sleep(Duration::from_millis(if slow { 25 } else { 2 }));
@@ -1371,10 +1524,7 @@ mod tests {
             assert_eq!(saved.metadata().unwrap().len(), 0);
             assert!(!terminal.active);
             if !slow {
-                assert_eq!(
-                    output.windows(8).any(|bytes| bytes == b"\x1b[?1049h"),
-                    native
-                );
+                assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1049h"));
             }
             let mut screen = vt100::Parser::new(size.ws_row, size.ws_col, 2000);
             screen.process(&output);
@@ -1383,10 +1533,7 @@ mod tests {
             if slow {
                 assert!(screen.screen().contents().contains("FINAL FAREWELL\n$ "));
             } else {
-                assert_eq!(
-                    screen.screen().contents(),
-                    if native { "$ " } else { "PRIMARY\n$ " }
-                );
+                assert_eq!(screen.screen().contents(), "$ ");
             }
         }
     }
@@ -1410,7 +1557,7 @@ mod tests {
         }
     }
 
-    fn relay_terminal(native: bool) -> (Terminal, File, File, File) {
+    fn relay_terminal() -> (Terminal, File, File, File) {
         let size = Winsize {
             ws_row: 12,
             ws_col: 60,
@@ -1424,7 +1571,7 @@ mod tests {
         termios::cfmakeraw(&mut raw);
         termios::tcsetattr(&input, SetArg::TCSANOW, &raw).unwrap();
         nonblocking(&host);
-        let inner = openpty(&child_size(size, u16::from(!native)), &raw).unwrap();
+        let inner = openpty(&size, &raw).unwrap();
         let master = File::from(inner.master);
         let child = File::from(inner.slave);
         nonblocking(&master);
@@ -1435,8 +1582,10 @@ mod tests {
             resizes: Signals::new([libc::SIGWINCH]).unwrap(),
             original: raw,
             size,
-            panel_rows: u16::from(!native),
+            view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             color: false,
         };
         terminal.start().unwrap();
@@ -1444,511 +1593,747 @@ mod tests {
         (terminal, host, master, child)
     }
 
-    fn exercise_worker(
-        start: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
-        child_rows: u16,
-        banner_ready: Option<&str>,
-        native: bool,
-    ) -> String {
-        exercise(start, child_rows, banner_ready, native, 1).0
+    /// The relay between a host terminal the test drives and an agent end the test writes.
+    struct Session {
+        host: File,
+        child: File,
+        screen: vt100::Parser,
+        output: Vec<u8>,
+        relay: Option<std::thread::JoinHandle<io::Result<()>>>,
+        _core: File,
+        _host_lifetime: File,
+        _scene: super::super::policy::tests::Scene,
+        /// Each policy that `box` installs, which takes effect once the test has received it.
+        installs: mpsc::Receiver<String>,
     }
 
-    /// Run the relay as `exercise_worker` does, and keep the agent running until the policy worker
-    /// has installed `installs` policies. Return the diagnostics and each installed policy.
-    fn exercise(
-        start: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
-        child_rows: u16,
-        banner_ready: Option<&str>,
-        native: bool,
-        installs: usize,
-    ) -> (String, Vec<String>) {
-        let (mut terminal, mut host, mut master, mut child) = relay_terminal(native);
-        let workload_terminal = child.try_clone().unwrap();
-        let size = terminal.size;
-        let (read, write) = nix::unistd::pipe().unwrap();
-        let mut core_output = File::from(write);
-        let saved = tempfile::NamedTempFile::new().unwrap();
-        let mut diagnostics = Log::new(File::from(read), saved.reopen());
-        let _host_lifetime = terminal.output.try_clone().unwrap();
-        let (ready, readiness) = mpsc::channel();
-        let (toggled, toggles) = mpsc::channel();
-        let (installed, all_installed) = mpsc::channel();
-        let scene = super::super::policy::tests::Scene::new();
-        let mut count = 0;
-        let policy = scene.start(move |policy| {
-            toggled.send(policy.text.clone()).unwrap();
-            count += 1;
-            if count == installs {
-                let _ = installed.send(());
-            }
-            Ok(())
-        });
-        // With a banner running, Ctrl+\ belongs to `box`: it turns policy off once a frame is on
-        // screen, and does nothing before. Without a banner it reaches the agent.
-        let banner_running = !native && child_rows < size.ws_row;
-        let banner_up = banner_running && banner_ready.is_some();
-        let expected: &'static [u8] = if banner_running {
-            b"ping\r"
-        } else {
-            b"\x1cping\r"
-        };
-        let relay_thread = std::thread::spawn(move || {
-            relay(
-                &mut terminal,
-                &mut master,
-                workload_terminal,
-                &mut diagnostics,
-                (!native).then_some(&policy),
-                "test",
-                start,
+    impl Session {
+        fn start(
+            worker: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
+        ) -> Self {
+            Self::with_key(
+                crate::key_bindings::KeyBindings::default().activity_view,
+                worker,
             )
-        });
-        let native_bytes = b"\x1b[?u\x1b]52;c;?\x07\x1b_Ga=q;AAAA\x1b\\";
-        let child_thread = std::thread::spawn(move || {
-            core_output.write_all(&vec![b' '; 33 * 1024]).unwrap();
-            core_output.write_all(b"CORE_START\n").unwrap();
-            if native {
-                child.write_all(native_bytes).unwrap();
-            }
-            child
-                .write_all(b"\x1b[2J\x1b[?1h\x1b[?2004h\x1b[6n")
-                .unwrap();
-            let mut fds = [libc::pollfd {
-                fd: child.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            assert!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) } > 0);
-            let mut reply = [0; 6];
-            child.read_exact(&mut reply).unwrap();
-            assert_eq!(&reply, b"\x1b[1;1R");
-            assert!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) } > 0);
-            let mut keys = [0; 5];
-            child.read_exact(&mut keys).unwrap();
-            assert_eq!(&keys, b"load\r");
-            child.write_all(b"\x1b[HBEFORE").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let current = terminal_size(child.as_raw_fd()).unwrap();
-                if current.ws_row == child_rows && current.ws_col == size.ws_col + u16::from(native)
-                {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "child was not resized");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            ready.send(()).unwrap();
-            let mut fds = [libc::pollfd {
-                fd: child.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            assert!(
-                unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) } > 0,
-                "relay stopped forwarding keys"
-            );
-            let mut keys = vec![0; expected.len()];
-            child.read_exact(&mut keys).unwrap();
-            assert_eq!(&keys, expected);
-            if banner_up {
-                all_installed
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("the policy worker installed each policy");
-            }
-            core_output.write_all(&b"\nCORE_LIVE\n".repeat(16)).unwrap();
-            child
-                .write_all(b"\x1b[?1049hTRANSIENT\x1b[?1049l\x1b[?2026h\x1b[999;1HDONE\r\n")
-                .unwrap();
-        });
-        let deadline = Instant::now() + Duration::from_secs(7);
-        let mut screen = vt100::Parser::new(size.ws_row, size.ws_col, 1000);
-        let mut sent = false;
-        let mut loading_seen = false;
-        let mut output = Vec::new();
-        let mut child_ready = false;
-        let mut bytes = [0; 8192];
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "relay did not finish after child EOF"
-            );
-            child_ready |= readiness.try_recv().is_ok();
-            if native && !loading_seen && output.windows(4).any(|part| part == b"\x1b[6n") {
-                assert!(
-                    output
-                        .windows(native_bytes.len())
-                        .any(|part| part == native_bytes)
-                );
-                let resized = Winsize {
-                    ws_col: size.ws_col + 1,
-                    ..size
-                };
-                assert_ne!(
-                    unsafe { libc::ioctl(host.as_raw_fd(), libc::TIOCSWINSZ as _, &resized) },
-                    -1
-                );
-                host.write_all(b"\x1b[1;1Rload\r").unwrap();
-                loading_seen = true;
-            }
-            if !native
-                && !loading_seen
-                && screen.screen().application_cursor()
-                && screen.screen().bracketed_paste()
-                && screen
-                    .screen()
-                    .contents()
-                    .contains("Starting test in the box")
-            {
-                assert!(!screen.screen().contents().contains("BANNER"));
-                host.write_all(b"load\r").unwrap();
-                loading_seen = true;
-            }
-            if !sent
-                && child_ready
-                && screen.screen().contents().contains("BEFORE")
-                && banner_ready.is_none_or(|text| screen.screen().contents().contains(text))
-            {
-                host.write_all(b"\x1cping\r").unwrap();
-                sent = true;
-            }
-            match host.read(&mut bytes) {
-                Ok(n) => {
-                    output.extend_from_slice(&bytes[..n]);
-                    screen.process(&bytes[..n]);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) || error.raw_os_error() == Some(libc::EIO) => {}
-                Err(error) => panic!("host read: {error}"),
-            }
-            if relay_thread.is_finished() {
-                relay_thread.join().unwrap().unwrap();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
         }
-        let report = std::fs::read_to_string(saved.path()).unwrap();
-        assert!(
-            report.contains("CORE_START\n"),
-            "startup stderr was not captured"
-        );
-        assert!(
-            !output
-                .windows(b"CORE_START".len())
-                .any(|bytes| bytes == b"CORE_START"),
-            "startup stderr reached the visible screen"
-        );
-        assert!(
-            !output
-                .windows(b"CORE_LIVE".len())
-                .any(|bytes| bytes == b"CORE_LIVE"),
-            "Core messages reached the agent display"
-        );
-        let startup = format!("{}CORE_START\n", " ".repeat(33 * 1024));
-        let live = "\nCORE_LIVE\n".repeat(16);
-        assert!(report.contains(&live), "runtime stderr was not captured");
-        let diagnostics = report.replacen(&startup, "", 1).replacen(&live, "", 1);
-        assert!(
-            !diagnostics.contains("TRANSIENT"),
-            "workload output reached the log"
-        );
-        while let Ok(n) = host.read(&mut bytes) {
-            if n == 0 {
-                break;
-            }
-            screen.process(&bytes[..n]);
-        }
-        child_thread.join().unwrap();
-        assert!(loading_seen, "no startup indicator before the agent drew");
-        let mut policies = Vec::new();
-        if banner_up {
-            assert_eq!(
-                toggles.recv_timeout(Duration::from_secs(2)).unwrap(),
-                scene.profile.off()
-            );
-            policies.extend(toggles.try_iter());
-        } else {
-            assert!(
-                toggles.recv_timeout(Duration::from_millis(200)).is_err(),
-                "Ctrl+\\ changed policy without a banner"
-            );
-        }
-        assert!(!screen.screen().alternate_screen());
-        screen.process(b"$ ");
-        assert!(screen.screen().contents().contains("DONE\n$ "));
-        let mut contents = screen.screen().contents();
-        screen.screen_mut().set_scrollback(1000);
-        contents.push_str(&screen.screen().contents());
-        assert!(
-            !contents.contains("CORE_LIVE"),
-            "Core messages overwrote the agent screen: {contents}"
-        );
-        assert!(contents.contains("BEFORE"), "{contents}");
-        assert!(
-            contents.contains("DONE"),
-            "synchronized output lost at EOF: {contents}"
-        );
-        (diagnostics, policies)
-    }
 
-    #[test]
-    fn scrolling_and_copying_pause_redraws_until_release_or_cancellation() {
-        let (mut terminal, mut host, mut master, mut child) = relay_terminal(false);
-        let workload_terminal = child.try_clone().unwrap();
-        let size = terminal.size;
-        let _host_lifetime = terminal.output.try_clone().unwrap();
-        let (read, core_output) = nix::unistd::pipe().unwrap();
-        let mut diagnostics = Log::new(File::from(read), tempfile::tempfile());
-        let scene = super::super::policy::tests::Scene::new();
-        let policy = scene.start(|_| Ok(()));
-        let worker = std::thread::spawn(move || {
-            relay(
-                &mut terminal,
-                &mut master,
-                workload_terminal,
-                &mut diagnostics,
-                Some(&policy),
-                "test",
-                |initial| {
-                    BannerWorker::spawn(initial, |request| {
-                        Ok(BannerFrame {
-                            bytes: if request.minimized {
-                                b"\x1b[12;1HBANNER".to_vec()
-                            } else {
-                                b"\x1b[12;1HBANNER policy.dw".to_vec()
-                            },
-                            controls: None,
-                            files: vec![(Rect::new(7, 12, 9, 1), "/copy-test/policy.dw".into())],
-                            request,
-                        })
-                    })
-                },
-            )
-        });
-        let mut screen = vt100::Parser::new(size.ws_row, size.ws_col, 0);
-        let mut output = Vec::new();
-        let mut wait = |host: &mut File, done: &dyn Fn(&vt100::Screen, &[u8]) -> bool| {
-            let size = terminal_size(host.as_raw_fd()).unwrap();
-            screen.screen_mut().set_size(size.ws_row, size.ws_col);
-            let deadline = Instant::now() + Duration::from_secs(5);
+        /// Start a session whose view opens on `key`.
+        fn with_key(
+            key: crate::key_bindings::Key,
+            worker: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
+        ) -> Self {
+            let (mut terminal, host, mut master, child) = relay_terminal();
+            terminal.view_key = key;
+            let workload_terminal = child.try_clone().unwrap();
+            let size = terminal.size;
+            let (read, write) = nix::unistd::pipe().unwrap();
+            let mut diagnostics = Log::new(File::from(read), tempfile::tempfile());
+            let host_lifetime = terminal.output.try_clone().unwrap();
+            let (installed, installs) = mpsc::sync_channel(0);
+            let scene = super::super::policy::tests::Scene::new();
+            let policy = scene.start(move |policy| {
+                let _ = installed.send(policy.text.clone());
+                Ok(())
+            });
+            let relay = std::thread::spawn(move || {
+                relay(
+                    &mut terminal,
+                    &mut master,
+                    workload_terminal,
+                    &mut diagnostics,
+                    Some(&policy),
+                    "test",
+                    worker,
+                )
+            });
+            let mut session = Self {
+                host,
+                child,
+                screen: vt100::Parser::new(size.ws_row, size.ws_col, 100),
+                output: Vec::new(),
+                relay: Some(relay),
+                _core: File::from(write),
+                _host_lifetime: host_lifetime,
+                _scene: scene,
+                installs,
+            };
+            // The agent draws its first text, which ends the loading display.
+            session.child.write_all(b"\x1b[2J\x1b[HAGENT").unwrap();
+            session.wait(|screen| screen.contents().contains("AGENT"));
+            session
+        }
+
+        /// Read what the terminal shows, and answer where the cursor is, as a terminal does.
+        fn read_host(&mut self) {
             let mut bytes = [0; 8192];
             loop {
-                match host.read(&mut bytes) {
+                match self.host.read(&mut bytes) {
+                    Ok(0) => return,
                     Ok(n) => {
-                        output.extend_from_slice(&bytes[..n]);
-                        screen.process(&bytes[..n]);
+                        for byte in &bytes[..n] {
+                            self.output.push(*byte);
+                            self.screen.process(&[*byte]);
+                            if self.output.ends_with(b"\x1b[6n") {
+                                let (row, column) = self.screen.screen().cursor_position();
+                                write!(self.host, "\x1b[{};{}R", row + 1, column + 1).unwrap();
+                            }
+                        }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) || error.raw_os_error() == Some(libc::EIO) =>
+                    {
+                        return;
+                    }
                     Err(error) => panic!("host read: {error}"),
                 }
-                if done(screen.screen(), &output) {
-                    break;
+            }
+        }
+
+        fn wait(&mut self, done: impl Fn(&vt100::Screen) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                self.read_host();
+                if done(self.screen.screen()) {
+                    return;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "interaction timed out: {}",
-                    screen.screen().contents()
+                    "timed out; screen:\n{}",
+                    self.screen.screen().contents()
                 );
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(5));
             }
-        };
-        child.write_all(b"\x1b[?2004hREADY").unwrap();
-        wait(&mut host, &|screen, _| {
-            screen.contents().contains("READY")
-                && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion
-        });
-        host.write_all(b"\x1d").unwrap();
-        wait(&mut host, &|screen, _| {
-            screen.contents().contains("policy.dw")
-        });
-        child.write_all(&b"HISTORY\r\n".repeat(16)).unwrap();
-        child.write_all(b"\x1b[2J\x1b[HBEFORE").unwrap();
-        wait(&mut host, &|screen, _| screen.contents().contains("BEFORE"));
-        host.write_all(b"\x1b[<64;2;3M").unwrap();
-        wait(&mut host, &|screen, _| {
-            screen.contents().contains("HISTORY")
-        });
-        host.write_all(b"\x1b[200~\x1b[201~").unwrap();
-        wait(&mut host, &|screen, _| {
-            screen.contents().contains("BEFORE") && !screen.contents().contains("HISTORY")
-        });
-        child
-            .write_all(b"\x1b[6n\x1b[?2026h\x1b[3;1HBUFFERED")
-            .unwrap();
-        host.write_all(b"\x1b[<0;1;1M\x1b[<32;6;1M").unwrap();
-        nonblocking(&child);
-        let mut reply = [0; 18];
-        let mut received = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while received < reply.len() {
-            match child.read(&mut reply[received..]) {
-                Ok(n) => received += n,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => panic!("child read: {error}"),
-            }
-            assert!(Instant::now() < deadline, "synchronized frame was not read");
-            std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(&reply, b"\x1b[200~\x1b[201~\x1b[1;7R");
-        wait(&mut host, &|screen, _| screen.cell(0, 0).unwrap().inverse());
-        child
-            .write_all(b"\x1b[?2026l\x1b[H\x1b[2KBEFORE\x1b[2;1HLIVE")
+
+        /// Wait until the terminal has `bytes` of the agent, which a screen need not show.
+        fn wait_for(&mut self, bytes: &[u8]) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while position(&self.output, bytes).is_none() {
+                assert!(Instant::now() < deadline, "timed out: {bytes:?}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.read_host();
+            }
+        }
+
+        fn type_keys(&mut self, keys: &[u8]) {
+            self.host.write_all(keys).unwrap();
+        }
+
+        /// Type `keys`, and wait until `box` has read them, so it does not read them with later ones.
+        fn press(&mut self, keys: &[u8]) {
+            self.type_keys(keys);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut unread = 1;
+            while unread > 0 {
+                assert!(Instant::now() < deadline, "`box` did not read {keys:?}");
+                std::thread::sleep(Duration::from_millis(5));
+                let terminal = self._host_lifetime.as_raw_fd();
+                // SAFETY: the call writes one number.
+                assert_eq!(
+                    unsafe { libc::ioctl(terminal, libc::FIONREAD, &mut unread) },
+                    0
+                );
+            }
+        }
+
+        /// What the agent receives within a short wait, without blocking.
+        fn agent_input(&mut self, expected: usize) -> Vec<u8> {
+            let mut keys = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while keys.len() < expected && Instant::now() < deadline {
+                let mut fds = [libc::pollfd {
+                    fd: self.child.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                if unsafe { libc::poll(fds.as_mut_ptr(), 1, 20) } > 0 {
+                    let mut bytes = [0; 256];
+                    let n = self.child.read(&mut bytes).unwrap();
+                    keys.extend_from_slice(&bytes[..n]);
+                }
+                self.read_host();
+            }
+            keys
+        }
+
+        fn child_size(&self) -> Winsize {
+            terminal_size(self.child.as_raw_fd()).unwrap()
+        }
+
+        fn finish(mut self) -> (vt100::Parser, Vec<u8>) {
+            let relay = self.relay.take().unwrap();
+            drop(std::mem::replace(
+                &mut self.child,
+                tempfile::tempfile().unwrap(),
+            ));
+            drop(std::mem::replace(
+                &mut self._core,
+                tempfile::tempfile().unwrap(),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !relay.is_finished() {
+                self.read_host();
+                assert!(Instant::now() < deadline, "the relay did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            relay.join().unwrap().unwrap();
+            self.read_host();
+            (
+                std::mem::replace(&mut self.screen, vt100::Parser::new(1, 1, 0)),
+                std::mem::take(&mut self.output),
+            )
+        }
+    }
+
+    /// **What the terminal answers after the end of the run never reaches the shell**, which gets what the
+    /// user types after it, also when the answers keep coming for longer than the wait for one, when a
+    /// terminal that answered before is slow, and when the questions are old.
+    #[test]
+    fn an_answer_that_comes_after_the_run_does_not_reach_the_shell() {
+        let long = answers::WAIT + Duration::from_millis(300);
+        late_answer(b"", Duration::ZERO, Duration::ZERO);
+        late_answer(b"", Duration::ZERO, answers::WAIT * 2 / 3);
+        late_answer(b"\x1b[?62c", Duration::ZERO, long);
+        late_answer(b"", long, Duration::ZERO);
+    }
+
+    /// End a run whose terminal sent `before` earlier, `after` the agent's last questions, and answers each
+    /// of them `late`, while the user types a k.
+    fn late_answer(before: &[u8], after: Duration, late: Duration) {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.type_keys(before);
+        assert_eq!(session.agent_input(before.len()), before);
+        session.child.write_all(b"\x1b]11;?\x07 \x1b[6n").unwrap();
+        session.wait(|screen| screen.cursor_position() == (0, 6));
+        std::thread::sleep(after);
+        let mut shell = session._host_lifetime.try_clone().unwrap();
+        session.child = tempfile::tempfile().unwrap();
+        session._core = tempfile::tempfile().unwrap();
+        let mut answers = b"\x1b[1;7R".to_vec();
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !asked.ends_with(b"\x1b[6n\x1b8") {
+            let mut byte = [0];
+            if session.host.read(&mut byte).is_ok_and(|count| count == 1) {
+                asked.push(byte[0]);
+                session.screen.process(&byte);
+                if asked.ends_with(b"\x1b[6n") {
+                    let (row, column) = session.screen.screen().cursor_position();
+                    answers.extend(format!("k\x1b[{};{}R", row + 1, column + 1).bytes());
+                }
+            }
+            assert!(Instant::now() < deadline, "`box` asked nothing: {asked:?}");
+        }
+        answers.extend(b"typed");
+        for part in [b"\x1b]11;rgb:0/0/0\x07", answers.as_slice()] {
+            std::thread::sleep(late);
+            session.host.write_all(part).unwrap();
+        }
+        session.relay.take().unwrap().join().unwrap().unwrap();
+        let mut bytes = [0; 64];
+        let count = shell.read(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes[..count]), "typed");
+    }
+
+    fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    #[test]
+    fn the_view_leaves_the_agents_screen_and_bytes_untouched_and_replays_held_output() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session
+            .child
+            .write_all(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07\x1b[2;1H\x1b[31mred\x1b[0m text")
             .unwrap();
-        let redraw_at = Instant::now();
-        wait(&mut host, &|screen, _| {
-            assert!(
-                !screen.contents().contains("LIVE") && !screen.contents().contains("BUFFERED"),
-                "agent repainted during selection"
-            );
-            redraw_at.elapsed() >= Duration::from_millis(150)
+        session.wait(|screen| screen.contents().contains("red text"));
+        assert!(position(&session.output, b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07").is_some());
+        let before = session.screen.screen().contents_formatted();
+        session.type_keys(b"\x1d");
+        session.wait(|screen| {
+            screen.alternate_screen() && screen.contents().contains("ACTIVITY VIEW")
         });
-        host.write_all(
-            b"\x1b[<0;6;1m\x1b[<0;8;12M\x1b[<0;8;12m\x1b[<0;3;1M\x1b[<32;6;1M\x1b[<0;6;1m",
-        )
-        .unwrap();
-        wait(&mut host, &|screen, output| {
-            screen.contents().contains("LIVE")
-                && output.windows(16).any(|b| b == b"\x1b]52;c;Rk9SRQ==\x07")
-        });
-        host.write_all(b"\x1b[<0;1;1M\x1b[<32;6;1M").unwrap();
-        wait(&mut host, &|screen, _| screen.cell(0, 0).unwrap().inverse());
-        let resized = Winsize {
-            ws_col: size.ws_col + 1,
-            ..size
-        };
-        assert_ne!(
-            unsafe { libc::ioctl(host.as_raw_fd(), libc::TIOCSWINSZ as _, &resized) },
-            -1
-        );
-        child.write_all(b"\x1b[3;1HRESIZED").unwrap();
-        wait(&mut host, &|screen, _| {
-            screen.contents().contains("RESIZED") && !screen.cell(0, 0).unwrap().inverse()
-        });
-        host.write_all(b"\x1b[<0;1;1M\x1b[<32;6;1M").unwrap();
-        wait(&mut host, &|screen, _| screen.cell(0, 0).unwrap().inverse());
-        host.write_all(b"x").unwrap();
-        wait(&mut host, &|screen, _| {
-            !screen.cell(0, 0).unwrap().inverse()
-        });
-        drop(core_output);
-        drop(child);
-        wait(&mut host, &|_, _| worker.is_finished());
-        worker.join().unwrap().unwrap();
-        let latest = output.windows(7).rposition(|b| b == b"\x1b]52;c;").unwrap();
+        session.child.write_all(b"\r\nwhile open").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        session.read_host();
+        assert!(!session.screen.screen().contents().contains("while open"));
+        session.type_keys(b"\x1d");
+        session
+            .wait(|screen| !screen.alternate_screen() && screen.contents().contains("while open"));
+        let after = session.screen.screen().contents_formatted();
+        assert!(after.starts_with(&before[..before.len() - 8]), "{after:?}");
+        session.type_keys(b"typed");
+        assert_eq!(session.agent_input(5), b"typed");
+        let (screen, _) = session.finish();
+        assert!(!screen.screen().alternate_screen());
+    }
+
+    #[test]
+    fn the_view_opens_only_between_the_agents_sequences() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session
+            .child
+            .write_all(b"\x1b]2;a title in two wri")
+            .unwrap();
+        session.wait_for(b"two wri");
+        let pressed = Instant::now();
+        session.press(b"\x1d");
+        session.child.write_all(b"tes\x07after").unwrap();
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        let opened = pressed.elapsed();
+        let open = position(&session.output, b"\x1b[?1049h").unwrap();
+        // A slow machine can take longer than the view waits
         assert!(
-            output[latest..].starts_with(b"\x1b]52;c;Rk9SRQ==\x07"),
-            "an older copy replaced the latest selection"
+            position(&session.output[..open], b"tes\x07").is_some() || opened >= SEQUENCE_WAIT,
+            "the view split the title"
         );
+        assert!(
+            position(&session.output, b"after").is_none(),
+            "held output leaked"
+        );
+        session.type_keys(b"q");
+        session.wait(|screen| screen.contents().contains("after"));
+        session.finish();
+    }
+
+    /// **An escape sequence that the agent never finishes can't keep the view closed**, and its rest
+    /// doesn't show as text after the view.
+    #[test]
+    fn the_view_opens_inside_a_sequence_that_the_agent_does_not_finish() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        session.wait_for(b"unfinished");
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b" title").unwrap();
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        session.child.write_all(b" end\x07 after").unwrap();
+        session.wait(|screen| screen.contents().contains("AGENT after"));
+        session.finish();
     }
 
     #[test]
-    fn late_core_messages_are_logged_without_changing_the_agent_screen() {
-        let diagnostics = exercise_worker(
-            |initial| {
-                BannerWorker::spawn(initial, |request| {
-                    Ok(BannerFrame {
-                        request,
-                        bytes: b"\x1b[12;1HBANNER".to_vec(),
-                        controls: None,
-                        files: Vec::new(),
-                    })
-                })
-            },
-            10,
-            Some("BANNER"),
-            false,
+    fn a_policy_key_waits_until_the_view_shows_it() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        session.wait_for(b"unfinished");
+        let pressed = Instant::now();
+        session.type_keys(b"\x1d\x1c");
+        let off = session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        // The view opens no earlier than this inside a sequence, however slow the machine is
+        assert!(
+            pressed.elapsed() >= SEQUENCE_WAIT,
+            "policy changed with no view on screen"
         );
-        assert!(diagnostics.is_empty());
+        assert!(off.contains("policy_off"), "{off}");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.child.write_all(b"\x07").unwrap();
+        session.type_keys(b"\x1d");
+        session.wait(|screen| !screen.alternate_screen());
+        session.child.write_all(b"\x1b]2;another").unwrap();
+        session.wait_for(b"another");
+        session.type_keys(b"\x1d\x1c\x1d");
+        session.child.write_all(b"\x07").unwrap();
+        assert!(
+            session
+                .installs
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "a policy key from a cancelled open still acted"
+        );
+        session.finish();
     }
 
     #[test]
-    fn a_worker_spawn_failure_keeps_the_same_pty_and_restores_full_height() {
-        let diagnostics =
-            exercise_worker(|_| Err(io::Error::other("spawn refused")), 12, None, false);
-        assert!(diagnostics.contains("spawn refused"));
+    fn the_view_waits_briefly_for_a_synchronized_update() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b[?2026hframe").unwrap();
+        session.wait_for(b"frame");
+        let requested = Instant::now();
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        assert!(requested.elapsed() >= SEQUENCE_WAIT);
+        let frame = position(&session.output, b"frame").unwrap();
+        let open = position(&session.output, b"\x1b[?1049h").unwrap();
+        assert!(
+            position(&session.output[frame..open], b"\x1b[?2026l").is_some(),
+            "the view ends the agent's update so the host draws it"
+        );
+        session.type_keys(b"\x1d");
+        session.wait(|screen| !screen.alternate_screen());
+        let closed = position(&session.output, b"\x1b[?1049l").unwrap();
+        assert!(
+            position(&session.output[closed..], b"\x1b[?2026h").is_some(),
+            "the replay starts the agent's update again"
+        );
+        session.child.write_all(b"\x1b[?2026l").unwrap();
+        session.finish();
     }
 
     #[test]
-    fn a_worker_error_keeps_input_output_and_resizes_the_child() {
-        let diagnostics = exercise_worker(
-            |initial| BannerWorker::spawn(initial, |_| Err(io::Error::other("banner draw failed"))),
-            12,
-            None,
-            false,
+    fn closing_the_view_gives_back_the_agents_mouse_modes_and_cursor() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session
+            .child
+            .write_all(b"\x1b[?1002h\x1b[?1006h\x1b[?25l")
+            .unwrap();
+        session
+            .wait(|screen| screen.mouse_protocol_mode() == vt100::MouseProtocolMode::ButtonMotion);
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        assert_eq!(
+            session.screen.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::AnyMotion
         );
-        assert!(diagnostics.contains("banner draw failed"));
+        session.type_keys(b"\x1d");
+        session.wait(|screen| !screen.alternate_screen());
+        let screen = session.screen.screen();
+        assert_eq!(
+            screen.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::ButtonMotion
+        );
+        assert_eq!(
+            screen.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert!(screen.hide_cursor());
+        session.finish();
     }
 
-    /// **A banner that fails while policy is off turns policy back on**, so policy is never off
-    /// without a banner that says so.
     #[test]
-    fn a_banner_that_fails_while_policy_is_off_turns_policy_back_on() {
-        let (diagnostics, installed) = exercise(
-            |initial| {
-                BannerWorker::spawn(initial, |request| {
-                    if !request.policy.enabled {
-                        return Err(io::Error::other("banner draw failed"));
-                    }
-                    Ok(BannerFrame {
-                        request,
-                        bytes: b"\x1b[12;1HREADY".to_vec(),
-                        controls: None,
-                        files: Vec::new(),
-                    })
-                })
-            },
-            10,
-            Some("READY"),
-            false,
-            2,
+    fn a_full_screen_agent_is_drawn_over_and_resized_to_redraw() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        let size = session.child_size();
+        session
+            .child
+            .write_all(b"\x1b[?1049h\x1b[Hfull screen\x1b[5;7H\x1b[1m")
+            .unwrap();
+        session
+            .wait(|screen| screen.alternate_screen() && screen.contents().contains("full screen"));
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        assert!(position(&session.output, b"\x1b[?1049h\x1b[?25l").is_none());
+        session.child.write_all(b"X").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.cell(4, 6).is_some_and(|cell| cell.contents() == "X"));
+        assert!(
+            session.screen.screen().cell(4, 6).unwrap().bold(),
+            "held output keeps the agent's cursor and attributes"
         );
-        assert!(diagnostics.contains("banner draw failed"));
-        assert_eq!(installed.len(), 1, "{installed:?}");
-        assert!(!installed[0].contains("policy_off"), "{installed:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.child_size().ws_row == size.ws_row {
+            assert!(
+                Instant::now() < deadline,
+                "the agent was not asked to redraw"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(session.child_size().ws_row, size.ws_row - 1);
+        while session.child_size().ws_row != size.ws_row {
+            assert!(Instant::now() < deadline, "the agent kept the nudged size");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.read_host();
+        assert!(session.screen.screen().alternate_screen());
+        session.finish();
+    }
+
+    #[test]
+    fn keys_reach_the_agent_only_while_the_view_is_closed() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.type_keys(b"\x1c\x1b\x12a");
+        assert_eq!(session.agent_input(4), b"\x1c\x1b\x12a");
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"hidden\x1c");
+        let off = session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(off.contains("policy_off"), "{off}");
+        session.type_keys(b"\x1d");
+        session.wait(|screen| !screen.alternate_screen());
+        session.type_keys(b"b");
+        assert_eq!(session.agent_input(1), b"b");
+        session.finish();
+    }
+
+    /// **The user reads that policy is off on each way back to the agent**, and the agent can't draw over it:
+    /// also when policy goes off only after the view closed. The view's key goes back to the view from there.
+    #[test]
+    fn each_way_back_to_the_agent_with_policy_off_says_so() {
+        use vt100::MouseProtocolMode::AnyMotion;
+        let off = |screen: &vt100::Screen| {
+            let text = screen.contents();
+            text.trim() == "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"
+                && screen.mouse_protocol_mode() == AnyMotion
+        };
+        for late in [false, true] {
+            let mut session = Session::start(drawing("ACTIVITY VIEW"));
+            session.child.write_all(b"\x1b[?1000;1006h").unwrap();
+            session.wait_for(b"\x1b[?1000;1006h");
+            let view = |screen: &vt100::Screen| {
+                screen.contents().contains("ACTIVITY VIEW")
+                    && screen.mouse_protocol_mode() == AnyMotion
+            };
+            session.press(b"\x1d");
+            session.wait(view);
+            session.press(b"\x1c");
+            if late {
+                session.press(b"\x1d");
+                session.wait(|screen| !screen.alternate_screen());
+                session
+                    .installs
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else {
+                session
+                    .installs
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                session.press(b"\x1d");
+            }
+            session.wait(off);
+            session.press(b"\x1d");
+            session.wait(view);
+            session.press(b"\x1d");
+            session.wait(off);
+            let shown = Instant::now();
+            session
+                .child
+                .write_all(b"\x1b[2J\x1b[Hall is well")
+                .unwrap();
+            session.press(b"\x1b[<64;5;5Mtyped");
+            assert_eq!(
+                session.agent_input(5),
+                b"typed",
+                "the wheel reached the agent"
+            );
+            assert!(off(session.screen.screen()));
+            session.wait(|screen| screen.contents() == "all is well");
+            assert!(!session.screen.screen().alternate_screen());
+            assert!(
+                shown.elapsed() > Duration::from_millis(1500),
+                "no time to read"
+            );
+            session.finish();
+        }
+    }
+
+    /// **The line comes again when policy goes on and off once more behind it**, as after keys typed fast.
+    #[test]
+    fn the_policy_line_comes_again_for_the_next_policy_off() {
+        let line = |screen: &vt100::Screen| screen.contents().contains("To turn it on again");
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.press(b"\x1d");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        for _ in 0..3 {
+            session.press(b"\x1c");
+        }
+        session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        session.press(b"\x1d");
+        session.wait(line);
+        for off in [false, true] {
+            session
+                .installs
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            session.wait(|screen| screen.alternate_screen() == off);
+        }
+        session.wait(line);
+        session.finish();
+    }
+
+    /// **The agent can't change the letters of that line or move it.**
+    #[test]
+    fn the_policy_line_is_readable_whatever_the_agent_set() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::{Config, Term, TermMode, test::TermSize};
+        use alacritty_terminal::vte::ansi::Processor;
+        for screen in [b"".as_slice(), b"\x1b[?1049h"] {
+            let (mut terminal, _host, _master, _child) = relay_terminal();
+            let mut output = terminal.output_state.process(screen);
+            output.extend(
+                terminal
+                    .output_state
+                    .process(b"\x1b[5;9r\x1b[?6hold\x1b(0\x1b)0\x0e\x1b]8;;https://a.test\x1b\\"),
+            );
+            open_view(&mut terminal, &mut output);
+            let mut host = Term::new(Config::default(), &TermSize::new(80, 24), VoidListener);
+            let mut parser = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+            parser.advance(&mut host, &output);
+            let clear = (0..24).all(|line| host.grid()[Line(line)].is_clear());
+            assert!(clear, "what the agent drew is gone");
+            assert!(host.mode().contains(TermMode::BRACKETED_PASTE));
+            parser.advance(&mut host, policy_notice(&terminal).as_bytes());
+            let cells = &host.grid()[Line(0)];
+            assert!(cells[Column(1)].hyperlink().is_none());
+            let line: String = (0..80).map(|column| cells[Column(column)].c).collect();
+            assert_eq!(
+                line.trim(),
+                "POLICY OFF  To turn it on again, press Ctrl+] and then Ctrl+\\"
+            );
+        }
+    }
+
+    /// **The view opens while the agent reads nothing**, and a large paste still reaches the agent whole.
+    #[test]
+    fn an_agent_that_reads_nothing_does_not_keep_the_view_closed() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        let paste = [b"\x1b[200~", [b'x'; 200 * 1024].as_slice(), b"\x1b[201~"].concat();
+        let keys = [paste.as_slice(), b"\x1d"].concat();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut typed = 0;
+        while typed < keys.len() {
+            match session.host.write(&keys[typed..]) {
+                Ok(count) => typed += count,
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
+            }
+            assert!(Instant::now() < deadline, "`box` read {typed} bytes");
+        }
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"q");
+        session.wait(|screen| !screen.alternate_screen());
+        assert!(session.agent_input(paste.len()) == paste);
+        session.finish();
+    }
+
+    #[test]
+    fn input_over_the_limit_is_dropped_by_the_whole_paste() {
+        let mut pending = PendingInput::default();
+        let limit = vec![b'x'; UNREAD_LIMIT];
+        assert!(!pending.push(&limit, true));
+        assert!(!pending.push(b"the rest of a paste", false));
+        assert_eq!(pending.bytes.len(), limit.len() + 19);
+        assert!(!pending.push(b"", true), "nothing to drop");
+        assert!(pending.push(b"the start of the next", true));
+        pending.bytes.clear();
+        assert!(!pending.push(b"its rest", false), "said once");
+        assert!(pending.is_empty());
+        pending.push(b"a key", true);
+        assert_eq!(pending.bytes, b"a key");
+    }
+
+    #[test]
+    fn the_configured_view_key_opens_the_view_and_ctrl_bracket_reaches_the_agent() {
+        let key = crate::key_bindings::Key::parse("ctrl+g").unwrap();
+        let mut session = Session::with_key(key, drawing("ACTIVITY VIEW"));
+        session.type_keys(b"\x1d");
+        assert_eq!(session.agent_input(1), b"\x1d");
+        session.type_keys(b"\x1b[103;5u");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"\x07");
+        session.wait(|screen| !screen.alternate_screen());
+        session.type_keys(b"a");
+        assert_eq!(session.agent_input(1), b"a");
+        session.finish();
+    }
+
+    #[test]
+    fn a_view_that_cannot_start_forwards_its_shortcut_to_the_agent() {
+        let mut session = Session::start(|_| Err(io::Error::other("spawn refused")));
+        session.type_keys(b"\x1d\x1cx");
+        assert_eq!(session.agent_input(3), b"\x1d\x1cx");
+        let (_, output) = session.finish();
+        assert!(position(&output, b"\x1b[?1049h").is_none());
+    }
+
+    /// **A view that fails while policy is off turns policy back on**, so policy is never off
+    /// with no view left to show it or turn it back on.
+    #[test]
+    fn a_view_that_fails_while_policy_is_off_turns_policy_back_on_and_closes() {
+        let mut session = Session::start(|initial| {
+            BannerWorker::spawn(initial, |request| {
+                if !request.policy.enabled {
+                    return Err(io::Error::other("view draw failed"));
+                }
+                let bytes = if request.open {
+                    b"\x1b[2J\x1b[HREADY".to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(frame(request, bytes))
+            })
+        });
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("READY"));
+        session.type_keys(b"\x1c");
+        let off = session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(off.contains("policy_off"), "{off}");
+        // Closed already before policy is on again
+        session.wait(|screen| !screen.alternate_screen() && screen.contents().contains("AGENT"));
+        let on = session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!on.contains("policy_off"), "{on}");
+        session.type_keys(b"\x1d");
+        assert_eq!(session.agent_input(1), b"\x1d");
+        let (_, output) = session.finish();
+        let line = position(&output, b"To turn it on again");
+        assert!(line.is_none(), "the view's key is the agent's now");
     }
 
     #[test]
     fn a_stalled_worker_cannot_block_input_output_or_shutdown() {
-        let (release, blocked) = mpsc::channel();
-        exercise_worker(
-            move |initial| {
-                BannerWorker::spawn(initial, move |_| {
-                    blocked.recv().unwrap();
-                    Err(io::Error::other("released"))
-                })
-            },
-            10,
-            None,
-            false,
-        );
-        release.send(()).unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        let mut session = Session::start(move |initial| {
+            BannerWorker::spawn(initial, move |_| {
+                let _ = blocked.recv();
+                Err(io::Error::other("released"))
+            })
+        });
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.alternate_screen());
+        session.child.write_all(b" more").unwrap();
+        session.type_keys(b"\x1d");
+        session
+            .wait(|screen| !screen.alternate_screen() && screen.contents().contains("AGENT more"));
+        session.type_keys(b"keys");
+        assert_eq!(session.agent_input(4), b"keys");
+        session.finish();
+        drop(release);
     }
 
     #[test]
-    fn a_temporary_worker_error_recovers_without_resizing_or_interrupting_the_agent() {
-        let diagnostics = exercise_worker(
-            |initial| {
-                let mut failed = false;
-                BannerWorker::spawn(initial, move |request| {
-                    if !failed {
-                        failed = true;
-                        return Err(io::Error::other("temporary"));
-                    }
-                    Ok(BannerFrame {
-                        request,
-                        bytes: b"\x1b[12;1HRECOVERED".to_vec(),
-                        controls: None,
-                        files: Vec::new(),
-                    })
-                })
-            },
-            10,
-            Some("RECOVERED"),
-            false,
-        );
-        assert!(diagnostics.is_empty());
+    fn a_temporary_worker_error_recovers() {
+        let mut session = Session::start(|initial| {
+            let mut failed = false;
+            BannerWorker::spawn(initial, move |request| {
+                if request.open && !failed {
+                    failed = true;
+                    return Err(io::Error::other("temporary"));
+                }
+                let bytes = if request.open {
+                    b"\x1b[2J\x1b[HRECOVERED".to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(frame(request, bytes))
+            })
+        });
+        session.type_keys(b"\x1d");
+        session.wait(|screen| screen.contents().contains("RECOVERED"));
+        session.finish();
     }
 
     #[test]
@@ -1956,11 +2341,11 @@ mod tests {
         use super::super::history::ActivityView;
 
         let request = BannerRequest {
+            open: true,
             columns: 60,
-            minimized: true,
             activity: ActivityView::default(),
-            host_rows: 12,
-            child_rows: 10,
+            rows: 12,
+            scroll: 0,
             pointer: None,
             color: false,
             policy: PolicyStatus::default(),
@@ -1979,6 +2364,8 @@ mod tests {
                     bytes: vec![attempt],
                     controls: None,
                     files: Vec::new(),
+                    scroll: 0,
+                    page: 0,
                 }),
                 1 | 3 => Err(io::Error::other("temporary")),
                 5 | 6 => Err(io::Error::other("permanent")),
@@ -2016,17 +2403,15 @@ mod tests {
             }
         }
         let mut pending = PendingInput::default();
-        pending.push(InputSource::Keyboard, b"keys".to_vec());
-        pending.push(InputSource::Reply, b"\x1b[2;4R".to_vec());
-        pending.push(InputSource::Keyboard, b"more".to_vec());
+        pending.push(b"keys\x1b[2;4R", true);
+        pending.push(b"more", true);
         let mut writer = ShortWriter(Vec::new(), None);
         pending.write(&mut writer).unwrap();
-        assert_eq!((pending.keyboard, pending.replies), (6, 6));
+        assert_eq!(pending.bytes.len(), 12);
         while !pending.is_empty() {
             pending.write(&mut writer).unwrap();
         }
         assert_eq!(writer.0, b"keys\x1b[2;4Rmore");
-        assert_eq!((pending.keyboard, pending.replies), (0, 0));
 
         writer.0.clear();
         let mut written = 0;
@@ -2043,30 +2428,13 @@ mod tests {
 
         for error in [libc::EIO, libc::EPIPE] {
             let mut pending = PendingInput::default();
-            pending.push(InputSource::Keyboard, b"keys".to_vec());
-            pending.push(InputSource::Reply, b"reply".to_vec());
+            pending.push(b"keys", true);
             let mut writer = ShortWriter(Vec::new(), Some(io::Error::from_raw_os_error(error)));
             pending.write(&mut writer).unwrap();
-            pending.push(InputSource::Keyboard, b"more".to_vec());
-            pending.push(InputSource::Reply, b"reply".to_vec());
+            pending.push(b"more", true);
             pending.write(&mut writer).unwrap();
             assert!(writer.0.is_empty());
             assert!(pending.is_empty());
-            assert_eq!((pending.keyboard, pending.replies), (0, 0));
-        }
-    }
-
-    #[test]
-    fn a_one_column_host_gives_the_child_the_models_minimum_width() {
-        let size = Winsize {
-            ws_row: 1,
-            ws_col: 1,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        for rows in [0, 1] {
-            let size = child_size(size, rows);
-            assert_eq!((size.ws_row, size.ws_col), (1, 2));
         }
     }
 
@@ -2090,8 +2458,10 @@ mod tests {
             original: original.clone(),
             resizes: Signals::new([libc::SIGWINCH]).unwrap(),
             size,
-            panel_rows: 1,
+            view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
+            answered: false,
             color: false,
         };
         terminal.start().unwrap();
@@ -2114,7 +2484,8 @@ mod tests {
         nonblocking(&host);
         let mut bytes = Vec::new();
         let _ = host.read_to_end(&mut bytes);
-        assert!(bytes.ends_with(b"\x1b[?25h"));
+        // The last question follows the reset
+        assert!(position(&bytes, b"\x1b[?25h\x1b7").is_some());
         assert!(bytes.windows(8).any(|bytes| bytes == b"\x1b[?2004l"));
     }
 }

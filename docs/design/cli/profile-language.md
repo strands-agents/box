@@ -191,7 +191,7 @@ imports the pack. Before that, `lang::take_requires` checks the file's `[require
 `box`'s own version and takes the table out, so the merge never sees it. It does the same for a
 plugin and for the profile, and checks `box` before any other requirement. `Profile::parse` takes
 the profile's `[requires]` out before its own key checks, so a profile for a later `box` gets the
-version before a key of `[banner]` or `policies` that the later `box` added. The load takes
+version before a key such as `policies` that the later `box` added. The load takes
 `extend` out of the header and keeps it at the top of the table. `box profile show` prints each
 pack's `name` and `version` in the order that `packs` and `extend` name them: a pack, then the
 packs it extends, and each pack once.

@@ -109,7 +109,7 @@ read_file = [{json.dumps(str(readonly))}]
         env=environment, cwd=workspace, stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=10,
     )
-    command = [str(bundle / "box"), "run", "probe", "--no-banner", "--", "-c", script]
+    command = [str(bundle / "box"), "run", "probe", "--", "-c", script]
     process = subprocess.Popen(
         command, env=environment, cwd=workspace, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,

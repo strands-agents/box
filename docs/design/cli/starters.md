@@ -52,9 +52,9 @@ names the starter or the pack it means.
 `~/.strands/box/config.toml` holds the settings of `box` itself
 ([decisions](decisions.md#base-is-reserved)), and
 [Where box keeps its files](../../cli/files.md#custom-packs-starters-and-policies) names its
-tables. This section is about `[starters]`, [The policy question](#the-policy-question) about
-`[policy-starters]`, and [Whether a run shows the banner](profiles.md#whether-a-run-shows-the-banner)
-about `[banner]`. The
+tables. This section is about `[starters]`, and [The policy question](#the-policy-question) is
+about `[policy-starters]`. `[key-bindings]` sets the key that opens the activity view; only
+`box run` reads it. The
 built-in menu is `[starters]` in `resources/config.toml`, beside the packs.
 [Set the starter menu](../../cli/starters.md#set-the-starter-menu) states the keys
 that a user `config.toml` sets in `[starters]`, and how each one changes the menu.
@@ -83,8 +83,9 @@ These steps call `starter::Menu::load`: `NewProfile::answer`,
 `ProfileMissing` hint. So a bad `config.toml`, a bad `collection.toml`, or an entry in `external/`
 that is not a valid collection folder stops
 each of them except `profile list`, including a `profile create` that uses no starter. A run of a profile that exists
-does not need the menus, but `Launcher::display_for` loads the starters menu, runs
-`PolicyMenu::check_config`, and reads `[banner]` before it decides the display. So each error
+does not need the menus, but `Launcher::check_config` loads the starters menu, runs
+`PolicyMenu::check_config`, and reads `[key-bindings]` with `KeyBindings::load`, whose key the
+run hands to its terminal relay. So each error
 above, and each error in `[policy-starters]` itself, stops every `box run` too, whatever the flags
 say. A malformed `config.toml` stops each command that reads it. A run opens no policy folder: a
 missing or broken `~/.strands/box/policies/<name>/` that the list names stops only `box profile create`,
@@ -440,8 +441,7 @@ the profiles.
   replaces it, and a question that holds only a none choice is a parse error.
 - A declared `default` picks its choice when neither `--with` nor detection answers the question.
 - `ProfileMissing` for a name that is not a starter lists each starter.
-- `box run <name>` for a profile that exists refuses a bad `config.toml`, with or without a
-  banner flag, and `box profile show` does not read it.
+- `box run <name>` for a profile that exists refuses a bad `config.toml`, and `box profile show` does not read it.
 - Policy question: the built-in list and default, each user replacement and each refusal, a name
   that leaves `resources/policies/`, `--policy` by short and full name, Enter, a bad number, the
   end of the input, an existing profile, and no terminal.

@@ -39,13 +39,14 @@ and MCP call. So what the box allows is what the agent does. Keep that small:
   program in the box can use each route.
 - Leave MCP import and hook import off unless the work needs them.
 
-With the activity banner on, **Ctrl+\\** turns off what you add to the policy until you press it
+In the [activity view](cli.md#the-activity-view), **Ctrl+\\** turns off what you add to the policy until you press it
 again: the rules in your policy files, and the shell and Python limits of your profile's
 `[filesystem] deny` and `deny_write`. Then the box allows every operation except what `box` forbids
 for every box, such as changes to the box home, your profile, and `.box`
 ([Generated policy](policies-reference.md#generated-policy)). A `deny_write` folder is then open to
 the box's shell and Python, so they can change a program in it that a later run runs. The folders
-and programs set when the run started still limit the agent.
+and programs set when the run started still limit the agent. `box` says that policy is off when you go
+back to the agent and when the run ends, and nothing on the agent's screen says so in between.
 
 A run's records, in `~/.strands/box/r/<box ID>/`, are the box's own decisions for that run, and they
 stay until `box profile clean` removes the run. They're a plain file on your machine, not a tamper-proof
@@ -169,13 +170,20 @@ a file, such as a binary one you don't expect, add `--exclude=<path>`.
 
 ## The agent writes to your terminal
 
-When the agent puts text on your clipboard (OSC 52), `box` passes it to your terminal and prints
-nothing about it. The text can hold a command, so read a copied command before you paste it into a
-shell.
+`box` passes what the agent draws to your terminal, so the agent can use almost anything your
+terminal does with that output. It can set the tab title, send a notification, show a link whose
+text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
+clipboard can hold a command, so read a copied command before you paste it into a shell.
 
-With the activity banner off, your terminal also decides whether the agent can read your clipboard.
-Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
-set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
+`box` stops two questions that a program can ask your terminal: for the title of the window or its icon,
+and for the font. The answer is text that the agent chose, and one that comes after the run would land at
+your shell's prompt as if you typed it. For the same reason, the agent can't give your function keys a
+text. A terminal that doesn't use UTF-8 shows the agent's accents and symbols wrong.
+
+Your terminal decides whether a program can also read your clipboard this way. Many terminals
+refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,
+when you run an agent: a clipboard read sends what you last copied, such as a password, to the
+agent.
 
 ## File times on macOS
 
