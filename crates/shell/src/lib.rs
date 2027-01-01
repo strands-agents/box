@@ -21,6 +21,7 @@ mod memory;
 mod network;
 mod program;
 mod resolve;
+mod wildcard;
 mod writes;
 
 pub use effect::{
