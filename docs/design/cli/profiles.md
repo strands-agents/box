@@ -263,6 +263,26 @@ Box Core puts each policy decision on it as the decision is made, so the banner 
 decisions in memory and does not poll `records.jsonl`. Box Core never waits for the banner: when the
 channel is full, it drops the decision from the channel and counts it.
 
+### An agent that an editor starts
+
+An editor that speaks the Agent Client Protocol (ACP) starts `box run`, and writes JSON-RPC lines to its stdin
+and reads them from its stdout. The protocol goes both ways: an agent can ask the editor to run a command or
+to write a file, and the editor runs outside every sandbox. Policy cannot judge such a request, because the
+effect is not in the box, so `box` lets none through (`run/acp.rs`).
+
+`box` puts pipes on its own descriptors 0 and 1 before Box Core starts the agent, and one thread relays
+between them and the editor. It works from lists of what passes, so a method that a later version of the
+protocol adds stays out. It writes each message again from what it read: two JSON readers can take one line
+for two messages, and then `box` would check one and the editor obey the other. The lists hold both ways.
+The agent's first answer can name a program that the editor starts for a sign-in, and the editor's requests
+can hold MCP servers with keys.
+
+The run ends with its editor. A write to an editor that is gone fails, and an agent that writes nothing
+never causes one, so the relay also looks once a second whether the editor still reads.
+
+The relay cannot tell from the first bytes whether a caller is an editor: an agent can write before the editor
+does. So a pack or a profile says it, with `[acp]`, and `box` refuses a command that names ACP without it.
+
 ## What `box profile show` runs
 
 `box profile show <name>` runs

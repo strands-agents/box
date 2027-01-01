@@ -402,6 +402,7 @@ fn resolve_tools(
     }
     resolved.storage = expanded.storage;
     resolved.inputs = expanded.inputs;
+    resolved.acp = expanded.acp;
     resolved.policy = policy;
     resolved.source_owners = owners;
     tools.dropped.extend(expanded.dropped);

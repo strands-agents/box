@@ -26,6 +26,34 @@ pub enum Error {
     #[error("box supports macOS and Linux")]
     UnsupportedPlatform,
 
+    /// The run can be a start by an editor, and no `[acp]` says so.
+    #[error(
+        "the agent's command holds {word:?}, so this can be a start by an editor over ACP, and `[acp]` does not say \
+         so. The editor would then act outside the box for the agent, because box would not stand between them. If an \
+         editor starts this run, write in {}:\n\n{table}\n\nIf the agent does not speak ACP, or the word is a \
+         prompt, write `argument = false` in that table",
+        profile.display()
+    )]
+    UndeclaredAcp {
+        /// The word of the command.
+        word: String,
+        /// The `[acp]` that says so, as TOML.
+        table: String,
+        /// The profile's file.
+        profile: PathBuf,
+    },
+
+    /// The argument that makes the agent speak ACP comes after another word of the run.
+    #[error(
+        "box can't tell whether this run is for an editor: {argument:?} makes the agent speak ACP, and it comes \
+         after another argument. For an editor, put it before the other arguments. In a prompt, put quotes \
+         around the whole prompt"
+    )]
+    AcpNotFirst {
+        /// The argument.
+        argument: String,
+    },
+
     /// `HOME` is unset or does not resolve.
     #[error("HOME is unset or does not resolve; box needs the operator home")]
     NoHome,

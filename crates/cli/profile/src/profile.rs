@@ -93,6 +93,9 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    /// When the agent speaks to an editor over ACP, from `[acp]`.
+    #[serde(skip)]
+    pub acp: Option<crate::acp::Acp>,
 }
 
 /// The experimental features a profile can select.

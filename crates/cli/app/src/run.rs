@@ -41,6 +41,7 @@ use crate::storage_sync::{
 };
 use crate::telemetry::{InstallationId, Observations, RunContext};
 
+mod acp;
 mod banner;
 #[cfg(test)]
 mod completion_tests;
@@ -596,6 +597,9 @@ pub struct Launch {
     mcp_names: Vec<String>,
     display: Display,
     policy: policy::ProfilePolicy,
+    acp: Option<strands_box_cli_profile::acp::Acp>,
+    /// The agent's command in the profile, which the arguments of the run follow.
+    command: Vec<String>,
     _claim: Arc<RunClaim>,
 }
 
@@ -1403,6 +1407,8 @@ impl Launcher {
                 mcp_names: resolved.mcp.keys().cloned().collect(),
                 display: launcher.display,
                 policy: refresh,
+                acp: resolved.acp,
+                command: resolved.agent.command,
                 _claim: Arc::new(RunClaim(claim)),
             })
         })();
@@ -2764,20 +2770,33 @@ impl Launch {
     }
 
     fn run_inner(&self, events: Option<strands_box::RunEventSender>) -> Result<ExitCode, Error> {
-        let result = if terminal::attached() {
-            terminal::run(self, events, |options| {
-                strands_box::run(self.config.clone(), self.arguments.clone(), options)
-            })
+        let arguments: Vec<String> = self
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let core = |options: strands_box::RunOptions| {
+            strands_box::run(self.config.clone(), self.arguments.clone(), options)
+        };
+        let is_for_editor = if acp::is_at_terminal() {
+            Ok(false)
         } else {
-            self.report();
-            Ok(strands_box::run(
-                self.config.clone(),
-                self.arguments.clone(),
-                strands_box::RunOptions {
+            acp::is_for_editor(self.acp.as_ref(), &self.command, &arguments, &self.profile)
+        };
+        let result = match is_for_editor {
+            Err(error) => Err(error),
+            Ok(true) => {
+                self.report();
+                acp::run(self, events, core)
+            }
+            Ok(false) if terminal::attached() => terminal::run(self, events, core),
+            Ok(false) => {
+                self.report();
+                Ok(core(strands_box::RunOptions {
                     events,
                     ..self.run_options()
-                },
-            ))
+                }))
+            }
         };
         if self.unused(*result.as_ref().unwrap_or(&ExitCode::FAILURE))
             && let Some(directory) = self.config.parent()

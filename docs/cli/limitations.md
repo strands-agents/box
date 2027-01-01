@@ -177,6 +177,17 @@ With the activity banner off, your terminal also decides whether the agent can r
 Many terminals refuse or ask first, and some allow it once you turn it on. Keep that setting off, or
 set it to ask: a clipboard read sends what you last copied, such as a password, to the agent.
 
+## An editor shows what the agent writes
+
+When an editor starts a boxed agent ([`[acp]`](profiles-reference.md#acp)), the box doesn't control what
+the editor does with the text it shows. Some editors load a picture from the web by themselves when a
+message holds one. That request goes out from the editor and not through the box, so your policy doesn't
+judge it, and the records don't hold it. An editor that follows the agent can also open a file that a
+tool call names, even outside your project, and the agent doesn't get what is in it.
+
+If the pictures matter for your work, use an editor that asks before it loads a remote picture, or a setting
+of your editor that makes it ask.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,

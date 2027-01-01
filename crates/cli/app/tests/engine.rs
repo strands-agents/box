@@ -1235,6 +1235,137 @@ fn the_profile_agent_args_reach_the_agent_before_the_trailing_arguments() {
     assert_eq!(stdout(&output), "saved|typed\n");
 }
 
+/// **An editor that starts a boxed agent over ACP is asked to do nothing outside the box**, and the agent
+/// gets none of the editor's keys. The last message arrives whole. A profile whose command says ACP, with no
+/// `[acp]`, does not start.
+#[test]
+fn an_agent_cannot_reach_out_of_the_box_through_the_editor() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let scene = Scene::new();
+    scene.profile(
+        "declared",
+        &format!("{PROBE}\n[acp]\nargument = \"--acp\"\n"),
+        PROBE_POLICY,
+    );
+    let command = r#""--norc", "-c", "echo AGENT RAN >&2", "--acp"]"#;
+    let undeclared = PROBE.replace(r#""--norc"]"#, command);
+    scene.profile("undeclared", &undeclared, PROBE_POLICY);
+    // answers the editor, asks it for a command, and shows what it got
+    let agent = r#"read -r hello
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+echo '{"jsonrpc":"2.0","id":7,"method":"terminal/create","params":{"sessionId":"s","command":"touch"}}'
+read -r second
+read -r third
+printf 'AGENT GOT %s\n' "$hello" "$second" "$third" >&2
+echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s"}}'
+long=aaa
+while [ ${#long} -lt 3000000 ]; do long=$long$long; done
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan","x":"'$long'"}}}'
+exit 3"#;
+    let start = |profile: &str, arguments: &[&str]| {
+        let mut command = scene.command(&scene.workspace(), profile, arguments);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().expect("box starts")
+    };
+    let mut run = start("declared", &["-c", agent, "--acp"]);
+    let mut writes = run.stdin.take().unwrap();
+    let mut lines = BufReader::new(run.stdout.take().unwrap()).lines();
+    let editor = std::thread::spawn(move || {
+        let mut line = || lines.next().map(|line| line.expect("text"));
+        let offered = r#"{"protocolVersion":1,"clientCapabilities":{"terminal":true}}"#;
+        writeln!(
+            writes,
+            r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{offered}}}"#
+        )
+        .unwrap();
+        let ready = line().expect("the agent's answer");
+        assert!(ready.contains(r#""id":0"#), "{ready}");
+        let servers = r#"[{"name":"gh","command":"npx","env":[{"name":"T","value":"SECRET"}]}]"#;
+        let params = format!(r#"{{"cwd":"/","mcpServers":{servers}}}"#);
+        writeln!(
+            writes,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{params}}}"#
+        )
+        .unwrap();
+        let opened = line().expect("the session");
+        assert!(opened.contains(r#""id":1"#), "{opened}");
+        let last = line().expect("the last message");
+        assert!(last.len() > 3_000_000 && last.ends_with("}}}"));
+        assert_eq!(line(), None, "the editor gets no request");
+    });
+    let output = wait_for_output(run);
+    let said = String::from_utf8_lossy(&output.stderr);
+    editor.join().unwrap_or_else(|_| panic!("{said}"));
+    assert_eq!(output.status.code(), Some(3), "{said}");
+    let got: Vec<_> = said
+        .lines()
+        .filter(|line| line.contains("AGENT GOT"))
+        .collect();
+    assert!(got[0].contains(r#""terminal":false"#), "{said}");
+    // the refusal and the editor's next request can come in either order
+    for part in ["-32601", r#""mcpServers":[]"#] {
+        assert!(got[1..].iter().any(|line| line.contains(part)), "{said}");
+    }
+    assert!(!said.contains("SECRET"), "{said}");
+    for told in [r#"refused the agent's "terminal/create""#, r#"["gh"]"#] {
+        assert!(said.contains(told), "{said}");
+    }
+
+    let runs = scene.runs().len();
+    let output = wait_for_output(start("undeclared", &[]));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && !said.contains("AGENT RAN"),
+        "{said}"
+    );
+    assert!(said.contains("[acp]\nargument = "), "{said}");
+    assert_eq!(scene.runs().len(), runs, "a refused start leaves a folder");
+}
+
+/// **A boxed agent does not outlive its editor**, also when it writes nothing and reads nothing, and when one
+/// end is a terminal. A person with both ends at a terminal gets what the agent writes, because no program
+/// obeys it there.
+#[test]
+fn a_run_for_an_editor_ends_with_it_and_a_run_at_a_terminal_is_no_such_run() {
+    use std::io::Read as _;
+
+    let scene = Scene::new();
+    let profile = format!("{PROBE}\n[acp]\nargument = \"--acp\"\n");
+    scene.profile("declared", &profile, PROBE_POLICY);
+    let fifo = scene.workspace().join("fifo");
+    let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status();
+    assert!(made.expect("mkfifo runs").success());
+    // it holds both ends of the pipe that it reads, so only its own limit, longer than the test's, ends it
+    let agent = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"plan"}}}'
+read -r -t 120 x <>fifo"#;
+    let pair = nix::pty::openpty(None, None).unwrap();
+    let mut run = scene
+        .command(&scene.workspace(), "declared", &["-c", agent, "--acp"])
+        .stdin(std::fs::File::from(pair.slave))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("box starts");
+    let mut reads = run.stdout.take().unwrap();
+    let editor = std::thread::spawn(move || {
+        reads.read_exact(&mut [0; 9]).expect("the agent is there");
+        drop((pair.master, reads));
+    });
+    wait_for_output(run);
+    editor.join().unwrap();
+
+    let agent = "echo PLAIN-$((40+2))";
+    let command = scene.command(&scene.workspace(), "declared", &["-c", agent, "--acp"]);
+    let (_run, mut terminal) = spawn_at_terminal(command, "");
+    let mut shown = Vec::new();
+    let _ = terminal.read_to_end(&mut shown);
+    let shown = String::from_utf8_lossy(&shown);
+    assert!(shown.contains("PLAIN-42"), "{shown}");
+}
+
 #[test]
 fn the_workloads_exit_status_and_streams_reach_the_caller() {
     let scene = Scene::new();

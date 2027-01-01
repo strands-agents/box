@@ -16264,6 +16264,58 @@ fn an_agent_pack_declares_no_ingress() {
     assert!(error.to_string().contains("ingress"), "{error}");
 }
 
+/// **An agent pack or a profile says that its agent speaks ACP**, and a support pack or a tool pack, which
+/// brings no agent, does not.
+#[test]
+fn an_agent_pack_or_a_profile_holds_acp() {
+    use strands_box_cli_profile::acp::Acp;
+
+    const ACP: &str = "\n[acp]\nargument = \"serve\"\n";
+    let scene = Scene::new();
+    let pack = |name: &str, rest: &str| {
+        let head = format!("[pack]\nname = \"@box/{name}\"\nversion = 1\n");
+        scene.share_raw(name, &format!("{head}{rest}{ACP}"));
+    };
+    pack(
+        "speaks",
+        "kind = \"agent\"\n[run]\ncommand = [\"/usr/bin/true\"]\n",
+    );
+    pack("extra", "kind = \"support\"\n");
+    pack(
+        "t",
+        "kind = \"tool\"\n[inputs.t.path]\ntype = \"program\"\nprogram = \"t\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.t.path }}\"]\n",
+    );
+    let agent = "[agent]\ncommand = [\"/bin/x\"]\n";
+    let serve = || Acp::With("serve".to_string());
+    for (text, acp) in [
+        ("packs = [\"@box/speaks\"]\n".to_string(), serve()),
+        (format!("{agent}{ACP}"), serve()),
+        (format!("{agent}[acp]\n"), Acp::Always),
+        // the profile has the last word, also with a table that holds no key
+        (
+            "packs = [\"@box/speaks\"]\n[acp]\nargument = false\n".to_string(),
+            Acp::Never,
+        ),
+        (
+            "packs = [\"@box/speaks\"]\n[acp]\n".to_string(),
+            Acp::Always,
+        ),
+    ] {
+        let resolved = scene.resolve(&profile(&text)).expect("a profile");
+        assert_eq!(resolved.acp, Some(acp), "{text}");
+    }
+    for (name, said) in [
+        ("extra", "`[acp]` belongs in an agent pack"),
+        ("t", "put `[acp]` in another pack"),
+    ] {
+        let reason = scene.refusal(&format!("packs = [\"@box/{name}\"]\n{agent}"));
+        assert!(reason.contains(said), "{reason}");
+    }
+    let (_, line, reason) = scene.located(&format!("{agent}[acp]\nargumnt = \"acp\"\n"));
+    assert_eq!(line, Some(4), "{reason}");
+}
+
 /// **A profile's `[[agent.ingress]]` entries add to a pack's**, packs first, and an active profile
 /// row replaces the pack rows for its `workload_port`.
 #[test]
