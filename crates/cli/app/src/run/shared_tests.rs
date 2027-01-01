@@ -592,6 +592,7 @@ fn a_yes_is_for_the_profile_and_the_rules_that_box_parsed() {
             resources: None,
             install: None,
             shared: Some(&shared),
+            start: None,
         },
     );
     let Some(Error::SharedFiles(question)) = compiled.err() else {
@@ -835,6 +836,45 @@ fn an_argument_asks_unless_only_the_same_profile_could_write_it() {
     }
     write(&project.join("started"), "v3");
     assert_eq!(user(command, WRITES_PROJECT).len(), 1, "no name to read");
+}
+
+/// A server starts where the agent starts, also in a folder of the project, so a name in its arguments
+/// is a file there.
+#[test]
+fn a_server_that_names_a_writable_file_from_where_it_starts_is_refused() {
+    let host = FakeHost::new();
+    let start = host.project().join("packages/web");
+    write(&start.join("server.conf"), "");
+    let program = host.home().join("shared/server");
+    script(&program, "exit 0");
+    operator_pack(
+        &host,
+        "servers",
+        "[[mcp-servers]]\nfile = \"${{ home }}/shared/agent.json\"\nkind = \"json\"\n\
+         key = [\"mcpServers\"]\n",
+    );
+    let servers = serde_json::json!({
+        "mcpServers": { "server": { "command": program, "args": ["server.conf"] } },
+    });
+    write(&host.home().join("shared/agent.json"), &servers.to_string());
+    write(
+        &host.home().join(".strands/box/profiles/user/profile.toml"),
+        &format!(
+            "packs = [\"@box/base\", \"servers\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+             [mcp.server]\nfilesystem.read = [\"~/shared\"]\n{WRITES_PROJECT}\n"
+        ),
+    );
+    let mut launcher = host.launcher();
+    let [project, folder] = [&host.project(), &start].map(|it| Folder::at(it).expect("a folder"));
+    let project = launcher.work_on(project, folder);
+    let error = launcher.prepare("user", &project.path, None);
+    let Err(Error::ProgramUnderWrite { program, .. }) = error else {
+        panic!(
+            "a server runs a file that its box can write: {:?}",
+            error.err()
+        );
+    };
+    assert_eq!(program, start.join("server.conf"));
 }
 
 /// The value of a variable is judged as an argument is.

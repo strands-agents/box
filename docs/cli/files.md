@@ -43,14 +43,15 @@ writes it, and after that both of its files are yours to edit. The next run uses
 
 A project can keep a profile file beside its source, so the setup goes into source control with the
 code. Put it in the project's `.box` folder, such as `.box/profile.toml`, with its rule files
-beside it. The agent can't change anything in `.box`, and `box` refuses a profile file anywhere
-else in the project you run in, because the agent could rewrite it. The file looks like a user
-profile with a `[profile]` table that holds its name
+beside it. The agent can't change anything in that `.box`, or in the `.box` of
+[the folder it starts in](cli.md#work-on-a-repository-from-a-folder-of-it). It can change the `.box` of
+any other folder of the project, so `box` refuses a profile file anywhere else in the project you run
+in. The file looks like a user profile with a `[profile]` table that holds its name
 ([Where profiles are defined](profiles.md#where-profiles-are-defined)), and you run it by its path
 ([Run a profile file](cli.md#run-a-profile-file)).
 
 The project holds only what you put in `.box`. On Linux, a run also makes an empty `.box` folder
-when the project has none. Keep `.box` a folder: `box run` stops when
+in the project and in the folder the agent starts in, when they have none. Keep `.box` a folder: `box run` stops when
 it's a file or a link.
 
 The tools the agent runs still write their own files in the project, such as caches and build
@@ -136,7 +137,8 @@ settings and sessions in its `agent/` folder there between runs. Every project t
 shares it, and some agents keep their sign-in there too, so give it the same care as the agent's
 own settings folder. The agent can write to the folders in `agent/` and nowhere else in
 `~/.strands/box`. The rest of the storage folder holds what `box` keeps for the tools and MCP
-servers the agent runs.
+servers the agent runs. `.repositories/` beside `default/` keeps
+[your answers about each repository](cli.md#work-on-a-repository-from-a-folder-of-it).
 
 Beside `default/`, `.shared-files.json` holds your answers about
 [files that an earlier box could write](troubleshooting.md#an-earlier-box-could-write-a-file-this-run-uses)

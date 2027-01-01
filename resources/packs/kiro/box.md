@@ -15,8 +15,9 @@ and `$TMPDIR`, use the shell first, so that the box's policy decides and records
 
 ## What the box allows
 
-- The project folder (your working directory), as the profile's `[project] access` allows: to
-  read and write with `write`, to read with `read`, and not at all with `none` or no `[project]`.
+- The project folder: your working directory, or the repository that holds it when the
+  user gave you all of it. The profile's `[project] access` says how: to read and write with `write`, to read with
+  `read`, and not at all with `none` or no `[project]`.
 - The programs and toolchains that the profile names, such as git, node, npm, or cargo. Other
   programs on the machine may not start.
 - The model API and the hosts that the profile's routes list. With the profile's `open` policy,

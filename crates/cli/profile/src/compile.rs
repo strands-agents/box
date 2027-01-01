@@ -30,6 +30,8 @@ pub struct Run<'a> {
     pub policy: Option<&'a str>,
     pub tool_rules: &'a Rules,
     pub workspace: &'a Path,
+    /// The folder below the workspace that the agent starts in, when it is not the workspace.
+    pub start: Option<&'a Path>,
     pub instance: &'a Instance,
     pub home: &'a Path,
     /// The box home first, then `~/.strands/box` when it is another folder.
@@ -43,6 +45,18 @@ pub struct Run<'a> {
     pub resolve: &'a dyn Fn(&Path) -> PathBuf,
     /// Whether the box runs with effective user ID 0.
     pub root: bool,
+}
+
+impl Run<'_> {
+    /// The folder that the agent and the MCP servers start in.
+    fn start(&self) -> &Path {
+        self.start.unwrap_or(self.workspace)
+    }
+
+    /// Each folder whose `.box` a later run could read from here: the workspace, and the start.
+    fn project_folders(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.workspace).chain(self.start)
+    }
 }
 
 /// One run's `box.toml`, `policy.dw`, and the storage `box run` prepares before the launch.
@@ -166,7 +180,10 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     }
     let mut profile = run.profile.clone();
     let access = profile.project_access();
-    let deny = utf8(&run.workspace.join(PROJECT_CONFIGURATION))?;
+    let configurations = run
+        .project_folders()
+        .map(|folder| utf8(&folder.join(PROJECT_CONFIGURATION)))
+        .collect::<Result<Vec<_>, _>>()?;
     let resolve = |entry: &str| (run.resolve)(&expand_home(run.home, Path::new(entry)));
     let everywhere = std::mem::take(&mut profile.filesystem.deny_write);
     refuse_file_protections("[filesystem] deny_write", &everywhere, &resolve)?;
@@ -179,7 +196,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             add(&mut process.filesystem.deny, entry);
         }
     }
-    profile.agent.workspace = Some(workspace.clone());
+    profile.agent.workspace = Some(utf8(run.start())?);
     let storage: Vec<String> = profile
         .storage
         .directories
@@ -221,7 +238,9 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .deny_write
         .retain(|entry| writes.iter().any(|write| within(&resolve(entry), write)));
     for process in profile.processes_mut() {
-        add(&mut process.filesystem.deny, &deny);
+        for configuration in &configurations {
+            add(&mut process.filesystem.deny, configuration);
+        }
     }
     for (name, tool) in &mut profile.tool {
         drop_covered_files(&mut tool.filesystem, run.home, &resolve);
@@ -335,7 +354,9 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         let denied = if servers.is_detected_stdio(&name) {
             agent_deny.clone()
         } else {
-            std::iter::once(deny.clone())
+            configurations
+                .iter()
+                .cloned()
                 .chain(denied_everywhere.iter().cloned())
                 .collect()
         };
@@ -1384,8 +1405,8 @@ fn unfollowed(real: &Path) -> String {
     )
 }
 
-/// Each existing file that `arguments` names, from `workspace` when the path is relative.
-pub(crate) fn argument_files(arguments: &[String], workspace: &Path, home: &Path) -> Vec<PathBuf> {
+/// Each existing file that `arguments` names, from the folder `start` when the path is relative.
+pub(crate) fn argument_files(arguments: &[String], start: &Path, home: &Path) -> Vec<PathBuf> {
     arguments
         .iter()
         .flat_map(|argument| {
@@ -1397,7 +1418,7 @@ pub(crate) fn argument_files(arguments: &[String], workspace: &Path, home: &Path
             path.into_iter().chain(value)
         })
         .filter(|value| !value.is_empty())
-        .map(|value| workspace.join(expand_home(home, Path::new(value))))
+        .map(|value| start.join(expand_home(home, Path::new(value))))
         .filter(|path| path.is_file())
         .collect()
 }
@@ -1516,7 +1537,7 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             )
             .map(|entry| expand(entry))
             .chain(
-                argument_files(&reach.arguments, run.workspace, run.home)
+                argument_files(&reach.arguments, run.start(), run.home)
                     .into_iter()
                     .map(|path| (run.resolve)(&path)),
             )
@@ -1701,9 +1722,14 @@ fn project_rules(run: &Run<'_>, access: ProjectAccess) -> Rules {
             pattern_below(path),
         )
     };
-    let configuration = within(&format!("{workspace}/{PROJECT_CONFIGURATION}"));
+    let configuration = any_of(
+        &run.project_folders()
+            .map(|folder| format!("{}/{PROJECT_CONFIGURATION}", tilde(run.home, folder)))
+            .map(|path| within(&path))
+            .collect::<Vec<_>>(),
+    );
     let folders = any_of(
-        &run.workspace
+        &run.start()
             .ancestors()
             .take_while(|folder| *folder != run.home && folder.parent().is_some())
             .map(|folder| tilde(run.home, folder))

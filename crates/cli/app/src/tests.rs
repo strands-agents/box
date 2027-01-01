@@ -2461,6 +2461,38 @@ fn a_profile_file_in_the_project_is_refused_unless_it_is_in_the_projects_box_fol
         .expect("the agent cannot reach the project's .box folder");
 }
 
+/// **A profile file in the `.box` where the agent starts runs, and runs again**, also with all of the
+/// project, because every process is denied that folder too; the `.box` of another folder is refused.
+#[test]
+fn a_profile_file_in_the_box_folder_where_the_agent_starts_runs_with_all_of_the_project() {
+    let host = FakeHost::new();
+    let folder = host.project().join("start/.box").display().to_string();
+    let file = argument(&profile_file(&host, &folder, Some("weather")));
+    let text = std::fs::read_to_string(&file).expect("the profile file");
+    let text = format!("{text}[project]\naccess = \"write\"\n");
+    std::fs::write(&file, text).expect("a profile that lets the agent write the project");
+    profile_file(&host, ".strands/box/profiles/claude", None);
+    for (profile, from, runs) in [
+        (file.as_str(), "other", false),
+        (&file, "start", true),
+        (&file, "start", true),
+        ("claude", "start", true),
+        ("claude", "other", false),
+    ] {
+        let from = host.project().join(from);
+        std::fs::create_dir_all(&from).expect("a folder of the project");
+        let mut launcher = host.launcher().no_ask(true);
+        let [all, start] = [&host.project(), &from].map(|it| crate::Folder::at(it).unwrap());
+        let all = launcher.work_on(all, start);
+        match launcher.prepare(profile, &all.path, None) {
+            Ok(_) => assert!(runs, "{profile} runs from {}", from.display()),
+            Err(Error::ProfileInWorkspace { .. } | Error::WorkspaceHoldsProfile { .. })
+                if !runs => {}
+            Err(error) => panic!("{profile} from {}: {error}", from.display()),
+        }
+    }
+}
+
 /// The second real path that macOS gives the existing `path`, or its one real path on another system.
 fn other_real_path(path: &Path) -> PathBuf {
     let path = std::fs::canonicalize(path).expect("a real path");

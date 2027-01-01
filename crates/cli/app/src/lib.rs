@@ -54,6 +54,7 @@ pub use output::{OutputFormat, json_line};
 pub use profile::{Listed, Profile, Profiles, Project, ProjectAccess, validate_name};
 pub use records::RecordsOptions;
 pub use report::Report;
+pub use run::repository::{Folder, Part};
 pub use run::{
     HeldBoxes, Launch, Launcher, ListedStarter, Preparation, Preview, confirm, is_profile_path,
 };

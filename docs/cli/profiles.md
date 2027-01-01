@@ -208,8 +208,8 @@ If the token lives in a password manager, the box can read it for you when it st
 
 ## Files and folders
 
-The agent reaches your project, which is the folder you start `box` from, and the profile's
-storage. `[project]` sets how much of the project, and `[agent.filesystem]` adds other folders:
+The agent reaches your project, which is the folder you start `box` from or
+[the repository that holds it](cli.md#work-on-a-repository-from-a-folder-of-it), and the profile's storage. `[project]` sets how much of the project, and `[agent.filesystem]` adds other folders:
 
 ```toml
 policies = ["policy.dw", "shared-lib.dw"]   # a rule file for the agent's shell commands

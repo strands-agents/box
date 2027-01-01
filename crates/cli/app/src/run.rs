@@ -48,6 +48,7 @@ mod completion_tests;
 mod context_tests;
 mod history;
 mod policy;
+pub(crate) mod repository;
 mod shared;
 #[cfg(test)]
 mod shared_tests;
@@ -55,6 +56,7 @@ mod startup;
 mod terminal;
 mod view;
 
+use repository::Folder;
 #[cfg(test)]
 use shared::STILL_RUNNING;
 pub(crate) use shared::Shared;
@@ -198,36 +200,47 @@ fn owned(name: String, owner: PathBuf, record: PathBuf) -> Error {
     }
 }
 
+/// Whether a process of a run may write `path` of `workspace`: every process is denied the `.box` of
+/// the workspace, and of the folder `start` that the agent starts in.
+fn may_write(path: &Path, workspace: &Path, start: Option<&Path>) -> bool {
+    let mut denied = std::iter::once(workspace).chain(start);
+    path.starts_with(workspace)
+        && !denied.any(|folder| path.starts_with(folder.join(PROJECT_CONFIGURATION)))
+}
+
 /// A profile file and its policy files, which no write grant may reach because later runs trust
-/// them. The project's `.box` folder is left out, because every process is denied it.
+/// them. A file of the project that no process [may write](may_write) is left out.
 fn profile_file_protections(
     file: Option<&Path>,
     profile: &Profile,
     workspace: &Path,
+    start: Option<&Path>,
 ) -> Result<Vec<PathBuf>, Error> {
     let Some(file) = file else {
         return Ok(Vec::new());
     };
-    let denied = workspace.join(PROJECT_CONFIGURATION);
     let mut protected = vec![file.to_path_buf()];
     protected.extend(profile.policy_files()?);
-    protected.retain(|path| !path.starts_with(&denied));
+    protected.retain(|path| !path.starts_with(workspace) || may_write(path, workspace, start));
     Ok(protected)
 }
 
-/// Refuse `workspace` when it holds a profile file that an earlier run loaded, outside its `.box`,
-/// because the agent of a box here could change it before that profile's next run.
-fn refuse_workspace_holding_profiles(box_home: &Path, workspace: &Path) -> Result<(), Error> {
+/// Refuse `workspace` when it holds a profile file that an earlier run loaded, and the agent of a box
+/// here [could change it](may_write) before that profile's next run.
+fn refuse_workspace_holding_profiles(
+    box_home: &Path,
+    workspace: &Path,
+    start: Option<&Path>,
+) -> Result<(), Error> {
     let Ok(entries) = std::fs::read_dir(box_home.join("storage")) else {
         return Ok(());
     };
-    let protected = workspace.join(PROJECT_CONFIGURATION);
     for entry in entries.flatten() {
         let Ok(owner) = std::fs::read_to_string(entry.path().join(PROFILE_SOURCE)) else {
             continue;
         };
         let profile = PathBuf::from(owner.trim_end());
-        if profile.starts_with(workspace) && !profile.starts_with(&protected) && profile.exists() {
+        if may_write(&profile, workspace, start) && profile.exists() {
             return Err(Error::WorkspaceHoldsProfile {
                 workspace: workspace.to_path_buf(),
                 profile,
@@ -286,9 +299,9 @@ fn private_group(gid: u32, user: nix::unistd::Uid) -> bool {
     }
 }
 
-/// Refuse `path` when it is in `workspace` and outside the project's `.box` folder.
-fn refuse_in_workspace(path: &Path, workspace: &Path) -> Result<(), Error> {
-    if path.starts_with(workspace) && !path.starts_with(workspace.join(PROJECT_CONFIGURATION)) {
+/// Refuse `path` when it is in `workspace` and a process of the run [may write](may_write) it.
+fn refuse_in_workspace(path: &Path, workspace: &Path, start: Option<&Path>) -> Result<(), Error> {
+    if may_write(path, workspace, start) {
         return Err(Error::ProfileInWorkspace {
             path: path.to_path_buf(),
             workspace: workspace.to_path_buf(),
@@ -357,8 +370,27 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// The folder below the workspace that the agent starts in, when it is not the workspace.
+    pub(crate) start: Option<&'a Path>,
     /// What earlier boxes could write, for a run that asks before it uses such a file.
     pub(crate) shared: Option<&'a Shared>,
+}
+
+/// Whether a terminal shows `text` as it is, so that a printed command can hold it.
+fn shown(text: &str) -> bool {
+    banner::clean(text) == text && !text.contains('\\')
+}
+
+/// `text` as one word of a shell command, in quotes when it needs them.
+fn shell_word(text: &str) -> std::borrow::Cow<'_, str> {
+    if text
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
+    {
+        text.into()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''")).into()
+    }
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -395,11 +427,13 @@ pub(crate) fn compile_run(
         .unwrap_or_default();
     let storage = lang::storage_root(&host.box_home, source.name);
     let packs_at = lookup(host)?;
+    let start = settings.start.unwrap_or(workspace);
     let inputs = Inputs {
         tool_cache: None,
         home: &host.home,
         box_home: &host.box_home,
         workspace,
+        start,
         profile: &profile_folder,
         profile_file: &source.profile.path,
         box_dir: &instance.box_directory,
@@ -462,6 +496,7 @@ pub(crate) fn compile_run(
         policy: Some(&resolved.policy),
         tool_rules: &rules,
         workspace,
+        start: settings.start,
         instance,
         home: &host.home,
         box_homes: &box_homes,
@@ -476,7 +511,7 @@ pub(crate) fn compile_run(
         let own = Grants::of(&compiled.box_toml, &host.home, |path| resolved_path(path));
         let mut started = resolved.clone();
         started.agent.command.extend_from_slice(&shared.arguments);
-        let used = used_files(started, workspace, &host.home, &host.search_path, &own);
+        let used = used_files(started, start, &host.home, &host.search_path, &own);
         let policies = source.profile.policy_files()?.into_iter();
         let read = std::iter::once((source.profile.path.clone(), Some(&*source.profile.text)))
             .chain(policies.map(|file| (file, source.policy)))
@@ -556,6 +591,10 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
+    /// The folder below the workspace that the agent starts in, when it is not the workspace.
+    start: Option<Folder>,
+    /// The workspace, when `--project` or the operator's answer named it.
+    named_project: Option<PathBuf>,
     /// Whether to run without a question about the files that the run uses.
     no_ask: bool,
     /// What follows `--` on `box run`, which the agent gets after its own arguments.
@@ -692,10 +731,33 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
+            start: None,
+            named_project: None,
             no_ask: false,
             agent_arguments: Vec::new(),
             once: shared::Answers::new(),
         }
+    }
+
+    /// Give the agent `project` as its workspace, and start it in `current` when that is part of it.
+    pub fn work_on(&mut self, project: Folder, current: Folder) -> Folder {
+        let below = current != project && current.path.starts_with(&project.path);
+        // Box Core's shell reaches the home folder, and the folder that the agent starts in
+        let reached = crate::host::within(&project.path, &self.host.home);
+        if below && !reached {
+            eprintln!(
+                "box: the agent starts in the project and not in this folder, because the project is \
+                 outside your home folder"
+            );
+        }
+        self.start = (below && reached).then_some(current);
+        self.named_project = Some(project.path.clone());
+        project
+    }
+
+    /// The folder below the workspace that the agent starts in, when it is not the workspace.
+    fn start(&self) -> Option<&Path> {
+        self.start.as_ref().map(|start| start.path.as_path())
     }
 
     /// Give the agent `arguments`, those after `--`, once the files that they name are checked.
@@ -857,11 +919,11 @@ impl Launcher {
                 });
             }
         }
-        refuse_in_workspace(&file, workspace)?;
+        refuse_in_workspace(&file, workspace, self.start())?;
         refuse_in_box_storage(&file, &self.host)?;
         refuse_shared(&file)?;
         for policy in profile.policy_files()? {
-            refuse_in_workspace(&policy, workspace)?;
+            refuse_in_workspace(&policy, workspace, self.start())?;
             refuse_in_box_storage(&policy, &self.host)?;
             refuse_shared(&policy)?;
         }
@@ -1214,11 +1276,10 @@ impl Launcher {
         if home.as_os_str().is_empty() {
             return Err(Error::NoHome);
         }
-        let workspace = canonical(workspace)
-            .filter(|workspace| workspace.is_dir())
-            .ok_or_else(|| Error::Project {
-                path: workspace.to_path_buf(),
-            })?;
+        let workspace = Folder::at(workspace)?.path;
+        if let Some(start) = &self.start {
+            start.refuse_replaced()?;
+        }
         let Located {
             name,
             profile,
@@ -1240,9 +1301,12 @@ impl Launcher {
                 starting.phase(label);
             }
         };
-        refuse_linked_project_configuration(&workspace)?;
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        for folder in std::iter::once(workspace.as_path()).chain(self.start()) {
+            refuse_linked_project_configuration(folder)?;
+        }
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace, self.start())?;
+        let trusted =
+            profile_file_protections(file.as_deref(), &profile, &workspace, self.start())?;
         let extra: Vec<PathBuf> = trusted.clone();
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
@@ -1274,6 +1338,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    start: self.start(),
                     shared: Some(&shared),
                 },
             )?;
@@ -1295,8 +1360,8 @@ impl Launcher {
             } = run;
             let moved = if reused {
                 recorded_workspace(&instance.directory.join("box.toml"))?
-                    .filter(|last| *last != workspace)
-                    .map(|last| (last, workspace.clone()))
+                    .map(|last| (last, self.start().unwrap_or(&workspace).to_path_buf()))
+                    .filter(|(last, now)| last != now)
             } else {
                 None
             };
@@ -1311,7 +1376,9 @@ impl Launcher {
                 write_and_check(&instance.directory, &compiled, &resolved)?.0
             };
             if cfg!(target_os = "linux") {
-                create_real_directory(&workspace.join(PROJECT_CONFIGURATION), &workspace)?;
+                for folder in std::iter::once(workspace.as_path()).chain(self.start()) {
+                    create_real_directory(&folder.join(PROJECT_CONFIGURATION), &workspace)?;
+                }
             }
             phase("Preparing files");
             prepare_storage(&compiled.storage, base)?;
@@ -1702,6 +1769,8 @@ fn describe_copies(storage: &Storage, home: &Path) -> Result<CopyLines, Error> {
 /// What a run of one profile in one workspace would get, without starting it.
 #[derive(Debug, Clone)]
 pub struct Preview {
+    /// The repository that holds this folder, and whether the operator gave the agent all of it.
+    pub repository: Option<(PathBuf, bool)>,
     /// The `box.toml` the run would write.
     pub box_toml: String,
     /// The `policy.dw` the run would write.
@@ -1816,6 +1885,9 @@ impl Preview {
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
             "project": self.project,
+            "repository": self.repository.as_ref().map(|(path, all)| {
+                json!({"path": path, "all": all})
+            }),
             "inputs": rows(&self.inputs, |(name, value, source)| {
                 json!({"name": name, "value": value, "source": source})
             }),
@@ -1883,6 +1955,11 @@ impl Preview {
         }
         lines.push(("storage", self.storage.display().to_string()));
         lines.push(("project", self.project_row().to_string()));
+        if let Some((repository, all)) = &self.repository {
+            let part = format!("all of {}", repository.display());
+            let part = if *all { &part } else { "only this folder" };
+            lines.push(("project", format!("{part}, as you answered here")));
+        }
         lines
     }
 }
@@ -1940,11 +2017,7 @@ fn versions(files: &[(String, String)]) -> String {
 impl Launcher {
     /// Resolve and compile the profile `name` for `workspace`, and write nothing.
     pub fn preview(&self, argument: &str, workspace: &Path) -> Result<Preview, Error> {
-        let workspace = canonical(workspace)
-            .filter(|workspace| workspace.is_dir())
-            .ok_or_else(|| Error::Project {
-                path: workspace.to_path_buf(),
-            })?;
+        let workspace = Folder::at(workspace)?.path;
         let Located {
             name,
             profile,
@@ -1953,8 +2026,9 @@ impl Launcher {
         } = self.locate(argument, &workspace, |_| {})?;
         let name = name.as_str();
         let instance = preview_instance(&self.host.box_home);
-        refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
+        refuse_workspace_holding_profiles(&self.host.box_home, &workspace, self.start())?;
+        let trusted =
+            profile_file_protections(file.as_deref(), &profile, &workspace, self.start())?;
         let extra: Vec<PathBuf> = trusted.clone();
         let CompiledRun {
             compiled,
@@ -1981,6 +2055,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                start: self.start(),
                 shared: None,
             },
         )?;
@@ -1992,6 +2067,7 @@ impl Launcher {
         let home = &self.host.home;
         let warnings = self.check_in_scratch(&compiled, &resolved)?;
         Ok(Preview {
+            repository: None,
             warnings,
             open_routes: crate::compile::open_routes(&resolved.egress),
             mcp_unstarted: compiled.unstarted.clone(),
@@ -2614,16 +2690,7 @@ impl Launch {
             .as_deref()
             .and_then(Path::to_str)
             .filter(|path| banner::clean(path) == *path)
-            .map(|path| {
-                if path
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
-                {
-                    format!("BOX_HOME={path} ")
-                } else {
-                    format!("BOX_HOME='{}' ", path.replace('\'', "'\\''"))
-                }
-            })
+            .map(|path| format!("BOX_HOME={} ", shell_word(path)))
             .unwrap_or_default();
         let deny = if deny { " --deny" } else { "" };
         format!("{box_home}box runs history {}{deny}", self.name)
@@ -2633,22 +2700,19 @@ impl Launch {
     fn reuse_command(&self) -> String {
         let argument = &self.policy.argument;
         let id = self.name();
-        if banner::clean(argument) != *argument
-            || argument.contains('\\')
+        let project = self.policy.launcher.named_project.as_deref();
+        let project = project.map(Path::to_str);
+        if !shown(argument)
             || self.profile.to_str().is_none()
+            || project.is_some_and(|project| !project.is_some_and(shown))
         {
-            format!("repeat your command with --box-id {id} before any --")
-        } else if argument
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
-        {
-            format!("box run {argument} --box-id {id}")
-        } else {
-            format!(
-                "box run '{}' --box-id {id}",
-                argument.replace('\'', "'\\''")
-            )
+            return format!("repeat your command with --box-id {id} before any --");
         }
+        let project = project
+            .flatten()
+            .map(|project| format!(" --project {}", shell_word(project)))
+            .unwrap_or_default();
+        format!("box run {}{project} --box-id {id}", shell_word(argument))
     }
 
     fn report(&self) {
@@ -3066,6 +3130,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    start: None,
                     shared: None,
                 },
             )
@@ -3091,6 +3156,7 @@ mod tests {
     fn preview(box_toml: &str) -> Preview {
         let text = |text: &str| text.to_string();
         Preview {
+            repository: None,
             box_toml: text(box_toml),
             policy: text("@id(\"own\") permit (principal, action, resource);\n"),
             inputs: vec![(text("terminal.term"), text("vt100"), text("your profile"))],
@@ -3172,9 +3238,9 @@ mod tests {
 
     #[test]
     fn the_json_preview_names_each_field_in_order() {
-        let summary = preview("name = \"probe-preview\"\n")
-            .json("probe", false)
-            .unwrap();
+        let mut shown = preview("name = \"probe-preview\"\n");
+        shown.repository = Some(("/home/app".into(), true));
+        let summary = shown.json("probe", false).unwrap();
         let mut expected = json!({
             "profile": "probe",
             "packs": [{"name": "@box/base", "version": "1"}],
@@ -3186,6 +3252,7 @@ mod tests {
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",
             "project": {"access": "read"},
+            "repository": {"path": "/home/app", "all": true},
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
             "dropped": [{"tool": "git", "path": "/opt/git/libexec"}],
@@ -3234,9 +3301,7 @@ mod tests {
             "warnings": ["rule 1 never applies"],
         });
         assert_eq!(summary.to_string(), expected.to_string());
-        let full = preview("name = \"probe-preview\"\n")
-            .json("probe", true)
-            .unwrap();
+        let full = shown.json("probe", true).unwrap();
         expected["box_toml"] = json!({"name": "probe-preview"});
         expected["policy"] = json!("@id(\"own\") permit (principal, action, resource);\n");
         assert_eq!(full.to_string(), expected.to_string());

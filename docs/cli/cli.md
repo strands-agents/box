@@ -42,12 +42,14 @@ Set up the model's sign-in in the same shell first, such as your AWS credentials
 `box profile create` told you which when you made the profile.
 
 ```text
-box run [<profile>] [--box-id <box ID>] [--no-ask] [--banner | --no-banner] [-- <agent arguments>...]
+box run [<profile>] [--project <folder>] [--box-id <box ID>] [--no-ask]
+        [--banner | --no-banner] [-- <agent arguments>...]
 ```
 
 | Flag | What it does |
 | --- | --- |
 | `<profile>` | The profile to run: a name, or the path of a profile file, such as `../box/profile.toml` ([Run a profile file](#run-a-profile-file)). Leave it out at a terminal to pick one. If you have no profile with that name but `box` has a starter for it, such as `claude`, `box` makes the profile first. |
+| `--project <folder>` | Work on this folder, whatever folder you're in ([Work on a repository from a folder of it](#work-on-a-repository-from-a-folder-of-it)). |
 | `--box-id <box ID>` | Run in an earlier run's box, so rules that count over time keep counting ([Run in the same box again](#run-in-the-same-box-again)). |
 | `--no-ask` | Run a profile file by its path without asking first, for a script or CI where you trust it ([Run a profile file](#run-a-profile-file)). |
 | `--no-banner` | Give the agent the whole terminal, without the [activity banner](#the-activity-banner). |
@@ -123,6 +125,53 @@ an agent that needs them: add `--no-banner` for one run, set
 [`[banner] enabled = false`](profiles-reference.md#what-a-profile-holds) in a profile for its
 runs, or set it in [`config.toml`](config.md#banner) for every profile.
 
+### Work on a repository from a folder of it
+
+Start `box` in a folder of a repository, and it asks once what the agent gets:
+
+```text
+This folder is part of a repository.
+What does the agent get? box keeps your answer for this folder.
+  > Only this folder
+      git doesn't work, because the repository's .git is outside this folder.
+    All of /Users/you/src/my-app, as without a box
+      git works. If the agent can change your project, it can also change git's hooks and settings, which
+      your own git uses too.
+```
+
+With only this folder, the agent can't read the rest of the repository, and `git` stops with
+`not a git repository`. An agent's undo that needs git restores nothing. With all of it, the agent still
+starts in the folder you're in, and it has the branch, the history, and the repository's own settings. It
+can also change every part of the repository that your profile lets it change. It can't move or delete the
+folder it starts in, or a folder above it: in `packages/web`, `git mv packages pkgs` fails, and a checkout
+of a branch that renamed `packages` leaves both names.
+
+`box` keeps the answer for that folder, that profile, and that repository. Each later start says which
+answer counts, and so does [`box profile show`](#box-profile-show). The answer also counts where nobody can
+answer, as in a script or a pipe. It stays when `box profile create <name> --force` replaces the profile, and
+[`box profile reset`](#box-profile-reset) removes it. To change it, start once at a terminal with
+`--project` and the other folder: `--project .` for only this folder, or the repository's folder for
+all of it.
+
+`box` asks again when another repository holds the folder. It usually asks again too when you make the
+folder or its repository again at the same path, or restore it from a backup. But some file systems give
+a new folder the inode number of a deleted one, and then your old answer still counts.
+
+`--project` names any folder, from wherever you are:
+
+```sh
+box run claude --project ~/src/my-app
+```
+
+The agent starts in the folder you're in when that is part of the project, and in the project otherwise.
+It also starts in the project when the project is outside your home folder, and the run says so.
+
+When you haven't answered and nobody can, `box` gives the agent only the folder and prints the flag
+that gives it the rest. `box` doesn't ask this when you run a profile file, when your profile
+[gives the agent no access](profiles-reference.md#project-access) to the project, or when the repository holds
+your home folder, `~/.strands/box`, or a profile file that you ran before. In a linked worktree, git's
+own files are outside the project, so the agent also needs a grant on them.
+
 ### Run a profile file
 
 A project can keep its profile beside its source. Give `box run` the file's path: a value that
@@ -143,9 +192,11 @@ name = "weather-agent"
 ```
 
 Keep the file, and its `policies` files, where the agent can't change them: outside the project you
-run in, or in the project's `.box` folder, and outside every write grant. `box` also refuses a file
-in `~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own.
-With `BOX_HOME` set, it checks those two folders in both places. The profile can't use a link that
+run in, or in the `.box` folder of the project or of the folder in it that the agent starts in, and
+outside every write grant. Until you first run the file, an agent that works on a folder above that one
+can still change it, so read it before its first run. `box` also refuses a file in
+`~/.strands/box/storage` or `~/.strands/box/r`, where agents and tools keep files of their own. With
+`BOX_HOME` set, it checks those two folders in both places. The profile can't use a link that
 can have come with its project, because its text doesn't show where the link leads.
 
 The file can list a [plugin](plugins.md), but it can't declare a secret source of its own, and [the plugin reference](plugins-reference.md#a-profile-file-that-runs-by-its-path) says which plugins it can list and which of their inputs it can set. It still chooses which secret goes to which host ([Packs get the same trust as the profile](limitations.md#packs-get-the-same-trust-as-the-profile)).
@@ -171,8 +222,8 @@ box run claude --box-id b-5b8e3d70c92f14ab
 
 This doesn't resume the agent's conversation. To do that too, pass the agent's own flag, such as
 `-- --resume <session ID>` for Claude Code. Only one run can use a box ID at a time. A box ID also
-works from another project: its history counts across both, and the run gets the files of the
-folder you run it from.
+works from another project: its history counts across both, and the run gets the files of its own
+project.
 
 ## box profile create
 
@@ -261,7 +312,8 @@ Options
 ```
 
 A line that starts with `!` is a note: the run goes on without what it names, and the note says
-why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
+why. In a folder of a repository, a second `project` line shows [your answer](#work-on-a-repository-from-a-folder-of-it).
+Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
 shell, or `search` for a program `box` found. A profile that lists a
 [plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
 profile's storage, and [Copy status](packs-reference.md#copy-status) explains each status.
@@ -291,6 +343,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `policies` | Each file on the `policies` line. |
 | `storage` | The `storage` folder. |
 | `project` | `access` from `[project]`: `none`, `read`, or `write`. It's `null` when the profile has no `[project]`. |
+| `repository` | `path` of the repository that holds this folder, and `all`: whether you gave the agent all of it. It's `null` when you gave no answer in this folder. |
 | `inputs` | `name`, `value`, and `source` of each option and variable. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |

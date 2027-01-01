@@ -113,6 +113,7 @@ pub(crate) fn resolve(
             os: inputs.os,
             home: inputs.home,
             workspace: inputs.workspace,
+            start: inputs.start,
             project,
             profile: path,
             additions: &additions,

@@ -869,6 +869,8 @@ pub(crate) struct Context<'a> {
     pub(crate) os: &'a str,
     pub(crate) home: &'a Path,
     pub(crate) workspace: &'a Path,
+    /// The folder where the agent and each server start: the workspace, or one below it.
+    pub(crate) start: &'a Path,
     /// How much of the workspace a detected stdio server reaches.
     pub(crate) project: crate::profile::ProjectAccess,
     /// The profile file, which a skipped addition names as its source.
@@ -3096,7 +3098,11 @@ fn stdio(
         .chain(&chain.interpreters)
         .flat_map(|script| crate::program::line_paths(script))
     {
-        let path = context.workspace.join(path);
+        // from the workspace, or from a folder of it that the server starts in
+        let path = match path.file_name() {
+            Some(name) if path.is_relative() => context.workspace.join(name),
+            _ => path,
+        };
         let mut roots = context.refusals.roots.iter();
         if let Some((_, what)) = roots.find(|(root, _)| lang::lies_under(&path, root)) {
             return Err(format!(
@@ -3268,7 +3274,7 @@ fn stdio(
         // npm takes a package, `node`, and its settings from the folder it starts in before its own.
         if name == npx::PROGRAM && context.project.reads() {
             let script_shell = npx::script_shell(&launcher.cache);
-            env.extend(npx::env(&script_shell, context.workspace)?);
+            env.extend(npx::env(&script_shell, context.workspace, context.start)?);
             helper_files.push(script_shell);
             start = Some(cache);
         }
@@ -3572,6 +3578,8 @@ mod tests {
         read_grants: BTreeMap<PathBuf, (strands_box::GrantRefusal, String)>,
         launchers: BTreeMap<String, Result<Launcher, String>>,
         project: crate::profile::ProjectAccess,
+        /// The folder of the workspace where the agent starts, when it is not the workspace.
+        start: Option<PathBuf>,
     }
 
     impl Host {
@@ -3590,6 +3598,7 @@ mod tests {
                 read_grants: BTreeMap::new(),
                 launchers: BTreeMap::new(),
                 project: crate::profile::ProjectAccess::Write,
+                start: None,
                 root,
             }
         }
@@ -3696,6 +3705,7 @@ mod tests {
                     os: std::env::consts::OS,
                     home: &home,
                     workspace: &workspace,
+                    start: self.start.as_deref().unwrap_or(&workspace),
                     project: self.project,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
@@ -8563,6 +8573,59 @@ mod tests {
         let entry = serde_json::json!({"command": "npx", "args": ["${PACKAGE}"]});
         let reason = host.unclear(&entry, "").unwrap_or_default();
         assert!(reason.contains(VARIABLE.unwrap()), "{reason:?}");
+    }
+
+    /// **`npx` finds a program where a server starts and in each folder above it**, and npm its settings in
+    /// one of them, so `box` looks in each one of the project. A path to any folder of the project is refused.
+    #[test]
+    fn an_npx_server_is_checked_in_each_folder_from_where_it_starts() {
+        for holds in ["", "packages", "packages/web"] {
+            let mut host = Host::new();
+            host.npx();
+            host.project = crate::profile::ProjectAccess::Write;
+            host.start = Some(host.workspace().join("packages/web"));
+            for (file, text) in [
+                ("node_modules/.bin/tickets", ""),
+                ("package.json", r#"{"name": "own"}"#),
+                (".npmrc", "@acme:registry=https://npm.example.com/"),
+            ] {
+                host.file(&format!("project/{holds}/{file}"), text);
+            }
+            let modules = host.workspace().join(holds).join("node_modules");
+            symlink(host.home().join("project"), modules.join("linked")).expect("a link");
+            let reason = |package: &str| {
+                let entry = serde_json::json!({"command": "npx", "args": ["-y", package]});
+                host.unclear(&entry, "").unwrap_or_default()
+            };
+            for (package, why) in [
+                ("tickets", "has a program of that name"),
+                ("own", "has a local package of that name"),
+                ("linked", "has a local package of that name"),
+                ("@acme/server@1", "only the project's .npmrc sets"),
+                ("~/project/tools/tickets", "a package from the project"),
+            ] {
+                let reason = reason(package);
+                assert!(reason.contains(why), "{holds:?} {package}: {reason:?}");
+            }
+            // the registry of the `env` is npm's own, which a line for a scope comes before
+            host.file(
+                "project/packages/web/.npmrc",
+                "registry=https://npm.example.com/",
+            );
+            host.file("project/.npmrc", "@acme:registry=https://npm.example.com/");
+            let env = serde_json::json!({"npm_config_registry": "https://registry.npmjs.org"});
+            let entry = serde_json::json!({
+                "command": "npx", "args": ["-y", "@acme/server@1"], "env": env,
+            });
+            let scoped = host.unclear(&entry, "").unwrap_or_default();
+            assert!(scoped.contains("sets `@acme:registry`"), "{scoped:?}");
+            for folder in ["project", "project/packages", "project/packages/web"] {
+                let _ = std::fs::remove_file(host.home().join(folder).join(".npmrc"));
+            }
+            // yarn puts a package at the top, and its program in the folder that needs it
+            host.file("project/node_modules/tickets/package.json", "");
+            assert_eq!(reason("tickets"), "", "{holds:?}");
+        }
     }
 
     /// **The agent can't pick the registry of an `npx` server, or make npm ask the public one for a

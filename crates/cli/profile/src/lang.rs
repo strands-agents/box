@@ -4103,6 +4103,8 @@ pub struct Inputs<'a> {
     pub home: &'a Path,
     pub box_home: &'a Path,
     pub workspace: &'a Path,
+    /// The folder where the agent starts: the workspace, or one below it.
+    pub start: &'a Path,
     pub profile: &'a Path,
     /// The profile's own file: `profile.toml` in its folder, or the file a path named.
     pub profile_file: &'a Path,

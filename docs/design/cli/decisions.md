@@ -432,12 +432,13 @@ holds `/` or ends in `.toml` is a path, so a project can keep its profile in its
 profile file declares `[profile] name`, which selects its storage and box IDs as a folder name does.
 `box` refuses a name that a profile in `~/.strands/box/profiles/` has, and a name that another file owns.
 It records the owning file in `~/.strands/box/storage/<name>/.profile-source`, outside every directory a
-run can write. `box` also refuses a profile file, or a policy file, in the project, outside its
-`.box` folder, because the agent can write the project. It refuses one in `storage/` or `r/` of each
-box home for the same reason: agents and tools write there.
+run can write. `box` also refuses a profile file, or a policy file, in the project, outside the `.box`
+folders that every process is denied, because the agent can write the project: the `.box` of the
+project, and of [the folder that the agent starts in](#the-workspace-is-the-current-directory). It
+refuses one in `storage/` or `r/` of each box home for the same reason: agents and tools write there.
 Later runs trust the file, so it gets the protections of the box home: `box` refuses a write grant
 that reaches the file or a policy file, a file with a second hard link, another owner, or group or
-other write, and a project that holds a recorded profile file outside its own `.box`. The compiled
+other write, and a project that holds a recorded profile file outside those `.box` folders. The compiled
 policy forbids writing, deleting, and moving the files, and moving or deleting each folder above
 them, so the Shell and Monty cannot change them either. A profile name cannot end in `.toml`.
 
@@ -1531,8 +1532,9 @@ folder, including a program a later run runs. The agent's sandbox still holds bo
 <a id="box-run-takes-no-option-values"></a>
 ### A run's grants and rules are what the profile says, so `box run` sets no input
 
-`box run <profile>` takes no input value, and none of its
-[flags](../../cli/cli.md#box-run) changes a grant or a rule. An
+`box run <profile>` takes no input value. Of its [flags](../../cli/cli.md#box-run), only `--project`
+changes a grant or a rule: it names the folder that the profile's `[project] access` opens
+([the workspace](#the-workspace-is-the-current-directory)). An
 operator's value lives only in the profile's `[options]`, where `box profile create --option`
 writes it. `--box-id` picks only the box: `name`, `box_dir`, `${{ box }}`, the records path, and
 so the history that `when temporal` rules read. When `box` shows its banner, it sets the agent's
@@ -1547,18 +1549,45 @@ banner, a `TERM` or `COLORTERM` that the profile sets does not reach the agent.
 <a id="the-workspace-is-the-current-directory"></a>
 ### The workspace is the current directory, and `[project] access` decides the grants `box` adds there
 
-`box run` sets `[agent] workspace` to the current directory, resolved through links. The
+A run's workspace is the current directory, or the folder that `--project` names, resolved through
+links. The
 profile's `[project] access` decides the grants and permits that `box` adds there
 ([project access](#project-access-is-one-profile-level)), and the filesystem entries and policy of
 the packs and the profile add to them. It refuses a workspace that is the home
 or holds it, and a workspace that holds the run directory or lies inside it.
 
+With `--project`, the agent, the box's Python, and the MCP servers start in the current directory when
+that is part of the project: `box` writes it as `[agent] workspace`, which grants nothing, and the
+grants name the project. Box Core's shell reaches the operator's home and `[agent] workspace`, so in a
+project outside the home they start in the project, and the run says so. Each process is denied the
+`.box` of both folders, because a later run most likely starts from one of them. The `.box` of another
+folder of the project stays writable, as in a run from the project's root.
+
+In a folder of a repository, `box run` asks once at a terminal whether the agent gets all of it,
+because agents find the repository themselves without a box. It asks nothing for a profile that gives no
+access to the project. The question says what each answer gives, and each later run says which one counts,
+because "only this folder" also means no git. Enter gives the directory alone, because
+an agent can make, move, or remove a `.git` or rename the directory, and the next run then asks about
+a repository that the operator did not choose. The answer is in the profile's storage folder, beside
+`default/`, where no box can write. It counts for that directory and that repository, each of which
+`box` knows by its path, device, and inode. It also counts with nobody to ask, because the operator gave it.
+Without an answer, the agent then gets the directory alone, and the run prints the flag that gives it
+the rest. `box` resolves the project and the current directory before it asks anything, and refuses the
+run when the path of the project, or of the folder that the agent starts in, names another folder after
+the answers.
+
 **Rejected.** A workspace key in the profile: one profile then serves one project. Read and
 write on the workspace in every run: the earlier answer, replaced because no profile could take
-it away.
+it away. The repository that holds the current directory, without a question: the operator then gives
+more than the folder they are in, and an agent that can write a `.git` decides how much. A flag
+alone: each operator has to learn it to get what the agent does without a box. Enter for all of it,
+unless the record names another repository: an agent that removes the `.git` of its own worktree leaves
+no record to compare with.
 
-**Cost.** The operator must start `box run` in the project root. A second directory needs a grant
-in the profile.
+**Cost.** One question for each folder of a repository, and again when either one has another inode or
+device number, as after a restore from a backup. A filesystem that gives a new folder
+the inode of a deleted one can keep an old answer for a new repository at the same path. In a project
+outside the home, the agent starts at its top. A second directory needs a grant in the profile.
 
 <a id="project-access-is-one-profile-level"></a>
 ### The profile's project access is one level that sets the project grants and permits `box` adds
@@ -1886,7 +1915,7 @@ starts. A write grant over `~/.strands` covers the protected box home
 and is refused. Other Strands tools can receive write grants for their own subfolders.
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
-`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`, and the `.box` of the folder that the agent starts in; policy forbids cover them, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
 **Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so only

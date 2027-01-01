@@ -1347,6 +1347,7 @@ mod tests {
                 home: &home,
                 box_home: &box_home,
                 workspace: &self.root.join("work"),
+                start: &self.root.join("work"),
                 profile: &folder,
                 profile_file: &folder.join("profile.toml"),
                 box_dir: &self.root.join("run/box"),

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime};
 
@@ -10,8 +10,9 @@ use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use nix::sys::termios::{FlushArg, tcflush};
 use strands_box_cli::{
-    CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Preparation,
-    RecordsOptions, Report, SharedFiles, Terminal, is_profile_path, json_line, validate_name,
+    CreatedProfile, Error, Folder, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Part,
+    Preparation, RecordsOptions, Report, SharedFiles, Terminal, is_profile_path, json_line,
+    validate_name,
 };
 use strands_box_cli_telemetry::{
     COMPLETION_BUDGET, ExitOutcome, Invocation, LaunchOutcome, Session,
@@ -50,12 +51,17 @@ enum Command {
   box run                               Choose a profile, or create one
   box run claude -- --continue          Pass arguments to the agent
   box run claude --box-id <BOX_ID>      Keep a saved run's policy history
+  box run claude --project ..           Work on the whole repository from a folder of it
 
 Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile create")))]
     Run {
         /// Profile to use: a name in `~/.strands/box/profiles/<profile>/`, or the path of a profile file,
         /// such as `../box/profile.toml`. Omit to choose or create one.
         profile: Option<String>,
+        /// The agent's project, instead of the current folder. The agent starts in the current folder
+        /// when that is part of the project, and in the project otherwise.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
         /// Reuse a saved run's policy history. Find IDs with `box runs list`.
         /// Without this, start with fresh history. Does not resume an agent conversation.
         #[arg(long, value_name = "BOX_ID")]
@@ -492,6 +498,7 @@ fn main() -> ExitCode {
         Command::Explain { .. } => unreachable!("explained above"),
         Command::Run {
             profile,
+            project,
             box_id,
             args,
             no_ask,
@@ -499,10 +506,11 @@ fn main() -> ExitCode {
             no_banner,
         } => {
             let banner = flag(banner, no_banner);
+            let (project, box_id) = (project.as_deref(), box_id.as_deref());
             return finish(
                 profile
-                    .map_or_else(|| choose_profile(box_id.as_deref(), context), Ok)
-                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, no_ask, banner)),
+                    .map_or_else(|| choose_profile(project, box_id, context), Ok)
+                    .and_then(|profile| run(&profile, project, box_id, &args, no_ask, banner)),
                 context,
             );
         }
@@ -544,7 +552,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, &[], false, None),
+            run(&name, None, None, &[], false, None),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -712,9 +720,15 @@ fn current_dir() -> Result<PathBuf, Error> {
 
 fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) -> Result<(), Error> {
     let json = matches!(format, OutputFormat::Json);
-    let launcher = Launcher::from_host();
+    let mut launcher = Launcher::from_host();
     let color = colored(&std::io::stdout());
-    let preview = match launcher.preview(name, &current_dir()?) {
+    let mut workspace = Folder::at(&current_dir()?)?;
+    let part = launcher.part_of_a_repository(&workspace, name);
+    let answer = part.and_then(|part| Some((part.repository, part.all?)));
+    if let Some((repository, true)) = &answer {
+        workspace = launcher.work_on(repository.clone(), workspace);
+    }
+    let mut preview = match launcher.preview(name, &workspace.path) {
         Ok(preview) => preview,
         Err(error) => {
             if !json && let Ok(Some((profile, _))) = launcher.profiles().load(name) {
@@ -730,6 +744,7 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
             return Err(error);
         }
     };
+    preview.repository = answer.map(|(repository, all)| (repository.path, all));
     if json {
         return json_line(output, &preview.json(name, full)?).map_err(|source| Error::Io {
             action: "write to",
@@ -923,23 +938,87 @@ fn run_launcher(banner: Option<bool>) -> Launcher {
 
 fn run(
     name: &str,
+    project: Option<&Path>,
     box_id: Option<&str>,
     args: &[OsString],
     no_ask: bool,
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner).agent_arguments(args).no_ask(no_ask);
+    let mut launcher = run_launcher(banner).agent_arguments(args).no_ask(no_ask);
+    let mut answered = None;
+    let workspace = current_dir().and_then(|current| {
+        let current = Folder::at(&current)?;
+        let part = launcher.part_of_a_repository(&current, name);
+        let asks = interactive() && std::io::stdout().is_terminal();
+        if let Some(project) = project {
+            let project = Folder::at(project)?;
+            let part = part.filter(|_| asks);
+            answered = part.and_then(|part| part.answered_by(&project));
+            return Ok(launcher.work_on(project, current));
+        }
+        let Some(mut part) = part else {
+            return Ok(current);
+        };
+        if part.all.is_none() && asks {
+            part.all = Some(ask_for_the_repository(&part)?);
+            answered = Some(part.clone());
+        } else {
+            eprintln!("box: {}", part.notice());
+        }
+        Ok(match part.all {
+            Some(true) => launcher.work_on(part.repository, current),
+            _ => current,
+        })
+    });
     let (launch, session) = prepare_run(
         name,
         box_id,
         &launcher,
-        current_dir(),
+        workspace,
         started,
         create_from_starter,
         Session::delivering,
     )?;
+    if let Some(part) = &answered
+        && let Err(error) = launcher.remember(name, part)
+    {
+        eprintln!("box: warning: box asks for this folder again next time: {error}");
+    }
     launch.run_with_telemetry(session)
+}
+
+/// Ask whether the agent gets all of the repository that the current folder is part of.
+fn ask_for_the_repository(part: &Part) -> Result<bool, Error> {
+    // a key typed before the question is no answer to it
+    let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+    eprintln!(
+        "This folder is part of a repository.\nWhat does the agent get? box keeps your answer for this \
+         folder."
+    );
+    let repository = &part.repository.path;
+    let all = format!("All of {}, as without a box", repository.display());
+    let effects = [
+        "git doesn't work, because the repository's .git is outside this folder.",
+        if repository.join(".git").is_dir() {
+            "git works. If the agent can change your project, it can also change git's hooks and settings, \
+             which your own git uses too."
+        } else {
+            "git also needs its own folder, because this is a linked worktree or a submodule."
+        },
+    ];
+    // Enter takes the first: an agent can make, move, or remove a `.git`, and rename the folder
+    match Terminal::stdio(&mut std::io::stdin().lock(), &mut std::io::stderr())
+        .without_wrap()
+        .pick_described(
+            "What the agent gets",
+            &["Only this folder", &all],
+            &effects,
+            0,
+        ) {
+        Err(Error::StarterAborted { .. }) => Err(Error::ExitRequested),
+        picked => Ok(picked? == 1),
+    }
 }
 
 fn capture_preparation(
@@ -980,14 +1059,14 @@ fn prepare_run(
     name: &str,
     box_id: Option<&str>,
     launcher: &Launcher,
-    workspace: Result<PathBuf, Error>,
+    workspace: Result<Folder, Error>,
     started: Instant,
     create_profile: impl FnOnce(&str) -> Result<(), Error>,
     capture: impl FnOnce(Invocation, LaunchOutcome) -> Option<Session>,
 ) -> Result<(Launch, Option<Session>), Error> {
     let workspace = (|| {
         let workspace = workspace?;
-        launcher.refuse_home_workspace(&workspace)?;
+        launcher.refuse_home_workspace(&workspace.path)?;
         if !is_profile_path(name)
             && box_id.is_none_or(|id| launcher.reusable(name, id))
             && !launcher.profiles().contains(name)?
@@ -998,12 +1077,19 @@ fn prepare_run(
             }
             create_profile(name)?;
         }
+        workspace.refuse_replaced()?;
         Ok(workspace)
     })();
     capture_preparation(
         || {
             workspace
-                .map(|workspace| launcher.prepare_asking(name, &workspace, box_id, ask_shared))
+                .map(|workspace| {
+                    // while the question waits, a box can put another folder at the path
+                    let ask = |shared: &SharedFiles| {
+                        ask_shared(shared).and_then(|()| workspace.refuse_replaced())
+                    };
+                    launcher.prepare_asking(name, &workspace.path, box_id, ask)
+                })
                 .unwrap_or_else(|error| launcher.failed_preparation(error))
         },
         started,
@@ -1045,9 +1131,14 @@ fn create_from_starter(name: &str) -> Result<(), Error> {
 
 /// The saved profile the operator picks for `box run`, or a new one from a starter. With
 /// `box_id`, only a profile that can reuse that box.
-fn choose_profile(box_id: Option<&str>, context: &mut clap::Command) -> Result<String, Error> {
+fn choose_profile(
+    project: Option<&Path>,
+    box_id: Option<&str>,
+    context: &mut clap::Command,
+) -> Result<String, Error> {
     let launcher = Launcher::from_host();
-    launcher.refuse_home_workspace(&current_dir()?)?;
+    let workspace = project.map_or_else(current_dir, |project| Ok(project.to_path_buf()))?;
+    launcher.refuse_home_workspace(&workspace)?;
     if !interactive() {
         return Err(Error::RunUnnamed);
     }

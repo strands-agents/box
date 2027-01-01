@@ -42,7 +42,7 @@ and MCP call. So what the box allows is what the agent does. Keep that small:
 With the activity banner on, **Ctrl+\\** turns off what you add to the policy until you press it
 again: the rules in your policy files, and the shell and Python limits of your profile's
 `[filesystem] deny` and `deny_write`. Then the box allows every operation except what `box` forbids
-for every box, such as changes to the box home, your profile, and `.box`
+for every box, such as changes to the box home, your profile, and the project's `.box`
 ([Generated policy](policies-reference.md#generated-policy)). A `deny_write` folder is then open to
 the box's shell and Python, so they can change a program in it that a later run runs. The folders
 and programs set when the run started still limit the agent.
@@ -235,10 +235,11 @@ already watch files.
 
 ## The project is open to the agent by default
 
-The project is the folder you start `box` from, and a new profile lets the agent read the files in
-it, keys and `.env` files included, and usually change them too. `[project] access` limits what
-`box` adds by default, but a pack can still give the agent more of the project
-([Project access](profiles-reference.md#project-access)), so don't count on it to hide a key.
+The project is the folder you start `box` from, or [the repository that holds it](cli.md#work-on-a-repository-from-a-folder-of-it), and a new profile
+lets the agent read the files in it, keys and `.env` files included, and usually change them too.
+`[project] access` limits what `box` adds by default, but a pack can still give the agent more of
+the project ([Project access](profiles-reference.md#project-access)), so don't count on it to hide a
+key.
 
 So start `box` in the project itself, never in a folder such as `~/.aws` or `~/.ssh`. `box`
 refuses to start in your home folder, because it holds every other folder. If your project keeps
@@ -628,8 +629,8 @@ doesn't ask about:
   `box` compares the profile names, so a profile file that you run by its path counts as the same
   profile as an earlier one with its name.
 - A script inside a longer command string, such as `bash -c "scripts/publish.sh --prod"`.
-- A file that an argument names in another way than by its full path or from the project: from the
-  folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
+- A file that an argument names in another way than by its full path or from the folder where the agent
+  starts: from the folder of another option, as in `uv --directory server run main.py`, or joined to a short option, as
   in `awk -fprog.awk`.
 - A link that leads to the profile file you name. `box` checks the file itself.
 - A path in the `args` of an MCP server that `box` imports from your agent's settings.

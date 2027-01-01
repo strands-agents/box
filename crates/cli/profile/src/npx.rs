@@ -17,6 +17,9 @@ pub(crate) const PROGRAM: &str = "npx";
 /// The variable that holds the project's folder.
 const PROJECT: &str = "BOX_NPX_PROJECT";
 
+/// The variable that holds the folder of the project where the server starts.
+const START: &str = "BOX_NPX_START";
+
 /// npm's settings file.
 const NPMRC: &str = ".npmrc";
 
@@ -26,7 +29,7 @@ const REGISTRY: &str = "registry";
 /// The name of `SCRIPT_SHELL` beside the launcher cache, where no server writes.
 const FILE: &str = "npx-script-shell";
 
-/// npm's script shell, which takes the server from the launcher cache to the project, starts no
+/// npm's script shell, which takes the server from the launcher cache to where it starts, starts no
 /// program that the project holds or names, and leaves any other script where npm starts it.
 const SCRIPT_SHELL: &str = r#"#!/bin/sh
 if [ . -ef "$npm_config_cache" ]; then
@@ -69,8 +72,8 @@ if [ . -ef "$npm_config_cache" ]; then
     set -f
     (set +B) 2>/dev/null && set +B
     eval "set -- $box_words"
-    cd "$BOX_NPX_PROJECT" || exit
-    export INIT_CWD="$BOX_NPX_PROJECT"
+    cd "$BOX_NPX_START" || exit
+    export INIT_CWD="$BOX_NPX_START"
     # by its path, because a second search can find a file that the agent made in the meantime
     exec "$box_program" "$@"
 fi
@@ -82,12 +85,17 @@ pub(crate) fn script_shell(cache: &Path) -> PathBuf {
     cache.with_file_name(FILE)
 }
 
-/// The variables that `npx` and `SCRIPT_SHELL` read to run a server in `project`.
-pub(crate) fn env(script_shell: &Path, project: &Path) -> Result<[(String, String); 2], String> {
+/// The variables that `npx` and `SCRIPT_SHELL` read to run a server of `project` in its folder `start`.
+pub(crate) fn env(
+    script_shell: &Path,
+    project: &Path,
+    start: &Path,
+) -> Result<[(String, String); 3], String> {
     let text = |path| utf8(path).map_err(|error| error.to_string());
     Ok([
         ("npm_config_script_shell".into(), text(script_shell)?),
         (PROJECT.into(), text(project)?),
+        (START.into(), text(start)?),
     ])
 }
 
@@ -126,21 +134,28 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
         Err(reason) => return Some(reason),
     };
     let project = project?;
-    let installed = project.join("node_modules");
-    let (name, programs) = own_package(project);
+    // `npx` looks for a program in each folder above the one it starts in, and npm in one for its files
+    let start = Path::new(variable(table, START)?);
+    let folders = start.ancestors();
+    let folders: Vec<&Path> = folders.take_while(|it| it.starts_with(project)).collect();
+    let own: Vec<_> = folders.iter().map(|folder| own_package(folder)).collect();
+    let modules = folders.iter().map(|folder| folder.join("node_modules"));
+    let modules: Vec<PathBuf> = modules.collect();
     let unclear = run.packages.iter().find_map(|package| {
         let Package::Named(package) = *package else {
             return None;
         };
-        let real = canonical(&installed.join(package)).filter(|real| real.is_dir());
+        let mut real = modules.iter().filter_map(|it| canonical(&it.join(package)));
         // a workspace and `npm link` link a package's own folder there, and pnpm one below `node_modules`
-        let linked = real.as_ref().is_some_and(|real| {
-            let mut below = real.strip_prefix(project).unwrap_or(real).iter();
-            !below.any(|part| part == "node_modules")
+        let linked = real.any(|real| {
+            let mut below = real.strip_prefix(project).unwrap_or(&real).iter();
+            real.is_dir() && !below.any(|part| part == "node_modules")
         });
         let local = linked
-            || name.as_deref() == Some(package)
-            || !run.by_option && programs.iter().any(|program| program == package);
+            || own.iter().any(|(name, programs)| {
+                name.as_deref() == Some(package)
+                    || !run.by_option && programs.iter().any(|program| program == package)
+            });
         if local {
             return Some(format!(
                 "runs {package} with `npx`, and the project has a local package of that name, so npx \
@@ -148,10 +163,11 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
                  download it, or declare the server in your profile"
             ));
         }
+        let has = |file: &str| modules.iter().any(|modules| modules.join(file).exists());
         let program = !run.by_option
             && !package.contains('/')
-            && installed.join(".bin").join(package).exists()
-            && !installed.join(package).join("package.json").exists();
+            && has(&format!(".bin/{package}"))
+            && !has(&format!("{package}/package.json"));
         program.then(|| {
             format!(
                 "runs `npx {package}`, and the project has a program of that name but no package \
@@ -160,7 +176,7 @@ pub(crate) fn unclear_package(table: &toml::Table, home: &Path) -> Option<String
             )
         })
     });
-    unclear.or_else(|| project_registry(&run, table, home))
+    unclear.or_else(|| project_registry(&run, table, &folders, home))
 }
 
 /// The value that `table` sets for the variable `name`, when it is not empty; npm reads its own
@@ -357,9 +373,13 @@ fn own_package(project: &Path) -> (Option<String>, Vec<String>) {
 
 /// Why `box` doesn't start the server `table` with `npx`: only the project's `.npmrc`, which the agent
 /// can change, names the registry of its package, so npm would ask the public one for that name.
-fn project_registry(run: &Run<'_>, table: &toml::Table, home: &Path) -> Option<String> {
+fn project_registry(
+    run: &Run<'_>,
+    table: &toml::Table,
+    folders: &[&Path],
+    home: &Path,
+) -> Option<String> {
     let env = |name| variable(table, name);
-    let project = read_small(&Path::new(env(PROJECT)?).join(NPMRC)).ok()?;
     let user = env("npm_config_userconfig").map_or_else(
         || env("HOME").map_or(home, Path::new).join(NPMRC),
         PathBuf::from,
@@ -380,14 +400,17 @@ fn project_registry(run: &Run<'_>, table: &toml::Table, home: &Path) -> Option<S
         let set = set.as_deref().unwrap_or_default();
         format!("{user}\n{project}\n{set}{}", run.registries)
     };
-    let (in_box, in_project) = (settings(""), settings(&project));
+    let files = folders.iter().map(|folder| read_small(&folder.join(NPMRC)));
+    let in_project: Vec<String> = files.flatten().map(|text| settings(&text)).collect();
+    let in_box = settings("");
     run.packages.iter().find_map(|package| {
         let (Package::Named(package) | Package::Versioned(package)) = *package else {
             return None;
         };
         let asks_public = registry_of(&in_box, package).is_none_or(|(_, url)| is_public(url));
-        let (key, url) = registry_of(&in_project, package)?;
-        (asks_public && !is_public(url)).then(|| {
+        let mut in_project = in_project.iter().filter_map(|it| registry_of(it, package));
+        let (key, _) = in_project.find(|(_, url)| !is_public(url))?;
+        asks_public.then(|| {
             format!(
                 "runs {package} with `npx`, and only the project's {NPMRC} sets `{key}` for it, \
                  which the agent can change; set `npm_config_registry` in the server's `env`, or \
@@ -443,7 +466,7 @@ mod tests {
 
     use super::*;
 
-    /// The script shell starts the program that npm found, in the project and with its words, unless
+    /// The script shell starts the program that npm found, where the server starts and with its words, unless
     /// the agent can change a file or a link on the way to it, or which name npm looks for.
     #[test]
     fn the_script_shell_starts_no_program_of_the_project() {
@@ -456,6 +479,8 @@ mod tests {
         let home = tempfile::tempdir().expect("a home");
         let home = canonical(home.path()).expect("a real path");
         let [cache, project] = ["mcp-cache/npx", "project"].map(|name| home.join(name));
+        let start = project.join("web");
+        std::fs::create_dir_all(&start).expect("a folder of the project");
         for folder in ["mcp-cache/npx/own", "outside", "project/tool"] {
             let file = home.join(folder).join("cli.js");
             std::fs::create_dir_all(home.join(folder)).expect("a folder");
@@ -487,6 +512,7 @@ mod tests {
                 .env("npm_config_cache", &cache)
                 .env("npm_node_execpath", &node)
                 .env(PROJECT, &project)
+                .env(START, &start)
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .output()
                 .expect("a shell");
@@ -496,7 +522,7 @@ mod tests {
         let run =
             |folder: &Path, name: &str, args: &[&str]| run_with(folder, name, args, ("_", ""));
         let started = "--port\na b\n$(x) *\n{a,b}\n[o]wn\n";
-        let started = format!("{0}\n{0}\n{started}", project.display());
+        let started = format!("{0}\n{0}\n{started}", start.display());
         // npm 10 gives the name as it is, and later ones quote it
         for name in ["own", "\"own\"", "'own'"] {
             // npm puts no quotes around the last two

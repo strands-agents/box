@@ -1045,6 +1045,7 @@ impl NewProfile {
             home: &home,
             box_home: &box_home,
             workspace: &workspace,
+            start: &workspace,
             profile: &profiles.folder(&name),
             profile_file: &profiles.folder(&name).join("profile.toml"),
             box_dir: &box_dir,

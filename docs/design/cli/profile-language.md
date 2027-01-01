@@ -1609,8 +1609,9 @@ above it, before its own cache. The agent can write the project, so a detected `
 access to the project gets `workspace = "<storage>/mcp-cache/npx"`. The server itself still runs in
 the project. npm starts a package's program through its `script-shell` setting, and `box` points
 that setting at `<storage>/mcp-cache/npx-script-shell`, a script that changes from the cache to the
-project and then starts the program by its path. `prepare_storage` writes the script beside the cache, where no
-process in the box can write. The script first looks up the program on the `PATH` that npm made, and
+folder of the project where the agent starts, and then starts the program by its path. `BOX_NPX_START`
+names that folder, and `BOX_NPX_PROJECT` the whole project, which the check below covers. `prepare_storage`
+writes the script beside the cache, where no process in the box can write. The script first looks up the program on the `PATH` that npm made, and
 npm's own Node.js follows each folder and link on the way to it. When the way goes through the project, the
 agent can change what runs, so the server doesn't start. npm hands over every program there, so this holds
 for each place where npm finds one: its global folder, where `npm link` can lead to the project, a
@@ -1620,7 +1621,9 @@ writes to stderr, so the script ends with status 126, which the
 execute bit from each resource. The script changes the folder only when it starts in the cache, so
 an npm script that the server runs later keeps its own folder. npm then downloads each package that
 the command names, so `box` skips a server that would get another package than the project has
-(`npx::unclear_package`). It does so for a package with no version in three cases:
+(`npx::unclear_package`). It looks in the folder where the server starts and in each folder above it in the
+project. `npx` looks for a program in each of them too, but npm reads one `package.json` and one `.npmrc`, so
+`box` can skip a server for a file that npm would not read. It does so for a package with no version in three cases:
 
 - The project's `package.json` has that `name`, or the command has no `-p` and the file has a program
   of that name in `bin`, which `npx` runs from there outside the box.
@@ -1664,9 +1667,9 @@ which npm leaves without quotes.
 ([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
 An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc` names the registry of its package
+skips a server when only a `.npmrc` in one of those folders names the registry of its package
 (`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
-registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
+registry that npm asks in the box, and the one that it would ask if it also read that file, in
 npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`
 before a `.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it
 doesn't see a registry that only a file without a grant names. `box` reads both files as lines of
@@ -1733,8 +1736,9 @@ The output contains these parts, in order:
    home, and quoted by `render::literal`.
 6. The `project_*` permits for the workspace that `[project] access` declares: `project_read` for
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
-7. The `forbid` rules for `<workspace>/.box`, and on moving or deleting the workspace and each
-   folder above it, up to but not including the home or `/`, so `.box` stays at its path.
+7. The `forbid` rules for the `.box` of the workspace and of the folder that the agent starts in, and
+   on moving or deleting that folder and each folder above it, up to but not including the home or
+   `/`, so each `.box` stays at its path.
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the
@@ -1777,7 +1781,8 @@ no box from it. One that `box` cannot read stops the run.
 `shared::used_files` names what the run uses, files only: the program of the agent, of each tool, of
 each stdio MCP server, and of each secret source, with its `#!` interpreters, each existing file in
 their arguments and in those after `--`, each existing file that is the value of one of their
-variables, the source of each copy into storage, and each script of an imported hook. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
+variables, the source of each copy into storage, and each script of an imported hook. A relative name is
+looked up in the folder that the agent starts in. An argument or a variable counts whether it is a script or data: `box` cannot tell them apart,
 and a box that can write a file can change how it looks. It does not count against earlier boxes of the
 same profile when the run's own box can write it (`Used::own`): the profile accepts that its box
 changes its own arguments, such as a database, or the source of a server that the agent works on. A

@@ -398,6 +398,7 @@ mod installation_grants {
                     home: &home,
                     box_home: &home.join(".strands/box"),
                     workspace: &project,
+                    start: &project,
                     profile: &profile,
                     profile_file: &profile.join("profile.toml"),
                     box_dir: &box_dir,

@@ -19,7 +19,7 @@ const RESTART: &str = "profile changes need a restart (configuration changed); p
 
 #[derive(Debug, Clone)]
 pub(super) struct ProfilePolicy {
-    launcher: Launcher,
+    pub(super) launcher: Launcher,
     /// What `box run` was given: a profile name, or the path of a profile file.
     pub(super) argument: String,
     /// The folder that holds the profile and its policy files.
@@ -83,6 +83,7 @@ impl ProfilePolicy {
     }
 
     fn compile(&self) -> Result<Option<Pending>, String> {
+        let start = self.launcher.start();
         let super::Located {
             name,
             profile,
@@ -92,8 +93,9 @@ impl ProfilePolicy {
             .launcher
             .locate(&self.argument, &self.workspace, |_| {})
             .map_err(|error| format!("{error}; policy kept"))?;
-        let trusted = super::profile_file_protections(file.as_deref(), &profile, &self.workspace)
-            .map_err(|error| error.to_string())?;
+        let trusted =
+            super::profile_file_protections(file.as_deref(), &profile, &self.workspace, start)
+                .map_err(|error| error.to_string())?;
         let CompiledRun {
             compiled, resolved, ..
         } = compile_run(
@@ -114,6 +116,7 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                start,
                 shared: None,
             },
         )
@@ -187,14 +190,16 @@ impl PolicyControl {
         let root = profile.root.clone();
         let watched_root = root.clone();
         let workspace = profile.workspace.clone();
+        let start = profile.launcher.start().map(PathBuf::from);
         let fsevents = notify::RecommendedWatcher::kind() == notify::WatcherKind::Fsevent;
         let watcher = notify::RecommendedWatcher::new(
             move |event: notify::Result<Event>| {
                 let Some(callback) = callback.upgrade() else {
                     return;
                 };
+                let start = start.as_deref();
                 match event {
-                    Ok(event) if relevant(&event, &folder, &watched_root, &workspace) => {
+                    Ok(event) if relevant(&event, &folder, &watched_root, &workspace, start) => {
                         let request = if !fsevents
                             && (event.need_rescan() || event.paths.contains(&watched_root))
                         {
@@ -371,19 +376,19 @@ where
 }
 
 /// Whether `event` can change the profile: a path in its folder, or the folder itself, outside the
-/// workspace except its `.box`, because no profile file or policy file is there.
+/// part of the workspace that the agent may write, because no profile file or policy file is there.
 fn relevant(
     event: &Event,
     folder: &std::path::Path,
     root: &std::path::Path,
     workspace: &std::path::Path,
+    start: Option<&std::path::Path>,
 ) -> bool {
-    let configuration = workspace.join(crate::profile::PROJECT_CONFIGURATION);
     event.need_rescan()
         || (!event.kind.is_access()
             && event.paths.iter().any(|path| {
                 (path.starts_with(folder) || path == root)
-                    && (!path.starts_with(workspace) || path.starts_with(&configuration))
+                    && !super::may_write(path, workspace, start)
             }))
 }
 
@@ -532,21 +537,24 @@ pub(super) mod tests {
     }
 
     /// **A write in the workspace does not recompile the profile**, when the profile file's folder
-    /// holds the workspace; the profile file, a policy file, and the workspace's `.box` still do.
+    /// holds the workspace; the profile file, a policy file, and the `.box` of the workspace and of the
+    /// folder that the agent starts in still do.
     #[test]
     fn a_write_in_the_workspace_is_not_a_profile_change() {
         let folder = std::path::Path::new("/repo");
         let workspace = folder.join("app");
+        let start = Some(std::path::Path::new("/repo/app/web"));
         let event = |path: PathBuf| {
             Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path)
         };
         for path in [
             workspace.join("src/main.rs"),
             workspace.join("node_modules/x/index.js"),
+            workspace.join("other/.box/policy.dw"),
             workspace.clone(),
         ] {
             assert!(
-                !relevant(&event(path.clone()), folder, folder, &workspace),
+                !relevant(&event(path.clone()), folder, folder, &workspace, start),
                 "{}",
                 path.display()
             );
@@ -555,10 +563,11 @@ pub(super) mod tests {
             folder.join("profile.toml"),
             folder.join("policy.dw"),
             workspace.join(".box/policy.dw"),
+            workspace.join("web/.box/policy.dw"),
             folder.to_path_buf(),
         ] {
             assert!(
-                relevant(&event(path.clone()), folder, folder, &workspace),
+                relevant(&event(path.clone()), folder, folder, &workspace, start),
                 "{}",
                 path.display()
             );

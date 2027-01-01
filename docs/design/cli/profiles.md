@@ -115,8 +115,9 @@ the name is a starter, `box` creates it first, as `box profile create <name>` do
 
 ### Check the current directory
 
-The current directory, resolved through links, is the workspace. `box` refuses a `<workspace>/.box`
-that is a link or a file.
+The current directory, or the folder of `--project`, resolved through links, is the workspace. `box`
+refuses a `<workspace>/.box` that is a link or a file, and the same of the folder that the agent
+starts in.
 
 ### Mint or find the instance
 
@@ -423,9 +424,9 @@ Compared with the merged profile and packs, `box run` made these changes:
 | Set `file-attributes` to the profile's value, or to `true` when `box` does not run as root ([decisions.md](decisions.md#file-times-follow-the-user-id)). | Top level. |
 | Replaced each placeholder with its value, each existing filesystem access entry with its real path, dropped each `optional` entry that does not exist, dropped each entry, table, and `{ value, when }` value whose `when` does not hold, and put `value` in place of each other `{ value, when }` table. | Every template field. |
 | Replaced `program`, `helpers`, and `hosts` with the real file as `command`, set the base `PATH` and `TMPDIR` that the table does not set (with read and write on the default `TMPDIR`, the tool's own folder `tool-tmp/<tool>` in the run's directory), added the interpreter's reads and deny entries and the helpers, added the variables, filesystem, and program folder of each kept tool that the tool's tool pack extends, left out each tool that only a tool pack's `extend` brings in, and put the workspace first in `read`, and in `write`, as far as `[project] access` allows. | Each `[tool.<name>]` that names a `program`. |
-| Set the workspace, put it first in `read` and `write` as far as `[project] access` allows, and added each storage directory. | `[agent]`, `[agent.filesystem]`. |
+| Set `workspace` to the folder that the agent starts in, put the run's workspace first in `read` and `write` as far as `[project] access` allows, and added each storage directory. | `[agent]`, `[agent.filesystem]`. |
 | Added an `[mcp.<name>]` table for each server that the packs' `[[mcp-servers]]` rows name and the box can run. | `[mcp]`. |
-| Added a deny of `<workspace>/.box`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`. A detected stdio server gets every `deny` entry of the agent. |
+| Added a deny of `<workspace>/.box`, and of the `.box` in the folder that the agent starts in. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`. A detected stdio server gets every `deny` entry of the agent. |
 | Added each entry of the profile's `[filesystem] deny_write` to each process's `deny_write`, then dropped each `deny_write` entry that no write grant of that process holds. Added each entry of its `[filesystem] deny` to each process's `deny`. | `[agent.filesystem]`, each `[tool.<name>.filesystem]`, each `type = "stdio"` `[mcp.<name>.filesystem]`, detected servers included. |
 | When the operator's `PATH` mixes full and relative entries, set `env.PATH` to its full entries, in order (`compile::inherit_path`). With a nonempty `PATH` that has no full entry, an absolute command gets `/usr/bin:/bin`; a bare command gets no `shell:spawn` permit. An empty operator `PATH` already uses Core's `/usr/bin:/bin` default. A detected launcher's `PATH` holds only full entries already, and a table whose `env.PATH` the profile writes keeps it. The report names each dropped entry once when a server inherits the operator's `PATH`. | Each `type = "stdio"` `[mcp.<name>]` with no `env.PATH`. |
 | Added a file target for the run's records. | `[telemetry.records]`. |
@@ -767,7 +768,7 @@ while it removes it.
 | `~/.strands/box/packs/<name>/pack.toml` | A pack the operator adds. |
 | `~/.strands/box/storage/<profile>/default/` | The storage of one profile, which every workspace it runs in shares. |
 | `~/.strands/box/r/<id>/` | One run: `box.toml`, `policy.dw`, `profile-name`, `records.jsonl`, and `box/` (its `box_dir`). |
-| `<workspace>/.box` | The project configuration directory. Every run denies the workload a write there. |
+| `<workspace>/.box` | The project configuration directory. Every run denies the workload a write there, and in the `.box` of the folder that the agent starts in. |
 | `BOX_RESOURCES` | The directory that holds `packs/<name>/pack.toml`. Default: `resources/` beside the `box` binary, then, in a debug build, the source tree's `resources/`. |
 
 ## See also

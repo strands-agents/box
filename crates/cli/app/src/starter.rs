@@ -819,6 +819,8 @@ pub struct Terminal<'a> {
     pub(crate) choice_controls: bool,
     pub(crate) choice_color: bool,
     pub(crate) can_go_back: bool,
+    /// Whether an arrow goes from one end of a list to the other.
+    pub(crate) wraps: bool,
     pub(crate) content: Option<String>,
     pub(crate) session: Option<crate::prompt::Session>,
 }
@@ -832,6 +834,7 @@ impl<'a> Terminal<'a> {
             choice_controls: false,
             choice_color: false,
             can_go_back: false,
+            wraps: true,
             content: None,
             session: None,
         }
@@ -840,6 +843,12 @@ impl<'a> Terminal<'a> {
     /// This prompt has a parent menu.
     pub fn with_back(mut self) -> Self {
         self.can_go_back = true;
+        self
+    }
+
+    /// Stop the arrows at each end of a list, so that no key goes past the first choice to the last.
+    pub fn without_wrap(mut self) -> Self {
+        self.wraps = false;
         self
     }
 
@@ -1070,6 +1079,7 @@ impl<'a> Terminal<'a> {
             choice_controls,
             choice_color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
             can_go_back: false,
+            wraps: true,
             content: None,
             session: None,
         }
