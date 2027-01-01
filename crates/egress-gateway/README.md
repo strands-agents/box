@@ -146,7 +146,8 @@ The intercepting gateway keeps the scrubber for a rotating token, and for the cr
 signed AWS request carried, with the request through response delivery. The separate
 `apply_to_request` and `apply_to_response` calls cannot carry that state.
 `apply_to_request` refuses rotating credentials before applying any edits. It still signs an AWS
-request, but `apply_to_response` does not scan its response for the signing credentials.
+request, but `apply_to_response` does not scan its response for the signing credentials or the
+request's signature.
 The gateway also removes `Set-Cookie` from the response to a request whose `Cookie` header a
 credential took over, and `apply_to_response` keeps it.
 

@@ -162,6 +162,10 @@ impl Vault {
             req.body,
         )?;
 
+        // The upstream can echo the request, so the response is also scanned for the signature
+        // this request carries. Read before `signed` moves into the attachment.
+        let signature = paired.then(|| request_signature(&signed)).flatten();
+
         let mut attachment = Attachment::new();
         for name in STRIP_SIGNING_HEADERS {
             attachment.strip_header(*name);
@@ -175,7 +179,8 @@ impl Vault {
         // the response is scanned for the credentials this request was signed with.
         let redactor = paired
             .then(|| {
-                let (forms, error_forms) = signed_wire_forms(credentials);
+                let signature = signature.as_ref().map(|signature| signature.as_str());
+                let (forms, error_forms) = signed_wire_forms(credentials, signature);
                 crate::ResponseRedactor::from_forms(forms, error_forms)
             })
             .flatten();
@@ -499,11 +504,13 @@ fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
 /// The forms of signed credentials a response can carry: each value as text, then, for an error
 /// response only, its percent-encodings and the spaced hex bytes S3 echoes.
 ///
-/// The session token, the secret access key, and the access key id are each scanned. S3 echoes
-/// the canonical request, which embeds the token, in a `SignatureDoesNotMatch` error, once as text
-/// and once as `<CanonicalRequestBytes>` hex.
+/// The session token, the secret access key, and the access key id are each scanned, then the
+/// `signature` of the one request the scrubber is paired with. S3 echoes the canonical request,
+/// which embeds the token, in a `SignatureDoesNotMatch` error, once as text and once as
+/// `<CanonicalRequestBytes>` hex.
 pub(crate) fn signed_wire_forms(
     credentials: &AwsSessionCredentials,
+    signature: Option<&str>,
 ) -> (Vec<Zeroizing<String>>, Vec<Zeroizing<String>>) {
     let values: Vec<&str> = credentials
         .session_token
@@ -513,6 +520,7 @@ pub(crate) fn signed_wire_forms(
             credentials.secret_access_key.as_str(),
             credentials.access_key_id.as_str(),
         ])
+        .chain(signature)
         .filter(|value| !value.is_empty())
         .collect();
     let forms: Vec<Zeroizing<String>> = values
@@ -531,6 +539,16 @@ pub(crate) fn signed_wire_forms(
         }
     }
     (forms, error_forms)
+}
+
+/// The signature that `signed` puts on a request: the text after `Signature=`, which ends the
+/// `Authorization` value.
+fn request_signature(signed: &[(String, Zeroizing<String>)]) -> Option<Zeroizing<String>> {
+    let (_, authorization) = signed
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
+    let (_, signature) = authorization.rsplit_once("Signature=")?;
+    Some(Zeroizing::new(signature.to_owned()))
 }
 
 /// Percent-encode every byte of `value` outside the RFC 3986 unreserved set.
@@ -832,7 +850,7 @@ mod tests {
             session_token: Some("tok+en=".to_string()),
             region: None,
         };
-        let (forms, error_forms) = signed_wire_forms(&credentials);
+        let (forms, error_forms) = signed_wire_forms(&credentials, None);
         let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
         let error_forms: Vec<&str> = error_forms.iter().map(|form| form.as_str()).collect();
 
@@ -864,9 +882,59 @@ mod tests {
             session_token: None,
             region: None,
         };
-        let (forms, _) = signed_wire_forms(&credentials);
+        let (forms, _) = signed_wire_forms(&credentials, None);
         let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
         assert_eq!(forms, ["secret", "AKIAKEY"]);
+    }
+
+    /// The signature of the paired request is scanned after the credentials, as text in any
+    /// response and as S3 hex bytes in an error response. Its percent-encoding is its text.
+    #[test]
+    fn signed_wire_forms_cover_the_request_signature_after_the_credentials() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "AKIAKEY".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+            region: None,
+        };
+        let (forms, error_forms) = signed_wire_forms(&credentials, Some("0a1b"));
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        let error_forms: Vec<&str> = error_forms.iter().map(|form| form.as_str()).collect();
+
+        assert_eq!(forms, ["secret", "AKIAKEY", "0a1b"]);
+        assert_eq!(
+            error_forms,
+            [
+                "73 65 63 72 65 74",
+                "41 4B 49 41 4B 45 59",
+                "41 4b 49 41 4b 45 59",
+                "30 61 31 62",
+            ]
+        );
+    }
+
+    /// The signature is the text after the last `Signature=` of the `Authorization` value, whatever
+    /// the letter case of the header name, and a request without one has none.
+    #[test]
+    fn request_signature_is_the_end_of_the_authorization_value() {
+        let header =
+            |name: &str, value: &str| (name.to_string(), Zeroizing::new(value.to_string()));
+        let date = header("X-Amz-Date", "20150830T123600Z");
+        for name in ["Authorization", "authorization"] {
+            let signed = [
+                date.clone(),
+                header(
+                    name,
+                    "AWS4-HMAC-SHA256 Credential=Signature=x/scope, SignedHeaders=host, Signature=0a1b",
+                ),
+            ];
+            assert_eq!(
+                request_signature(&signed).as_deref().map(String::as_str),
+                Some("0a1b")
+            );
+        }
+        assert!(request_signature(std::slice::from_ref(&date)).is_none());
+        assert!(request_signature(&[date, header("Authorization", "Bearer a=b")]).is_none());
     }
 
     /// End to end through `Vault::sign_aws`: a bare `aws://` warns once when the vault opens and

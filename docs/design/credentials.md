@@ -274,7 +274,9 @@ flowchart TD
    replaces [the encoded spellings the user page lists](../user/egress.md#placement). Each token a
    credsd token route keeps is replaced the same way.
    For a signed route, it replaces the session token, the access key ID, and the secret access key
-   the request was signed with, which it keeps with the request until the response completes. In a
+   the request was signed with, and the signature that request carries, which it keeps with the
+   request until the response completes. A response can repeat the request it answers on any
+   method, so the signature is replaced whatever the method is. In a
    response with status 400 or above it also replaces their percent-encoded forms and S3's
    space-separated hex bytes, because S3 echoes the canonical request, token included, in a
    `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a

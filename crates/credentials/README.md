@@ -85,7 +85,8 @@ request carried that the route no longer keeps, or a signed route's credentials.
 and `InjectMode::QueryParam` they also search for
 [the other forms of the credential](../../docs/user/egress.md#placement).
 A signed route's scrubber searches for the session token, the secret access key, and the access
-key id it signed with, and also for some forms only in an error response: their percent-encodings
+key id it signed with, then the signature of that one request, and also for some forms only in
+an error response: their percent-encodings
 and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the response status
 before the first header or body chunk; it keeps those forms from status 400 up, drops them below,
 and returns `None` when no form is left.

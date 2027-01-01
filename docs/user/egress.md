@@ -189,7 +189,7 @@ forms:
 | `basic_auth` stored as `<key>:` | Those two forms, and the user name alone, which is the whole credential. |
 | `basic_auth` stored as `:<key>` | Those two forms, and the password alone, which is the whole credential. |
 | `query_param` | The credential as stored and each encoded spelling that [Placement](#placement) lists for the values and the body: percent-encoded, with a space written as `+`, and encoded once more. |
-| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. |
+| Signed | The session token, the access key ID, and the secret access key, and their percent-encoded forms, on every status. Also the signature of the request the response answers. |
 | Any other | The credential as stored. |
 
 For a credsd token route with an expiry, names are checked for the tokens the header values of
@@ -631,11 +631,18 @@ AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
 The gateway replaces the credentials it signed a request with, wherever they appear in the response,
 with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
-the headers and the body. In an error response, status 400 or above, it also replaces their
-percent-encoded forms and the space-separated hex bytes that S3 writes in a
+the headers and the body. It also replaces the signature it wrote on that request, the hex digits
+after `Signature=` in the `Authorization` header, so a response that repeats the request it
+answers, such as one to `TRACE`, reaches the workload without it. The signature of any other
+request is left as it is. In an error response, status 400 or above, it also replaces the
+percent-encoded forms of these values and the space-separated hex bytes that S3 writes in a
 `SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
-those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+those values, about 1 KB for a session credential, before each chunk reaches the workload. This
 applies to a [backend](#backends) signed with `aws://` too.
+
+The signature is replaced in two written forms: the 64 lower-case hex digits as the gateway wrote
+them, on every status, and the space-separated hex bytes of those digits, in an error response. A
+copy in any other form, such as the digits in upper case, is not replaced.
 
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files

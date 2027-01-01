@@ -857,6 +857,208 @@ fn a_backend_echo_of_its_signing_credentials_is_redacted() {
 }
 
 // ============================================================================================
+// NEGATIVE: a reply that repeats a signed request reaches the workload without its signature
+// ============================================================================================
+
+const REPEAT_KEY_ID: &str = "FAKEACCESSKEYID0001";
+const REPEAT_SECRET_KEY: &str = "fake-signing-key-0001";
+const REPEAT_TOKEN: &str = "fake-session-token-0001";
+
+/// An upstream answering every request with `status` and, as a `message/http` body, the request
+/// it received, which is how a server answers `TRACE`.
+fn repeating_upstream(host: &str, status: &'static str) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        write!(
+            tls,
+            "HTTP/1.1 {status}\r\nContent-Type: message/http\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            request.raw.len(),
+            request.raw
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    })
+}
+
+/// The signature on `seen`: the 64 hex digits that end its `Authorization` value.
+fn signature_of(seen: &SeenRequest) -> String {
+    let authorization = seen.header("authorization").expect("a signed request");
+    let (_, signature) = authorization
+        .rsplit_once("Signature=")
+        .expect("the Authorization value ends with a signature");
+    assert!(
+        signature.len() == 64 && signature.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{authorization}"
+    );
+    signature.to_string()
+}
+
+/// The reply a workload reads from [`repeating_upstream`] for the request `seen`: the request as
+/// the upstream received it, with the session token, the access key ID and the signature replaced.
+fn repeated_reply(status: &str, seen: &SeenRequest) -> String {
+    let signature = signature_of(seen);
+    for value in [REPEAT_TOKEN, REPEAT_KEY_ID, signature.as_str()] {
+        assert!(seen.raw.contains(value), "the request holds {value}");
+    }
+    let body = seen
+        .raw
+        .replace(REPEAT_TOKEN, "[REDACTED]")
+        .replace(REPEAT_KEY_ID, "[REDACTED]")
+        .replace(&signature, "[REDACTED]");
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: message/http\r\n\
+         transfer-encoding: chunked\r\n\r\n{body}"
+    )
+}
+
+/// A signed route's reply that repeats the request, to a `GET` and to a `TRACE`, with a success
+/// and an error status, reaches the workload whole except for the session token, the access key ID
+/// and the signature of that request.
+#[test]
+fn a_signed_route_reply_that_repeats_the_request_has_its_signature_replaced() {
+    let _env = harness::AwsEnvGuard::set(REPEAT_KEY_ID, REPEAT_SECRET_KEY, Some(REPEAT_TOKEN));
+    let host = "execute-api.us-east-1.amazonaws.com";
+
+    for status in ["200 OK", "403 Forbidden"] {
+        let upstream = repeating_upstream(host, status);
+        let port = upstream.port();
+        let controls = signed_controls(&format!("{host}:{port}"));
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+        for method in ["GET", "TRACE"] {
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            client.send_request(method, "/prod/items", &[], b"");
+            let reply = client.read_response();
+
+            let seen = upstream.last_request();
+            assert!(
+                seen.raw.starts_with(&format!("{method} /prod/items ")),
+                "{:?}",
+                seen.raw.lines().next()
+            );
+            assert_eq!(reply, repeated_reply(status, &seen), "{method} {status}");
+        }
+    }
+}
+
+/// A reply from a backend whose `auth` is `aws://` that repeats the request, to a `GET` and to a
+/// `TRACE`, reaches the workload whole except for the session token, the access key ID and the
+/// signature of that request.
+#[test]
+fn a_backend_reply_that_repeats_the_request_has_its_signature_replaced() {
+    let _env = harness::AwsEnvGuard::set(REPEAT_KEY_ID, REPEAT_SECRET_KEY, Some(REPEAT_TOKEN));
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = repeating_upstream(backend_host, "200 OK");
+    let port = upstream.port();
+    let original = "api.github.test";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let handle = start_rerouted(original, backend_host, &upstream, controls);
+
+    for method in ["GET", "TRACE"] {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+        client.send_request(method, "/zen", &[], b"");
+        let reply = client.read_response();
+
+        let seen = upstream.last_request();
+        assert!(
+            seen.raw.starts_with(&format!("{method} /zen ")),
+            "{:?}",
+            seen.raw.lines().next()
+        );
+        assert_eq!(reply, repeated_reply("200 OK", &seen), "{method}");
+    }
+}
+
+/// A reply is scanned for the signature of its own request only: one that holds the signature of
+/// an earlier request on the same route keeps it.
+#[test]
+fn a_signed_route_reply_keeps_the_signature_of_another_request() {
+    let _env = harness::AwsEnvGuard::set(REPEAT_KEY_ID, REPEAT_SECRET_KEY, Some(REPEAT_TOKEN));
+    let host = "execute-api.us-east-1.amazonaws.com";
+    let earlier = Arc::new(std::sync::Mutex::new("none".to_string()));
+    let told = Arc::clone(&earlier);
+    // Answers each request with the signature of the request before it.
+    let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        let body = std::mem::replace(&mut *told.lock().unwrap(), signature_of(request));
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    });
+    let port = upstream.port();
+    let controls = signed_controls(&format!("{host}:{port}"));
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+    let ask = |path: &str| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("GET", path, &[], b"");
+        let reply = client.read_response();
+        (reply, signature_of(&upstream.last_request()))
+    };
+
+    let (first_reply, first) = ask("/prod/first");
+    let (second_reply, second) = ask("/prod/second");
+
+    assert_ne!(first, second);
+    let whole = |body: &str| {
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\ntransfer-encoding: chunked\r\n\r\n{body}")
+    };
+    assert_eq!(first_reply, whole("none"));
+    assert_eq!(second_reply, whole(&first));
+}
+
+/// The library's two calls sign a request and scan its reply for no signed value: a reply that
+/// repeats the request's signature is returned as it came.
+#[test]
+fn the_library_calls_sign_a_request_and_leave_its_reply_as_it_came() {
+    use egress_gateway::{HeaderMap, InterceptedRequest, InterceptedResponse, Target};
+
+    let _env = harness::AwsEnvGuard::set(REPEAT_KEY_ID, REPEAT_SECRET_KEY, Some(REPEAT_TOKEN));
+    let host = "execute-api.us-east-1.amazonaws.com";
+    let set = signed_controls(&format!("{host}:443"));
+    let target = Target::new(host, 443);
+    let mut request = InterceptedRequest {
+        method: "GET".into(),
+        target: target.clone(),
+        headers: HeaderMap::new(),
+        body: Vec::new(),
+        advisory_note: None,
+    };
+
+    set.apply_to_request(&mut request).unwrap();
+    let authorization = request
+        .headers
+        .get("authorization")
+        .expect("the request is signed")
+        .to_string();
+    let mut reply = InterceptedResponse::http(200, HeaderMap::new(), authorization.clone().into());
+    set.apply_to_response(&mut reply, &target).unwrap();
+
+    assert!(authorization.contains(", Signature="), "{authorization}");
+    assert_eq!(reply.body, authorization.as_bytes());
+}
+
+// ============================================================================================
 // NEGATIVE: a re-route does not open a Host pivot; the binding check runs before the rewrite
 // ============================================================================================
 

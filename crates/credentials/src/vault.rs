@@ -669,7 +669,8 @@ impl Vault {
         Ok(self.attach(req, false)?.map(|(attachment, _)| attachment))
     }
 
-    /// Return edits with a scrubber for the attached token or a matching fixed secret.
+    /// Return edits with a scrubber for the attached token, for a matching fixed secret, or for the
+    /// credentials and the signature of a signed request.
     pub fn attach_with_redactor(
         &self,
         req: Outbound<'_>,
@@ -1358,6 +1359,111 @@ mod tests {
         let mut body = redactor.push(b"session-token-test fixed-secret-test ok");
         body.extend(redactor.finish());
         assert_eq!(body, b"[REDACTED] [REDACTED] ok");
+    }
+
+    /// A signed route's scrubber replaces the signature of the request it was made for, in a body
+    /// and in a header value, and finds it in a header name. It leaves the signature of another
+    /// request and a body that holds neither as they are. A request signed without a scrubber
+    /// gets none.
+    #[test]
+    fn a_signed_route_scrubber_replaces_the_signature_of_its_own_request_only() {
+        let host = "s3.us-west-2.amazonaws.com";
+        let vault = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "t").route(RouteSpec::signed_aws(
+                DestinationPattern::parse(host).unwrap(),
+                aws_config("prod"),
+            )),
+            Arc::new(SessionAwsProvider),
+        )
+        .expect("the signed route opens")
+        .into_vault();
+        let sign = |path: &str| {
+            let (attachment, redactor) = vault
+                .attach_with_redactor(Outbound {
+                    destination: dest(host, 443, path),
+                    method: "GET",
+                    url: &format!("https://{host}{path}"),
+                    query: "",
+                    headers: &[],
+                    body: b"",
+                })
+                .expect("the signed route attaches")
+                .expect("the destination is bound");
+            let signature = attachment
+                .set_headers()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.rsplit_once("Signature="))
+                .map(|(_, signature)| signature.to_string())
+                .expect("the request is signed");
+            (
+                signature,
+                redactor.expect("a signed attachment carries a scrubber"),
+            )
+        };
+        for status in [200, 403] {
+            let scan = |scrubber: ResponseRedactor, body: String| {
+                let mut scrubber = scrubber.for_status(status).unwrap();
+                let mut out = scrubber.push(body.as_bytes());
+                out.extend(scrubber.finish());
+                String::from_utf8(out).unwrap()
+            };
+            let (own, scrubber) = sign("/first");
+            let (other, _) = sign("/second");
+            assert_ne!(own, other);
+            assert_eq!(own.len(), 64);
+            assert_eq!(
+                scan(scrubber, format!("Signature={own} Signature={other}")),
+                format!("Signature=[REDACTED] Signature={other}")
+            );
+            // The bytes of the signature as S3 writes them are replaced in an error reply only.
+            let (own, scrubber) = sign("/first");
+            let hex_bytes = own
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let expected = if status >= 400 {
+                "[REDACTED]"
+            } else {
+                hex_bytes.as_str()
+            };
+            assert_eq!(scan(scrubber, hex_bytes.clone()), expected, "{status}");
+            let (own, scrubber) = sign("/first");
+            assert_eq!(
+                scrubber.redact_header(&format!("{own} {other}")),
+                Some(format!("[REDACTED] {other}"))
+            );
+            let scrubbers = [scrubber];
+            assert!(ResponseRedactor::finds_in_header_name(
+                &scrubbers,
+                &format!("x-{own}")
+            ));
+            assert!(!ResponseRedactor::finds_in_header_name(
+                &scrubbers,
+                &format!("x-{other}")
+            ));
+            let [scrubber] = scrubbers;
+            assert_eq!(
+                scan(scrubber, "no signed value here".to_string()),
+                "no signed value here"
+            );
+        }
+
+        let unpaired = vault
+            .attach(
+                Outbound {
+                    destination: dest(host, 443, "/first"),
+                    method: "GET",
+                    url: "https://s3.us-west-2.amazonaws.com/first",
+                    query: "",
+                    headers: &[],
+                    body: b"",
+                },
+                false,
+            )
+            .expect("the signed route attaches")
+            .expect("the destination is bound");
+        assert!(unpaired.1.is_none());
     }
 
     // --- audit ---------------------------------------------------------------
