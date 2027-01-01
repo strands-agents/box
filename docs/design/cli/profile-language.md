@@ -1663,16 +1663,19 @@ which npm leaves without quotes.
 `box` does not read them, so `npx -y tsx ./src/server.ts` runs a file that the agent can change
 ([limitations.md](../../cli/limitations.md#mcp-servers-in-the-box)).
 
-An installed package does not skip the server: npm downloads the package of the same name. `box` also
-skips a server when only the project's `.npmrc` names the registry of its package
+An installed package does not skip the server: npm downloads the package of the same name. npm looks for a
+program in `node_modules/.bin` of each folder up to `/`. It takes packages and an `.npmrc` only from the
+nearest folder with a package or a `node_modules`, and from the first root above whose `workspaces` list that
+folder. `box` asks each root (`npx::npm_projects`), and one folder that holds the name itself is enough to
+skip the server, whatever a nearer one has (`npx::local_in`). Both can only skip one server more. `box` also
+skips a server when only an `.npmrc` in one of these folders names the registry of its package
 (`npx::project_registry`), because npm would ask the public registry for a private name. `box` finds the
-registry that npm asks in the box, and the one that it would ask if it also read the project's file, in
-npm's order: the registry of a scope before the general one, and an option before `npm_config_registry`
-before a `.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it
-doesn't see a registry that only a file without a grant names. `box` reads both files as lines of
-`key = value`. The agent can cause these skips, so the entry, with its `env`, also stays out of the agent's
-settings. The agent's own `npx` tool starts where the agent runs it and takes the project's packages, as it
-does outside the box.
+registry that npm asks in the box, and the one that it would ask if it also read the project's file, in npm's
+order: the registry of a scope before the general one, and an option before `npm_config_registry` before a
+`.npmrc`. It reads the user's `.npmrc` only when the server has a grant for it, as npm does, so it doesn't see
+a registry that only a file without a grant names. `box` reads both files as lines of `key = value`. The agent
+can cause these skips, so the entry, with its `env`, also stays out of the agent's settings. The agent's own
+`npx` tool starts where the agent runs it and takes the project's packages, as it does outside the box.
 
 A launcher tool and an MCP server can share a program name. Hosted shell commands select the
 ordinary tool by its resolved executable. Native MCP calls use the alias and exact server

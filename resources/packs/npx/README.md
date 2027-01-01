@@ -31,13 +31,14 @@ If your server counted on the project, change its entry:
   your project's `node_modules` isn't used.
 - If the server's program has another name than its package, name both:
   `["-y", "-p", "@acme/tools", "tickets-mcp"]`. With `["-y", "tickets-mcp"]`, npm would download the
-  package called `tickets-mcp`, and anyone can publish one. So when your project has a program of
-  that name but no package of that name, `box` skips the server and says so. A version in the entry,
-  such as `tickets-mcp@1.4.0`, also starts it.
+  package called `tickets-mcp`, and anyone can publish one. So when your project, or a folder above
+  it, has a program of that name but no package of that name, `box` skips the server and says so. A
+  version in the entry, such as `tickets-mcp@1.4.0`, also starts it.
 - A local package, such as the project itself, `packages/tickets` in a monorepo, or one that `npm link`
   put in the project's `node_modules`, isn't used either. When the entry names it without a version, or by
   its path, `box` skips the server. To download the published package, write its version. To run the local
-  one, [declare the server in your profile](#a-package-in-the-project).
+  one, [declare the server in your profile](#a-package-in-the-project). npm also looks in folders
+  above your project, such as the top of its repository, so a package or an `.npmrc` there counts too.
 - A registry in the project's `.npmrc` isn't used. When that file names another registry than npm's
   public one for the server's package, such as `@acme:registry=https://npm.example.com` for
   `@acme/server`, `box` skips the server and says so. Without that, npm would ask the public registry

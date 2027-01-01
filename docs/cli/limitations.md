@@ -449,9 +449,9 @@ opens:
   [`@box/npx` pack](README.md#packs) says.
   `box` starts an `npx` server only when it can tell which package npm runs. That README lists the
   options and the packages that `box` knows. `box` skips a server with any other, such as a variable,
-  which the agent fills in, or a path into the project. It also skips one when the project
-  has a local package of that name, or when only the project's `.npmrc` names the registry. But the
-  agent can remove or change what the project holds, such as that line, and then npx downloads what the
+  which the agent fills in, or a path into the project. It also skips one when the project,
+  or a folder above it where npm looks, has a local package of that name, or when only an `.npmrc` there names
+  the registry. But the agent can remove or change what the project holds, such as that line, and then npx downloads what the
   entry says from the public registry, as it does outside the project. `-p` with a version makes the
   choice of the package yours, and `npm_config_registry` in the entry's `env` the choice of the
   registry. A server whose `HOME` is in your project keeps what it writes there,
