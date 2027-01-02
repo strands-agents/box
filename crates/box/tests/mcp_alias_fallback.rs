@@ -77,6 +77,16 @@ impl Alias {
         input: &[u8],
         respond: impl FnOnce(&mut UnixStream, Value) + Send + 'static,
     ) -> Output {
+        self.serve_with_stdin(arguments, input, false, respond)
+    }
+
+    fn serve_with_stdin(
+        &self,
+        arguments: &[&str],
+        input: &[u8],
+        hold_stdin: bool,
+        respond: impl FnOnce(&mut UnixStream, Value) + Send + 'static,
+    ) -> Output {
         let listener = UnixListener::bind(self.home.path().join("run/box.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let broker = std::thread::spawn(move || {
@@ -126,8 +136,15 @@ impl Alias {
             });
         }
         let mut child = spawn_alias(&mut command).unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        let _held_stdin = if hold_stdin {
+            Some(stdin)
+        } else {
+            drop(stdin);
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs(if hold_stdin { 5 } else { 60 });
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
@@ -372,4 +389,21 @@ fn an_incompatible_frame_after_readiness_fails_without_fallback() {
         assert_eq!(output.status.code(), Some(125), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
     }
+}
+
+#[test]
+fn a_ready_mcp_alias_exits_when_the_server_ends_with_stdin_open() {
+    let alias = Alias::new("npx");
+    let output = alias.serve_with_stdin(&[], b"init\n", true, |stream, open| {
+        let mut frame = unmatched(open).remove(0);
+        frame["frame_type"] = json!("mcp_ready");
+        write(stream, &frame);
+        // Wait until the alias has forwarded the first frame, so its reader is blocked on the next read.
+        assert_eq!(read(stream)["frame_type"], "input");
+        std::thread::sleep(Duration::from_millis(50));
+        frame["frame_type"] = json!("exit");
+        frame["body"] = json!({"status": 3});
+        write(stream, &frame);
+    });
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
 }

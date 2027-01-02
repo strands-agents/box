@@ -90,7 +90,10 @@ fn main() -> ExitCode {
         }
     };
     let outcome = runtime.block_on(run());
-    drop(runtime);
+    // An MCP alias reads stdin with `tokio::io::stdin()`, whose blocking thread cannot be
+    // interrupted once the server exits. Shutting down in the background lets the process exit
+    // right away instead of waiting for the client to close stdin.
+    runtime.shutdown_background();
     match outcome {
         Ok(Outcome::Status(status)) => ExitCode::from(shell_status(status)),
         Ok(Outcome::Fallback { program, arguments }) => {
