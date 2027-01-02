@@ -258,7 +258,8 @@ The history follows these rules:
   refuses when the box's record says it has run before but the history is missing or empty, and when
   a history exists but the record says the box has never run.
 - After a policy edit, unchanged history rules keep their state. New or changed rules start with
-  empty state.
+  empty state. An edit that only respells a literal, such as a method changed to upper case, is a
+  change, so that rule's count starts again.
 - A rule whose head names only per-tool MCP actions keeps its state across a restart, although its
   schema arrives only when the server lists its tools again. Box keeps it installed under the server
   schemas the history declares, and holds the calls it decides until they arrive. It starts with
@@ -404,7 +405,10 @@ The inert-rule check sorts each rule into one of three classes:
   [normalized resource URI](mcp.md#policy-levels) a decision reads. Under `http:request` and
   `websocket:connect` it refuses a `path` literal or pattern, and a literal `input.path` in a
   temporal predicate, that no [path in the form a decision reads](egress.md#tls-and-httprequest)
-  can match. It also refuses
+  can match. Under the same two actions it refuses a `method` literal or pattern, and a literal
+  `input.method` in a temporal predicate, that holds a lower-case letter, because
+  [a decision reads the method in upper case](egress.md#tls-and-httprequest). The `method` of an
+  `mcp:call` is not judged. It also refuses
   address literals that cannot match a pinned destination or belong to the other address family,
   and `ip6` patterns with a dotted quad outside the `::ffff:` form. Two rules cannot share an
   `@id`. A cap written as a `permit` beside an unconditional `permit` for the same action is also
