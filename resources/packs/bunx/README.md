@@ -14,3 +14,9 @@ bun, and Yarn keep a registry login ([`@box/node`](../node/README.md#files-the-a
 not the folder above it. With Bun in `~/.bun`, that is `~/.bun/bin`, and not Bun's install cache or
 the packages that `bun add -g` installed on your machine. `bunx` keeps the packages it downloads in
 the box in a cache of its own.
+
+`bunx` behind a version manager's shim doesn't start in the box, because the box doesn't read the
+folder where the version manager keeps the Bun that the shim starts. With mise's shims folder on
+`PATH`, `bunx` ends with `bunx is not a valid shim`. Put the `bin` folder of the installed Bun,
+and of the installed Node if the version manager also provides it, before the shims folder on
+`PATH`, so that `box` finds `bunx` and `node` there.
