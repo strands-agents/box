@@ -1067,10 +1067,9 @@ address it does match, so the load cannot prove it inert. Check an `ip6` pattern
 above.
 
 Apart from that request path and a request method, a `when temporal` clause is not judged either.
-History keeps the spelling
-each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
-can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
-those events, and Box does not translate their stored values.
+History keeps the spelling each event was recorded with, so a temporal clause can still need an
+older one. Earlier shell events can carry an absolute `cwd` below the operator's home. A predicate
+on `~/project` does not match those events, and Box does not translate their stored values.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
