@@ -893,6 +893,8 @@ policy compares an inert literal: rule @id("no_delete") compares context.input.m
 A `like` pattern and a method in a `when temporal` clause, such as
 `Box::Action::"http:request"::response{ input.method: "post" }`, are held to the same spelling. The
 `method` of an `mcp:call` is the JSON-RPC method, such as `tools/call`, and is not checked.
+A history rule that you edit to the upper-case spelling starts with empty state, so its count
+starts again.
 
 A set that holds both spellings, such as `["GET", "get"].contains(context.input.method)`, is
 refused for its lower-case element, though the upper-case element still matches. Remove the
@@ -1064,10 +1066,10 @@ that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9f
 address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
 above.
 
-Apart from that request path, a `when temporal` clause is not judged either. History keeps the spelling
-each event was recorded with, so a temporal clause can still need an older one. Earlier shell events
-can carry an absolute `cwd` below the operator's home. A predicate on `~/project` does not match
-those events, and Box does not translate their stored values.
+Apart from that request path and a request method, a `when temporal` clause is not judged either.
+History keeps the spelling each event was recorded with, so a temporal clause can still need an
+older one. Earlier shell events can carry an absolute `cwd` below the operator's home. A predicate
+on `~/project` does not match those events, and Box does not translate their stored values.
 
 An absolute `cwd` predicate below the operator home can match older events but misses new
 `shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
